@@ -1413,9 +1413,12 @@ function openSheetContextMenu(ev, kind, idx1, idx2 = 0) {
       <div class="ctx-item" onclick="insertColsAt(${idx2 + 1},1)">Insert column right</div>`;
   }
   menu.innerHTML = items;
-  menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 220)}px`;
-  menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 320)}px`;
   menu.style.display = 'block';
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(ev.clientX, window.innerWidth - rect.width - 8));
+  const top = Math.max(8, Math.min(ev.clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
 }
 
 function insertRowsAt(atIdx, count = 1) {
