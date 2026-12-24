@@ -181,9 +181,87 @@ jobs:
           name: encollab-client-windows
           path: dist-client/*
 
+  build-macos-arm:
+    name: Build macOS ARM64 (Apple Silicon)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Determine version label
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify Apple Silicon runner
+        run: |
+          uname -a
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+
+      - name: Install build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+          perl --version | head -n 1
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-macos-arm
+
+      - name: Build macOS ARM release binaries
+        run: cargo build --release --target aarch64-apple-darwin --bins
+
+      - name: Verify ARM64 Mach-O binaries
+        run: |
+          file target/aarch64-apple-darwin/release/encollab-server
+          file target/aarch64-apple-darwin/release/encollab-client
+          file target/aarch64-apple-darwin/release/encollab-server | grep -q 'arm64'
+          file target/aarch64-apple-darwin/release/encollab-client | grep -q 'arm64'
+          target/aarch64-apple-darwin/release/encollab-server --help >/dev/null
+          target/aarch64-apple-darwin/release/encollab-client --help >/dev/null
+
+      - name: Package split server and client tarballs
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          mkdir -p dist-server dist-client stage-server stage-client
+
+          cp target/aarch64-apple-darwin/release/encollab-server stage-server/
+          cp README.md stage-server/
+          tar -C stage-server -czf "dist-server/encollab-server-${TAG}-aarch64-apple-darwin.tar.gz" .
+
+          cp target/aarch64-apple-darwin/release/encollab-client stage-client/
+          cp README.md stage-client/
+          tar -C stage-client -czf "dist-client/encollab-client-${TAG}-aarch64-apple-darwin.tar.gz" .
+
+      - name: Upload macOS server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: encollab-server-macos-arm
+          path: dist-server/*
+
+      - name: Upload macOS client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: encollab-client-macos-arm
+          path: dist-client/*
+
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-musl, build-windows]
+    needs: [build-linux-musl, build-windows, build-macos-arm]
     runs-on: ubuntu-latest
 
     steps:
@@ -231,11 +309,12 @@ jobs:
             Standalone post-quantum hybrid E2EE binaries with web assets embedded.
 
             Download only the archive you need:
-            - **Server:** `encollab-server-<tag>-x86_64-linux-musl.tar.gz` or `encollab-server-<tag>-x86_64-windows.zip`
-            - **Client:** `encollab-client-<tag>-x86_64-linux-musl.tar.gz` or `encollab-client-<tag>-x86_64-windows.zip`
+            - **Server:** `encollab-server-<tag>-x86_64-linux-musl.tar.gz`, `encollab-server-<tag>-x86_64-windows.zip`, or `encollab-server-<tag>-aarch64-apple-darwin.tar.gz`
+            - **Client:** `encollab-client-<tag>-x86_64-linux-musl.tar.gz`, `encollab-client-<tag>-x86_64-windows.zip`, or `encollab-client-<tag>-aarch64-apple-darwin.tar.gz`
 
             Workflow artifacts are also split: download `encollab-client` or `encollab-server` without the other binary.
 
             - **Linux x64 (`linux-musl`):** fully static binaries
             - **Windows x64 (`msvc`):** standalone executables
+            - **macOS ARM64 (`apple-darwin`):** Apple Silicon binaries
             - **Note:** Clients using the Git Smart HTTP bridge require `git` installed on `PATH`.
