@@ -33,6 +33,7 @@ const EMBED_ONBOARDING_HTML: &str = include_str!("../../../web/onboarding.html")
 const EMBED_APP_CSS: &str = include_str!("../../../web/app.css");
 const EMBED_APP_JS: &str = include_str!("../../../web/app.js");
 const EMBED_SHEET_JS: &str = include_str!("../../../web/sheet.js");
+const EMBED_FAVICON_SVG: &str = include_str!("../../../web/favicon.svg");
 
 /// Workspace crate version from Cargo.toml, injected into the served Web UI.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -76,6 +77,7 @@ impl WebAssets {
             "app.css" => EMBED_APP_CSS.to_string(),
             "app.js" => EMBED_APP_JS.to_string(),
             "sheet.js" => EMBED_SHEET_JS.to_string(),
+            "favicon.svg" => EMBED_FAVICON_SVG.to_string(),
             _ => String::new(),
         });
         if filename.ends_with(".html") {
@@ -334,6 +336,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/assets/app.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
         .route("/assets/sheet.js", get(serve_sheet_js))
+        .route("/favicon.svg", get(serve_favicon))
         .merge(api_router)
         .with_state(state)
 }
@@ -461,6 +464,13 @@ async fn serve_sheet_js(State(st): State<WebUiState>) -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         st.assets.load("sheet.js"),
+    )
+}
+
+async fn serve_favicon(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        st.assets.load("favicon.svg"),
     )
 }
 

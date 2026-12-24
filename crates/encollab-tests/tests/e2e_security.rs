@@ -1149,6 +1149,21 @@ async fn test_local_api_csrf_auth_enforcement() -> anyhow::Result<()> {
         .await?;
     assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
 
+    // Favicon is a public static asset and must match the website lock icon.
+    let favicon = app
+        .clone()
+        .oneshot(Request::builder().uri("/favicon.svg").body(Body::empty())?)
+        .await?;
+    assert_eq!(favicon.status(), StatusCode::OK);
+    assert_eq!(
+        favicon.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml"
+    );
+    let favicon_body = axum::body::to_bytes(favicon.into_body(), 16 * 1024).await?;
+    let favicon_svg = std::str::from_utf8(&favicon_body)?;
+    assert!(favicon_svg.contains("aria-label=\"encollab\""));
+    assert!(favicon_svg.contains("#1d4ed8"));
+
     // Valid HttpOnly session cookie MUST succeed
     let r2 = app
         .clone()
