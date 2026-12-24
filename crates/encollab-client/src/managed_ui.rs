@@ -73,6 +73,7 @@ struct SetupStatus {
     unlocked: bool,
     has_keystore: bool,
     default_server_url: Option<String>,
+    version: String,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +164,7 @@ async fn setup_status(State(st): State<ManagedState>) -> Json<SetupStatus> {
         unlocked,
         has_keystore,
         default_server_url: st.default_server_url.clone(),
+        version: crate::web_ui::APP_VERSION.to_string(),
     })
 }
 

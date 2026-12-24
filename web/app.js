@@ -975,6 +975,11 @@ function loadIssuePrefs() {
 
 async function init() {
   state.me = await api('/api/me');
+  if (state.me.version) {
+    const ver = `v${state.me.version}`;
+    const footer = document.getElementById('appVersion');
+    if (footer) footer.textContent = ver;
+  }
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
     `<span title="Click to copy UserID" style="cursor:pointer" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied UserID')">${esc(state.me.user_id)}</span>`;
