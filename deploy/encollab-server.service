@@ -1,0 +1,32 @@
+[Unit]
+Description=encollab Zero-Knowledge E2EE Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=encollab
+Group=encollab
+ExecStart=/usr/local/bin/encollab-server serve \
+  --data-dir /var/lib/encollab \
+  --bind 0.0.0.0:8443 \
+  --dns-names localhost,127.0.0.1
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+StateDirectory=encollab
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

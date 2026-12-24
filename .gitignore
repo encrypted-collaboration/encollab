@@ -13,6 +13,7 @@ test_instance_*
 .env.*
 config.yaml
 *.sh
+!deploy/*.sh
 .codex/
 
 # Local runtime data
