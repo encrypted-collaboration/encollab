@@ -46,7 +46,7 @@ impl ManagedState {
             if let Ok(h) = RealtimeHandle::connect(engine.clone()).await {
                 h.subscribe_space(personal);
                 for m in &teams {
-                    h.subscribe_space(SpaceId::Team(m.team_id));
+                    h.watch_team(&engine, m.team_id).await;
                 }
                 *rt_slot.write().unwrap() = Some(h);
             }
@@ -59,6 +59,10 @@ impl ManagedState {
             for m in teams {
                 let space = SpaceId::Team(m.team_id);
                 if let Ok((applied, _)) = engine.sync_space(space).await {
+                    let handle = rt_slot.read().unwrap().clone();
+                    if let Some(h) = handle {
+                        h.watch_team(&engine, m.team_id).await;
+                    }
                     if applied > 0 {
                         engine.notify_ui("membership_changed", &m.team_id.encode());
                     }

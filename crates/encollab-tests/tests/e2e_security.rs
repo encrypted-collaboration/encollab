@@ -1930,3 +1930,86 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
     running.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_added_member_gets_live_ephemeral_without_opening_channel() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("a"),
+        &server_url,
+        None,
+        &inv_owner,
+        "Alice",
+        "",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("b"),
+        &server_url,
+        None,
+        &inv_bob,
+        "Bob",
+        "",
+    )
+    .await?;
+
+    let team_id = alice.create_team("LiveTeam", "", "LIV").await?;
+    let rt_alice = encollab_client::RealtimeHandle::connect(alice.clone()).await?;
+    let rt_bob = encollab_client::RealtimeHandle::connect(bob.clone()).await?;
+    rt_alice.watch_team(&alice, team_id).await;
+
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+
+    let mut bob_ready = false;
+    for _ in 0..40 {
+        if bob
+            .db
+            .get_workspace(&SpaceId::Team(team_id))?
+            .map(|w| w.name)
+            .as_deref()
+            == Some("LiveTeam")
+        {
+            bob_ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(bob_ready, "Bob must auto-sync the new team over the live socket");
+
+    // Membership handling should already have joined #general. Do not open the channel in the UI.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    rt_alice
+        .send_ephemeral_message(&alice, team_id, "general", "LiveEphAfterAdd999")
+        .await?;
+
+    let mut got_eph = false;
+    for _ in 0..40 {
+        if bob
+            .list_ephemeral_in_ram(team_id, "general")
+            .iter()
+            .any(|m| m.body == "LiveEphAfterAdd999")
+        {
+            got_eph = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        got_eph,
+        "Bob should receive ephemeral chat immediately after being added, without refreshing or opening the channel"
+    );
+
+    rt_alice.close();
+    rt_bob.close();
+    running.shutdown();
+    Ok(())
+}

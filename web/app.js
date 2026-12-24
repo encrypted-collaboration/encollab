@@ -664,7 +664,12 @@ function connectLocalWs() {
         if (state.call.active && state.call.teamId === msg.space_id) hangupCall();
         await refreshSpaces();
       } else if (msg.kind === 'membership_changed' || msg.kind === 'inbox') {
+        const prevTeams = new Set(state.teams.map(t => t.team_id));
         await refreshSpaces();
+        if (msg.kind === 'membership_changed') {
+          const added = state.teams.find(t => t.team_id === msg.space_id && !prevTeams.has(t.team_id));
+          if (added) toast(`Added to team ${added.name || added.team_id}`);
+        }
       } else if (msg.kind === 'event' && state.teams.some(t => !t.name && t.team_id === msg.space_id)) {
         await refreshSpaces();
       }
@@ -2600,6 +2605,16 @@ function toLocalDatetimeInput(d) {
 function isSameDay(a, b) {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
+function startOfDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+function isPastDay(d, now = new Date()) {
+  return startOfDay(d) < startOfDay(now);
+}
+function defaultIssuePrefix(name) {
+  const letters = String(name || '').replace(/[^A-Za-z]/g, '');
+  return (letters.slice(0, 3) || 'TEAM').toUpperCase();
+}
 
 function layoutDayEvents(events, dayDate) {
   const dayStart = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), 0, 0, 0, 0).getTime();
@@ -2695,14 +2710,16 @@ async function renderCalendar(el) {
       const dayEnd = dayStart + 86_400_000;
       const dayEvs = visible.filter(e => e.end_ms > dayStart && e.start_ms < dayEnd);
       const isoDay = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const pastDay = isPastDay(d, today);
       cells.push(`
-        <div class="cal-cell ${d.getMonth() !== cur.getMonth() ? 'other-month' : ''} ${isSameDay(d, today) ? 'today' : ''}"
+        <div class="cal-cell ${d.getMonth() !== cur.getMonth() ? 'other-month' : ''} ${isSameDay(d, today) ? 'today' : ''} ${pastDay ? 'past' : ''}"
           onclick="openCalEventModal('${isoDay}', 10)">
           <span class="cal-day-num">${d.getDate()}</span>
           ${dayEvs.map(e => {
             const t = new Date(e.start_ms);
             const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
-            return `<div class="cal-chip" style="background:${spaceColor(e.space_id)}"
+            const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
+            return `<div class="cal-chip${pastEv}" style="background:${spaceColor(e.space_id)}"
               onclick="event.stopPropagation();openCalEventDetail('${esc(e.space_id + ':' + e.event_id)}')">${hm} ${esc(e.title)}</div>`;
           }).join('')}
         </div>`);
@@ -2717,9 +2734,13 @@ async function renderCalendar(el) {
     const hoursTicks = Array.from({ length: 24 }, (_, h) => `<div class="cal-hour-tick">${pad2(h)}:00</div>`).join('');
     const dayColumnsHtml = days.map(d => {
       const isoDay = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
-      const slots = Array.from({ length: 24 }, (_, h) =>
-        `<div class="cal-hour-bg-slot" onclick="openCalEventModal('${isoDay}', ${h})"></div>`
-      ).join('');
+      const pastDay = isPastDay(d, today);
+      const todayCol = isSameDay(d, today);
+      const slots = Array.from({ length: 24 }, (_, h) => {
+        const slotEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h + 1, 0, 0, 0);
+        const pastSlot = pastDay || slotEnd <= today;
+        return `<div class="cal-hour-bg-slot${pastSlot ? ' past' : ''}" onclick="openCalEventModal('${isoDay}', ${h})"></div>`;
+      }).join('');
       const laidOut = layoutDayEvents(visible, d);
       const evBlocks = laidOut.map(it => {
         const e = it.event;
@@ -2729,8 +2750,9 @@ async function renderCalendar(el) {
         const leftPct = it.lane * widthPct;
         const st = new Date(e.start_ms), en = new Date(e.end_ms);
         const timeRange = `${pad2(st.getHours())}:${pad2(st.getMinutes())}–${pad2(en.getHours())}:${pad2(en.getMinutes())}`;
+        const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
         return `
-          <div class="cal-week-event"
+          <div class="cal-week-event${pastEv}"
             style="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(e.space_id)}"
             title="${esc(e.title)} (${timeRange})"
             onclick="event.stopPropagation();openCalEventDetail('${esc(e.space_id + ':' + e.event_id)}')">
@@ -2738,7 +2760,10 @@ async function renderCalendar(el) {
             <div class="cal-week-event-title">${esc(e.title)}</div>
           </div>`;
       }).join('');
-      return `<div class="cal-day-col ${isSameDay(d, today) ? 'today-col' : ''}">${slots}${evBlocks}</div>`;
+      const nowLine = todayCol
+        ? `<div class="cal-now-line" style="top:${(((today.getHours() * 60) + today.getMinutes()) / 60 * HOUR_PX).toFixed(1)}px"></div>`
+        : '';
+      return `<div class="cal-day-col ${todayCol ? 'today-col' : ''} ${pastDay ? 'past-col' : ''}">${slots}${nowLine}${evBlocks}</div>`;
     }).join('');
 
     gridHtml = `
@@ -2786,6 +2811,15 @@ async function renderCalendar(el) {
 
   const scroller = document.getElementById('calWeekScroll');
   if (scroller) scroller.scrollTop = 7 * HOUR_PX;
+  scheduleCalendarShadeRefresh();
+}
+
+function scheduleCalendarShadeRefresh() {
+  clearTimeout(window._calShadeTimer);
+  if (state.tab !== 'calendar') return;
+  window._calShadeTimer = setTimeout(() => {
+    if (state.tab === 'calendar') render();
+  }, 60_000);
 }
 
 function shiftCal(delta) {
@@ -4149,7 +4183,7 @@ async function renderContacts(el) {
       <h4>Create Team (super / owner)</h4>
       <div class="row">
         <input id="tName" placeholder="Team name (encrypted)" />
-        <input id="tPrefix" placeholder="Issue prefix (e.g. ENG)" style="width:160px" />
+        <input id="tPrefix" placeholder="Issue prefix (e.g. PLA)" style="width:160px" />
         <button class="primary" onclick="createTeam()">Create Team</button>
       </div>
     </div>
@@ -4178,6 +4212,18 @@ async function renderContacts(el) {
   ['tName', 'tPrefix'].forEach(id => {
     document.getElementById(id)?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); createTeam(); } });
   });
+  const tName = document.getElementById('tName');
+  const tPrefix = document.getElementById('tPrefix');
+  if (tName && tPrefix) {
+    tPrefix.dataset.manual = '';
+    tName.addEventListener('input', () => {
+      if (tPrefix.dataset.manual === '1') return;
+      tPrefix.value = tName.value.trim() ? defaultIssuePrefix(tName.value) : '';
+    });
+    tPrefix.addEventListener('input', () => {
+      tPrefix.dataset.manual = tPrefix.value.trim() ? '1' : '';
+    });
+  }
   document.getElementById('mUid')?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addMember(); } });
   ['wsName', 'wsPrefix', 'wsDesc', 'wsCols'].forEach(id => {
     document.getElementById(id)?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveWorkspaceMeta(); } });
@@ -4200,7 +4246,7 @@ async function saveWorkspaceMeta() {
       body: JSON.stringify({
         name: document.getElementById('wsName').value.trim(),
         description: document.getElementById('wsDesc').value.trim(),
-        issue_prefix: document.getElementById('wsPrefix').value.trim() || 'ENG',
+        issue_prefix: document.getElementById('wsPrefix').value.trim() || defaultIssuePrefix(document.getElementById('wsName').value),
         kanban_columns: cols.length ? cols : ['Backlog', 'In Progress', 'Review', 'Done'],
       })
     });
@@ -4219,7 +4265,8 @@ async function createTeam() {
   const name = document.getElementById('tName').value.trim();
   if (!name) return;
   try {
-    const res = await api('/api/teams', { method: 'POST', body: JSON.stringify({ name, description: '', issue_prefix: document.getElementById('tPrefix').value.trim() || 'ENG' }) });
+    const typedPrefix = document.getElementById('tPrefix').value.trim();
+    const res = await api('/api/teams', { method: 'POST', body: JSON.stringify({ name, description: '', issue_prefix: typedPrefix || defaultIssuePrefix(name) }) });
     state.space = res.team_id; await refreshSpaces(); render(); toast(`Created team "${name}"`);
   } catch (e) { toast(e.message, true); }
 }
