@@ -31,6 +31,10 @@ jobs:
         run: |
           node --check web/app.js
           node --check web/sheet.js
+          node --check web/sheet.test.js
+
+      - name: Run spreadsheet unit tests
+        run: node --test web/sheet.test.js
 
       - name: Build binaries
         run: cargo build --bins

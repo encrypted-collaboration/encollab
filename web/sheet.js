@@ -782,6 +782,7 @@ function ensureSheetState(filePath, contentStr) {
     undoStack: [],
     redoStack: [],
     clipboardMatrix: null,
+    clipboardPayload: null,
     acMatches: [],
     acIdx: 0,
   };
@@ -863,6 +864,7 @@ function renderSheetEditorHtml(filePath, rawContent) {
           <button class="sm" onclick="copySelectedCells()" title="Copy selection (Ctrl+C)">Copy</button>
           <button class="sm" onclick="cutSelectedCells()" title="Cut selection (Ctrl+X)">Cut</button>
           <button class="sm" onclick="pasteToSelection()" title="Paste (Ctrl+V)">Paste</button>
+          <button class="sm" onclick="pasteTransposedToSelection()" title="Paste transposed (Ctrl+Shift+V)">Paste transposed</button>
           <button class="sm danger" onclick="clearSelectedCells()" title="Clear selected cells (Delete)">Clear</button>
           <span class="sheet-sep"></span>
           <button class="sm ${activeStyle.bold ? 'primary' : ''}" onclick="toggleCellStyle('bold')" title="Bold"><b>B</b></button>
@@ -954,7 +956,7 @@ function renderSheetEditorHtml(filePath, rawContent) {
       </div>
       <div id="sheetChartsWrap">${renderSheetChartsHtml()}</div>
       <div class="muted" style="font-size:11.5px;margin-top:6px">
-        Tip: Click or drag row numbers, column letters, or cells to select ranges (Shift+Click to extend). Press Delete to clear, Ctrl+C/X/V to copy/cut/paste. Right-click headers to insert/delete rows or columns.
+        Tip: Click or drag row numbers, column letters, or cells to select ranges (Shift+Click to extend). Press Delete to clear, Ctrl+C/X/V to copy/cut/paste, Ctrl+Shift+V to paste transposed. Right-click headers to insert/delete rows or columns.
       </div>
     </div>`;
 }
@@ -1016,6 +1018,7 @@ function attachSheetHandlers() {
     if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); clearSelectedCells(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') { e.preventDefault(); copySelectedCells(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'x') { e.preventDefault(); cutSelectedCells(); }
+    else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteTransposedToSelection(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') { e.preventDefault(); pasteToSelection(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); sheetUndo(); }
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); sheetRedo(); }
@@ -1088,6 +1091,8 @@ function attachSheetHandlers() {
         inp.value = state.sheetData[r]?.[c] ?? '';
         fbar.value = inp.value;
         hideAutocomplete();
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
+        e.preventDefault(); pasteTransposedToSelection();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault(); sheetUndo();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
@@ -1104,7 +1109,10 @@ function attachSheetHandlers() {
   });
   fbar.addEventListener('keydown', (e) => {
     if (handleAcKeydown(e, fbar)) return;
-    if (e.key === 'Enter') {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
+      e.preventDefault();
+      pasteTransposedToSelection();
+    } else if (e.key === 'Enter') {
       e.preventDefault();
       const { r, c } = state.sheetMeta.active;
       commitCellValue(r, c, fbar.value);
@@ -1396,6 +1404,7 @@ function openSheetContextMenu(ev, kind, idx1, idx2 = 0) {
       <div class="ctx-item" onclick="copySelectedCells()">Copy selection</div>
       <div class="ctx-item" onclick="cutSelectedCells()">Cut selection</div>
       <div class="ctx-item" onclick="pasteToSelection()">Paste</div>
+      <div class="ctx-item" onclick="pasteTransposedToSelection()">Paste transposed</div>
       <div class="ctx-item" onclick="clearSelectedCells()">Clear selected cells</div>
       <hr/>
       <div class="ctx-item" onclick="insertRowsAt(${idx1},1)">Insert row above</div>
@@ -1404,9 +1413,12 @@ function openSheetContextMenu(ev, kind, idx1, idx2 = 0) {
       <div class="ctx-item" onclick="insertColsAt(${idx2 + 1},1)">Insert column right</div>`;
   }
   menu.innerHTML = items;
-  menu.style.left = `${Math.min(ev.clientX, window.innerWidth - 220)}px`;
-  menu.style.top = `${Math.min(ev.clientY, window.innerHeight - 290)}px`;
   menu.style.display = 'block';
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(ev.clientX, window.innerWidth - rect.width - 8));
+  const top = Math.max(8, Math.min(ev.clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
 }
 
 function insertRowsAt(atIdx, count = 1) {
@@ -1522,17 +1534,196 @@ function setCellStyle(prop, val) {
   }
   render();
 }
-function copySelectedCells() {
+function matrixToTsv(mat) {
+  return (mat || []).map(row => row.join('\t')).join('\n');
+}
+
+function normalizeClipboardText(txt) {
+  return String(txt ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n$/, '');
+}
+
+function clipboardTextsMatch(a, b) {
+  return normalizeClipboardText(a) === normalizeClipboardText(b);
+}
+
+function parseCsvClipboard(text) {
+  const rows = [];
+  let row = [], cur = '', inQuotes = false;
+  const s = normalizeClipboardText(text);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"' && s[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else cur += ch;
+    } else if (ch === '"') inQuotes = true;
+    else if (ch === ',') { row.push(cur); cur = ''; }
+    else if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; }
+    else cur += ch;
+  }
+  if (cur.length > 0 || row.length > 0 || !rows.length) { row.push(cur); rows.push(row); }
+  return rows;
+}
+
+function looksLikeCsvTable(text) {
+  const s = normalizeClipboardText(text);
+  if (!s || s.includes('\t') || !s.includes(',')) return false;
+  const lines = s.split('\n').filter(line => line.length);
+  if (!lines.length) return false;
+  const counts = lines.map(line => parseCsvClipboard(line)[0]?.length || 1);
+  return counts.every(n => n === counts[0]) && counts[0] > 1;
+}
+
+function parseClipboardTable(txt) {
+  const s = normalizeClipboardText(txt);
+  if (!s) return [];
+  if (s.includes('\t')) return s.split('\n').map(line => line.split('\t'));
+  if (looksLikeCsvTable(s)) return parseCsvClipboard(s);
+  return s.split('\n').map(line => [line]);
+}
+
+function padMatrix(mat, fill = '') {
+  const cols = Math.max(0, ...(mat || []).map(row => row.length));
+  return (mat || []).map(row => {
+    const next = row.slice();
+    while (next.length < cols) next.push(fill);
+    return next;
+  });
+}
+
+function transposeMatrix(mat, fill = '') {
+  const src = padMatrix(mat, fill);
+  if (!src.length) return [];
+  const rows = src.length, cols = src[0].length;
+  const out = Array.from({ length: cols }, () => Array(rows).fill(fill));
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) out[c][r] = src[r][c];
+  }
+  return out;
+}
+
+function formatPastedCellRef(r, c, absC, absR) {
+  if (r < 0 || c < 0) return '#REF!';
+  return `${absC ? '$' : ''}${colIndexToLabel(c)}${absR ? '$' : ''}${r + 1}`;
+}
+
+// Transpose relative formula offsets when a copied cell moves from (srcR,srcC) to (dstR,dstC).
+function adjustFormulaForTranspose(formula, srcR, srcC, dstR, dstC) {
+  const s = String(formula ?? '');
+  if (!s.trim().startsWith('=')) return formula;
+  return s.replace(/"(?:""|[^"])*"|(\$?)([A-Za-z]{1,3})(\$?)(\d+)/g, (full, d1, colS, d2, rowS) => {
+    if (!colS) return full;
+    const refC = colLabelToIndex(colS);
+    const refR = parseInt(rowS, 10) - 1;
+    const absC = d1 === '$';
+    const absR = d2 === '$';
+    const newR = absR ? refR : dstR + (refC - srcC);
+    const newC = absC ? refC : dstC + (refR - srcR);
+    return formatPastedCellRef(newR, newC, absC, absR);
+  });
+}
+
+function snapshotSelectionClipboard() {
   const { minR, maxR, minC, maxC } = getNormalizedSelection();
-  const mat = [];
+  const matrix = [];
+  const styles = [];
   for (let r = minR; r <= maxR; r++) {
     const row = [];
-    for (let c = minC; c <= maxC; c++) row.push(state.sheetData[r]?.[c] ?? '');
-    mat.push(row);
+    const styleRow = [];
+    for (let c = minC; c <= maxC; c++) {
+      row.push(state.sheetData[r]?.[c] ?? '');
+      const st = state.sheetMeta.styles[cellCoord(r, c)];
+      styleRow.push(st ? { ...st } : null);
+    }
+    matrix.push(row);
+    styles.push(styleRow);
   }
-  state.sheetMeta.clipboardMatrix = mat;
-  const tsv = mat.map(r => r.join('\t')).join('\n');
-  navigator.clipboard?.writeText(tsv).catch(() => {});
+  return {
+    matrix,
+    styles,
+    originR: minR,
+    originC: minC,
+    tsv: matrixToTsv(matrix),
+  };
+}
+
+async function readSheetClipboard() {
+  const st = state.sheetMeta;
+  const internal = st?.clipboardPayload
+    || (st?.clipboardMatrix ? {
+      matrix: st.clipboardMatrix,
+      styles: null,
+      originR: null,
+      originC: null,
+      tsv: matrixToTsv(st.clipboardMatrix),
+    } : null);
+  let externalText = null;
+  let readOk = false;
+  if (navigator.clipboard?.readText) {
+    try {
+      externalText = await navigator.clipboard.readText();
+      readOk = true;
+    } catch (_) {}
+  }
+  if (internal && (!readOk || clipboardTextsMatch(externalText, internal.tsv || matrixToTsv(internal.matrix)))) {
+    return { ...internal, external: false };
+  }
+  if (externalText) {
+    const matrix = parseClipboardTable(externalText);
+    if (matrix.length) {
+      return { matrix, styles: null, originR: null, originC: null, tsv: normalizeClipboardText(externalText), external: true };
+    }
+  }
+  if (internal) return { ...internal, external: false };
+  return null;
+}
+
+function ensureSheetSize(neededRows, neededCols) {
+  if (!state.sheetData.length) state.sheetData.push([]);
+  if (!state.sheetData[0].length) {
+    for (const row of state.sheetData) row.push('');
+  }
+  while (state.sheetData[0].length < neededCols) {
+    for (const row of state.sheetData) row.push('');
+  }
+  while (state.sheetData.length < neededRows) {
+    state.sheetData.push(Array(state.sheetData[0].length).fill(''));
+  }
+}
+
+function applyMatrixPaste(mat, destR, destC, styleMat, transformCell, updateSelection) {
+  if (!mat || !mat.length) return { rows: 0, cols: 0 };
+  const rows = mat.length;
+  const cols = Math.max(0, ...mat.map(row => row.length));
+  ensureSheetSize(destR + rows, destC + cols);
+  for (let dr = 0; dr < rows; dr++) {
+    const row = mat[dr] || [];
+    for (let dc = 0; dc < row.length; dc++) {
+      let val = row[dc];
+      if (transformCell) val = transformCell(val, dr, dc);
+      state.sheetData[destR + dr][destC + dc] = val;
+      if (styleMat) {
+        const coord = cellCoord(destR + dr, destC + dc);
+        const st = styleMat[dr]?.[dc];
+        if (st && Object.keys(st).length) state.sheetMeta.styles[coord] = { ...st };
+        else delete state.sheetMeta.styles[coord];
+      }
+    }
+  }
+  if (updateSelection) {
+    state.sheetMeta.selection = {
+      r1: destR, c1: destC, r2: destR + rows - 1, c2: destC + Math.max(cols, 1) - 1, mode: 'cell',
+    };
+    state.sheetMeta.active = { r: destR, c: destC };
+  }
+  return { rows, cols };
+}
+
+function copySelectedCells() {
+  const payload = snapshotSelectionClipboard();
+  state.sheetMeta.clipboardMatrix = payload.matrix;
+  state.sheetMeta.clipboardPayload = payload;
+  navigator.clipboard?.writeText(payload.tsv).catch(() => {});
   toast(`Copied ${selectionLabel()}`);
 }
 function cutSelectedCells() {
@@ -1540,30 +1731,29 @@ function cutSelectedCells() {
   clearSelectedCells();
 }
 async function pasteToSelection() {
-  let mat = state.sheetMeta.clipboardMatrix;
-  if (!mat && navigator.clipboard?.readText) {
-    try {
-      const txt = await navigator.clipboard.readText();
-      if (txt) mat = txt.replace(/\r\n/g, '\n').split('\n').map(l => l.split('\t'));
-    } catch (_) {}
-  }
-  if (!mat || !mat.length) return;
+  const clip = await readSheetClipboard();
+  if (!clip || !clip.matrix?.length) return toast('Nothing to paste', true);
   const { minR, minC } = getNormalizedSelection();
   pushSheetUndo();
-  const neededRows = minR + mat.length;
-  const neededCols = minC + Math.max(...mat.map(r => r.length));
-  while (state.sheetData[0].length < neededCols) {
-    for (const row of state.sheetData) row.push('');
-  }
-  while (state.sheetData.length < neededRows) {
-    state.sheetData.push(Array(state.sheetData[0].length).fill(''));
-  }
-  for (let dr = 0; dr < mat.length; dr++) {
-    for (let dc = 0; dc < mat[dr].length; dc++) {
-      state.sheetData[minR + dr][minC + dc] = mat[dr][dc];
-    }
-  }
+  applyMatrixPaste(clip.matrix, minR, minC, clip.external ? null : clip.styles, null, false);
   render();
+}
+async function pasteTransposedToSelection() {
+  const clip = await readSheetClipboard();
+  if (!clip || !clip.matrix?.length) return toast('Nothing to paste', true);
+  const src = padMatrix(clip.matrix, '');
+  const tMat = transposeMatrix(src, '');
+  const tStyles = (!clip.external && clip.styles) ? transposeMatrix(padMatrix(clip.styles, null), null) : null;
+  const { minR, minC } = getNormalizedSelection();
+  pushSheetUndo();
+  applyMatrixPaste(tMat, minR, minC, tStyles, (val, dr, dc) => {
+    if (clip.originR == null || clip.originC == null) return val;
+    const srcR = clip.originR + dc;
+    const srcC = clip.originC + dr;
+    return adjustFormulaForTranspose(val, srcR, srcC, minR + dr, minC + dc);
+  }, true);
+  render();
+  toast(`Pasted transposed ${selectionLabel()}`);
 }
 function clearSelectedCells() {
   const { minR, maxR, minC, maxC } = getNormalizedSelection();
