@@ -1,0 +1,269 @@
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::http::{header, Method, Request, StatusCode, Uri};
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use encollab_crypto::tls::{
+    build_client_tls_config_with_trust, parse_certs_pem, ServerTrust,
+};
+use encollab_crypto::{from_cbor, to_cbor};
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("crypto/tls error: {0}")]
+    Crypto(#[from] encollab_crypto::CryptoError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("http error: {0}")]
+    Http(String),
+    #[error("server returned status {0}: {1}")]
+    ServerStatus(u16, String),
+}
+
+pub type TransportResult<T> = Result<T, TransportError>;
+
+/// PQ-hybrid TLS 1.3 + mTLS HTTP client pinning the server's Cluster CA.
+#[derive(Clone)]
+pub struct MtlsClient {
+    base_url: String,
+    host: String,
+    port: u16,
+    tls_connector: TlsConnector,
+}
+
+impl MtlsClient {
+    fn parse_host_port(server_url: &str) -> TransportResult<(String, String, u16)> {
+        let uri: Uri = server_url
+            .parse()
+            .map_err(|e| TransportError::Http(format!("invalid server url: {e}")))?;
+        let host = uri
+            .host()
+            .ok_or_else(|| TransportError::Http("server url missing host".into()))?
+            .to_string();
+        let port = uri.port_u16().unwrap_or(8443);
+        Ok((server_url.trim_end_matches('/').to_string(), host, port))
+    }
+
+    pub fn new(
+        server_url: &str,
+        ca_cert_pem: &str,
+        client_cert_and_key: Option<(&str, &str)>,
+    ) -> TransportResult<Self> {
+        let (base_url, host, port) = Self::parse_host_port(server_url)?;
+        let tls_cfg =
+            build_client_tls_config_with_trust(ServerTrust::CaPem(ca_cert_pem), client_cert_and_key)?;
+        Ok(Self {
+            base_url,
+            host,
+            port,
+            tls_connector: TlsConnector::from(tls_cfg),
+        })
+    }
+
+    /// Connect pinning the exact server TLS leaf certificate PEM (no CA file required).
+    pub fn new_pinned_leaf(
+        server_url: &str,
+        leaf_cert_pem: &str,
+        client_cert_and_key: Option<(&str, &str)>,
+    ) -> TransportResult<Self> {
+        let (base_url, host, port) = Self::parse_host_port(server_url)?;
+        let certs = parse_certs_pem(leaf_cert_pem)?;
+        let leaf = certs
+            .first()
+            .ok_or_else(|| TransportError::Http("empty pinned server cert PEM".into()))?;
+        let tls_cfg = build_client_tls_config_with_trust(
+            ServerTrust::PinnedLeafCertDer(leaf.as_ref()),
+            client_cert_and_key,
+        )?;
+        Ok(Self {
+            base_url,
+            host,
+            port,
+            tls_connector: TlsConnector::from(tls_cfg),
+        })
+    }
+
+    /// Connect using pinned leaf certificate when available, otherwise falling back to CA PEM.
+    pub fn new_auto(
+        server_url: &str,
+        ca_cert_pem: &str,
+        pinned_leaf_cert_pem: Option<&str>,
+        client_cert_and_key: Option<(&str, &str)>,
+    ) -> TransportResult<Self> {
+        if let Some(leaf_pem) = pinned_leaf_cert_pem.filter(|s| !s.trim().is_empty()) {
+            Self::new_pinned_leaf(server_url, leaf_pem, client_cert_and_key)
+        } else {
+            Self::new(server_url, ca_cert_pem, client_cert_and_key)
+        }
+    }
+
+    /// Connect in bootstrap capture mode (no out-of-band CA required).
+    /// Returns `(client, captured_leaf_der_slot)` so the caller can channel-bind
+    /// the RFC 9497 OPRF invite proof to the exact server TLS certificate hash
+    /// and then pin that certificate in the keystore.
+    pub fn new_bootstrap(server_url: &str) -> TransportResult<(Self, Arc<Mutex<Option<Vec<u8>>>>)> {
+        let (base_url, host, port) = Self::parse_host_port(server_url)?;
+        let slot: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let tls_cfg =
+            build_client_tls_config_with_trust(ServerTrust::BootstrapCapture(slot.clone()), None)?;
+        Ok((
+            Self {
+                base_url,
+                host,
+                port,
+                tls_connector: TlsConnector::from(tls_cfg),
+            },
+            slot,
+        ))
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn post_cbor<Req: serde::Serialize, Resp: for<'de> serde::Deserialize<'de>>(
+        &self,
+        path: &str,
+        req_body: &Req,
+    ) -> TransportResult<Resp> {
+        let bytes = to_cbor(req_body)?;
+        let resp_bytes = self
+            .send_raw(Method::POST, path, "application/cbor", Bytes::from(bytes))
+            .await?;
+        Ok(from_cbor(&resp_bytes)?)
+    }
+
+    pub async fn post_cbor_empty<Req: serde::Serialize>(
+        &self,
+        path: &str,
+        req_body: &Req,
+    ) -> TransportResult<()> {
+        let bytes = to_cbor(req_body)?;
+        let _ = self
+            .send_raw(Method::POST, path, "application/cbor", Bytes::from(bytes))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_cbor<Resp: for<'de> serde::Deserialize<'de>>(
+        &self,
+        path: &str,
+    ) -> TransportResult<Resp> {
+        let resp_bytes = self
+            .send_raw(Method::GET, path, "application/cbor", Bytes::new())
+            .await?;
+        Ok(from_cbor(&resp_bytes)?)
+    }
+
+    pub async fn delete_empty(&self, path: &str) -> TransportResult<()> {
+        let _ = self
+            .send_raw(Method::DELETE, path, "application/cbor", Bytes::new())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn put_bytes(&self, path: &str, data: Vec<u8>) -> TransportResult<()> {
+        let _ = self
+            .send_raw(
+                Method::PUT,
+                path,
+                "application/octet-stream",
+                Bytes::from(data),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_bytes(&self, path: &str) -> TransportResult<Vec<u8>> {
+        let bytes = self
+            .send_raw(Method::GET, path, "application/octet-stream", Bytes::new())
+            .await?;
+        Ok(bytes.to_vec())
+    }
+
+    async fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Bytes,
+    ) -> TransportResult<Bytes> {
+        let addr = format!("{}:{}", self.host, self.port);
+        let tcp = TcpStream::connect(&addr).await?;
+        let server_name = ServerName::try_from(self.host.clone())
+            .map_err(|e| TransportError::Http(format!("invalid TLS server name: {e}")))?;
+        let tls_stream = self.tls_connector.connect(server_name, tcp).await?;
+
+        let alpn_h2 = tls_stream
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|p| p == b"h2")
+            .unwrap_or(false);
+
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, format!("{}:{}", self.host, self.port))
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Full::new(body))
+            .map_err(|e| TransportError::Http(e.to_string()))?;
+
+        let io = TokioIo::new(tls_stream);
+
+        let resp = if alpn_h2 {
+            let (mut sender, conn) = hyper::client::conn::http2::handshake(
+                hyper_util::rt::TokioExecutor::new(),
+                io,
+            )
+            .await
+            .map_err(|e| TransportError::Http(format!("h2 handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| TransportError::Http(format!("h2 send: {e}")))?
+        } else {
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|e| TransportError::Http(format!("h1 handshake: {e}")))?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| TransportError::Http(format!("h1 send: {e}")))?
+        };
+
+        let status = resp.status();
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| TransportError::Http(format!("body read: {e}")))?
+            .to_bytes();
+
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&collected).into_owned();
+            return Err(TransportError::ServerStatus(status.as_u16(), msg));
+        }
+
+        if status == StatusCode::NO_CONTENT {
+            return Ok(Bytes::new());
+        }
+
+        Ok(collected)
+    }
+
+    pub fn tls_config_arc(&self) -> Arc<rustls::ClientConfig> {
+        self.tls_connector.config().clone()
+    }
+}

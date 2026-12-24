@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/encollab-crypto",
+    "crates/encollab-proto",
+    "crates/encollab-server",
+    "crates/encollab-client",
+    "crates/encollab-tests",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Post-quantum & classical cryptography
+fips203 = "0.4"
+fips204 = "0.4"
+x25519-dalek = { version = "2", features = ["static_secrets", "serde"] }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+chacha20poly1305 = "0.10"
+blake3 = "1.5"
+argon2 = "0.5"
+bech32 = "0.11"
+bip39 = "2"
+voprf = { version = "0.5", features = ["ristretto255", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+rand_core = "0.6"
+subtle = "2.6"
+
+# Serialization & encoding
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+ciborium = "0.2"
+hex = "0.4"
+base64 = "0.22"
+
+# Async, networking, TLS, HTTP
+tokio = { version = "1", features = ["full"] }
+futures-util = "0.3"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+tower = "0.5"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+http-body-util = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio-rustls = "0.26"
+tokio-tungstenite = "0.29"
+rustls-pemfile = "2"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+x509-parser = "0.16"
+bytes = "1"
+
+# Storage, CRDT, CLI, logging
+rusqlite = { version = "0.32", features = ["bundled"] }
+yrs = "0.21"
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+urlencoding = "2"
+
+# Internal crates
+encollab-crypto = { path = "crates/encollab-crypto" }
+encollab-proto = { path = "crates/encollab-proto" }
+encollab-server = { path = "crates/encollab-server" }
+encollab-client = { path = "crates/encollab-client" }
+
+# Optimize third-party crypto & storage dependencies even in dev builds
+# (keeps Argon2id unlock ~30x faster while workspace crates stay opt-level=0 for fast rebuilds)
+[profile.dev.package."*"]
+opt-level = 3

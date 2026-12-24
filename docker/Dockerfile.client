@@ -1,0 +1,35 @@
+# Multi-stage build for unprivileged encollab-client (Web UI + local Git Smart HTTP bridge)
+FROM rust:bookworm AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config && rm -rf /var/lib/apt/lists/*
+ENV CARGO_BUILD_JOBS=4
+
+# Cache dependency compilation across source edits (works with classic docker build & BuildKit)
+COPY Cargo.toml ./
+COPY crates/encollab-crypto/Cargo.toml crates/encollab-crypto/Cargo.toml
+COPY crates/encollab-proto/Cargo.toml crates/encollab-proto/Cargo.toml
+COPY crates/encollab-server/Cargo.toml crates/encollab-server/Cargo.toml
+COPY crates/encollab-client/Cargo.toml crates/encollab-client/Cargo.toml
+COPY crates/encollab-tests/Cargo.toml crates/encollab-tests/Cargo.toml
+RUN mkdir -p crates/encollab-crypto/src crates/encollab-proto/src crates/encollab-server/src crates/encollab-client/src crates/encollab-tests/src && \
+    touch crates/encollab-crypto/src/lib.rs crates/encollab-proto/src/lib.rs crates/encollab-server/src/lib.rs crates/encollab-client/src/lib.rs crates/encollab-tests/src/lib.rs && \
+    echo 'fn main() {}' > crates/encollab-server/src/main.rs && \
+    echo 'fn main() {}' > crates/encollab-client/src/main.rs && \
+    cargo build --release --bin encollab-client && \
+    rm -rf crates/*/src
+
+COPY web ./web
+COPY crates ./crates
+RUN touch crates/encollab-crypto/src/lib.rs crates/encollab-proto/src/lib.rs crates/encollab-client/src/lib.rs crates/encollab-client/src/main.rs && \
+    cargo build --release --bin encollab-client
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
+RUN useradd -r -u 10002 -m encollab
+COPY --from=builder /src/target/release/encollab-client /usr/local/bin/encollab-client
+RUN mkdir -p /data && chown encollab:encollab /data
+USER encollab
+EXPOSE 8080
+VOLUME ["/data"]
+ENTRYPOINT ["/usr/local/bin/encollab-client"]
+CMD ["serve", "--data-dir", "/data", "--bind", "0.0.0.0:8080"]

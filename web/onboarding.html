@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>encollab — Setup / Unlock</title>
+<style>
+  :root { --bg:#0b1016; --panel:#121922; --panel2:#0e141b; --border:#222d3a; --text:#e6edf3; --muted:#8b949e; --accent:#3b82f6; --accentHi:#60a5fa; --ok:#2ea043; --danger:#f85149; --warn:#d29922; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); display:flex; align-items:center; justify-content:center; min-height:100vh; padding:20px; }
+  .box { width:100%; max-width:560px; background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:24px; box-shadow:0 12px 36px rgba(0,0,0,0.45); }
+  h2 { margin:0 0 6px; }
+  p { color:var(--muted); margin:0 0 16px; font-size:14px; }
+  .tabs { display:flex; gap:6px; margin-bottom:14px; }
+  .tab { flex:1; background:var(--panel2); color:var(--muted); border:1px solid var(--border); border-radius:6px; padding:8px; cursor:pointer; font-size:12.5px; text-align:center; }
+  .tab.active { background:rgba(59,130,246,0.18); border-color:var(--accentHi); color:#fff; font-weight:600; }
+  label { display:block; font-size:12.5px; color:var(--muted); margin:10px 0 4px; }
+  input, textarea { width:100%; background:#090d12; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:9px 10px; font-size:13.5px; font-family:inherit; }
+  textarea { font-family:ui-monospace,monospace; font-size:12px; resize:vertical; }
+  button.primary { margin-top:16px; width:100%; background:var(--accent); color:#fff; border:1px solid var(--accentHi); border-radius:6px; padding:10px; font-size:14.5px; font-weight:600; cursor:pointer; }
+  button.primary:hover { background:#2563eb; }
+  .err { margin-top:12px; color:#ffa198; background:#3d1316; border:1px solid var(--danger); padding:10px; border-radius:6px; display:none; font-size:13px; }
+  .paper { margin-top:14px; background:#2b2108; border:1px solid var(--warn); color:#f2cc60; padding:12px; border-radius:8px; font-family:ui-monospace,monospace; font-size:13px; word-break:break-word; }
+  .sas { margin-top:10px; padding:10px; background:#132033; border:1px solid var(--accent); border-radius:6px; font-family:ui-monospace,monospace; text-align:center; font-size:18px; letter-spacing:2px; color:var(--accentHi); }
+  .mono { font-family:ui-monospace,monospace; font-size:12px; color:var(--accentHi); word-break:break-all; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>encollab <span style="font-size:12px;color:#56d364">Encrypted Collaboration</span></h2>
+  <p id="subtitle">Loading local daemon state...</p>
+  <div id="tabBar" class="tabs" style="display:none">
+    <button class="tab active" onclick="setMode('register',this)">New Account (Invite)</button>
+    <button class="tab" onclick="setMode('pair',this)">Pair Device</button>
+    <button class="tab" onclick="setMode('recover',this)">24-Word Recovery</button>
+  </div>
+  <div id="formArea"></div>
+  <div id="errBox" class="err"></div>
+</div>
+<script>
+let mode = 'register';
+let defaultSrv = '';
+
+async function loadState() {
+  const res = await fetch('/setup/status');
+  const st = await res.json();
+  if (st.unlocked) { window.location.reload(); return; }
+  defaultSrv = st.default_server_url || '';
+  const area = document.getElementById('formArea');
+  if (st.has_keystore) {
+    document.getElementById('subtitle').textContent = 'Encrypted local keystore detected. Enter your passphrase to unlock.';
+    area.innerHTML = `
+      <label>Keystore Passphrase</label>
+      <input id="pass" type="password" placeholder="Enter local keystore passphrase" autofocus />
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer;color:var(--text)">
+        <input id="remUnlock" type="checkbox" style="width:auto" onchange="document.getElementById('remWarn').style.display=this.checked?'block':'none'" />
+        Keep unlocked on restarts (trusted endpoint — no password prompt)
+      </label>
+      <div id="remWarn" class="paper" style="display:none;font-family:inherit;font-size:12.5px">
+        <b>Security Warning:</b> Saving auto-unlock writes the local decryption key to <code>autounlock.key</code> (mode 0600) in your client data directory. Anyone with local disk or Docker volume access can unlock your identity and decrypt all team data without your passphrase. Only enable on a trusted, disk-encrypted device.
+      </div>
+      <button class="primary" id="unlockBtn" onclick="doUnlock()">Unlock Keystore</button>`;
+    document.getElementById('pass').addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
+  } else {
+    document.getElementById('tabBar').style.display = 'flex';
+    renderMode();
+  }
+}
+
+function setMode(m, btn) {
+  mode = m;
+  document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  document.getElementById('errBox').style.display = 'none';
+  renderMode();
+}
+
+function renderMode() {
+  const area = document.getElementById('formArea');
+  if (mode === 'register') {
+    document.getElementById('subtitle').textContent = 'Register with an invite code.';
+    area.innerHTML = `
+      <label>Server URL</label>
+      <input id="srv" value="${defaultSrv}" placeholder="https://127.0.0.1:8443" />
+      <label>Invite Code</label>
+      <input id="inv" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX" autofocus />
+      <label>Display Name (encrypted — never sent to server)</label>
+      <input id="name" placeholder="Alice" />
+      <label>Local Keystore Passphrase (optional — leave blank to stay unlocked)</label>
+      <input id="pass" type="password" placeholder="Leave blank for no passphrase (trusted endpoints only)" />
+      <button class="primary" id="regBtn" onclick="doRegister()">Register</button>`;
+  } else if (mode === 'pair') {
+    document.getElementById('subtitle').textContent = 'Link this device to an existing account without touching your 24-word Paper Key.';
+    area.innerHTML = `
+      <label>Server URL</label>
+      <input id="srv" value="${defaultSrv}" placeholder="https://127.0.0.1:8443" />
+      <label>Your UserID</label>
+      <input id="uid" placeholder="u1..." autofocus />
+      <button class="primary" onclick="doPairRequest()">1. Generate Pairing Request</button>
+      <div id="pairStep2" style="display:none">
+        <div class="sas" id="pairSas"></div>
+        <label>Copy Pairing Request to Device 1 (Devices &amp; Security → Approve Pairing)</label>
+        <textarea id="pairReqOut" rows="3" readonly></textarea>
+        <label>2. Paste Sealed Approval Bundle from Device 1</label>
+        <textarea id="pairAppIn" rows="3" placeholder="Paste approval bundle..."></textarea>
+        <label>Local Keystore Passphrase (optional — leave blank to stay unlocked)</label>
+        <input id="pass" type="password" placeholder="Leave blank for no passphrase (trusted endpoints only)" />
+        <button class="primary" onclick="doPairComplete()">3. Complete Device Pairing</button>
+      </div>`;
+  } else {
+    document.getElementById('subtitle').textContent = 'Recover your full account & PUK encryption keys using your 24-word Backup Paper Key.';
+    area.innerHTML = `
+      <label>Server URL</label>
+      <input id="srv" value="${defaultSrv}" placeholder="https://127.0.0.1:8443" />
+      <label>Your UserID</label>
+      <input id="uid" placeholder="u1..." autofocus />
+      <label>24-Word Backup Paper Key</label>
+      <textarea id="paper" rows="3" placeholder="word1 word2 ... word24"></textarea>
+      <label>Display Name</label>
+      <input id="name" placeholder="Alice" />
+      <label>New Local Keystore Passphrase (optional — leave blank to stay unlocked)</label>
+      <input id="pass" type="password" placeholder="Leave blank for no passphrase (trusted endpoints only)" />
+      <button class="primary" id="recBtn" onclick="doRecover()">Recover Account &amp; Provision Device</button>`;
+  }
+  area.onkeydown = (e) => {
+    if (e.key !== 'Enter' || e.target.tagName !== 'INPUT' || e.target.type === 'checkbox') return;
+    e.preventDefault();
+    if (mode === 'register') doRegister();
+    else if (mode === 'pair') {
+      const s2 = document.getElementById('pairStep2');
+      if (s2 && s2.style.display !== 'none') doPairComplete();
+      else doPairRequest();
+    } else if (mode === 'recover') doRecover();
+  };
+}
+
+function showErr(msg) {
+  const b = document.getElementById('errBox');
+  b.textContent = msg;
+  b.style.display = 'block';
+}
+async function doUnlock() {
+  document.getElementById('errBox').style.display = 'none';
+  const btn = document.getElementById('unlockBtn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Unlocking keystore...'; }
+  const rem = !!document.getElementById('remUnlock')?.checked;
+  const res = await fetch('/setup/unlock', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ passphrase: document.getElementById('pass').value, remember_unlocked: rem })
+  });
+  if (!res.ok) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Unlock Keystore'; }
+    return showErr(await res.text());
+  }
+  window.location.reload();
+}
+async function doRegister() {
+  document.getElementById('errBox').style.display = 'none';
+  const btn = document.getElementById('regBtn');
+  btn.disabled = true; btn.textContent = 'Registering...';
+  try {
+    const res = await fetch('/setup/register', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({
+        server_url: document.getElementById('srv').value.trim(),
+        invite_code: document.getElementById('inv').value.trim(),
+        display_name: document.getElementById('name').value.trim(),
+        passphrase: document.getElementById('pass').value
+      })
+    });
+    if (!res.ok) { btn.disabled = false; btn.textContent = 'Register'; return showErr(await res.text()); }
+    const data = await res.json();
+    document.getElementById('tabBar').style.display = 'none';
+    document.getElementById('subtitle').textContent = 'Identity created! Save your 24-word Backup Paper Key before continuing.';
+    document.getElementById('formArea').innerHTML = `
+      <div>UserID: <span class="mono">${data.user_id}</span></div>
+      <div>Role: <b>${data.server_role}</b></div>
+      <div class="paper"><b>24-Word Backup Paper Key (shown ONCE):</b><br/><br/>${data.paper_key}</div>
+      <button class="primary" onclick="window.location.reload()">I Saved My Paper Key — Open encollab</button>`;
+  } catch (e) {
+    btn.disabled = false; btn.textContent = 'Register';
+    showErr(String(e));
+  }
+}
+async function doPairRequest() {
+  document.getElementById('errBox').style.display = 'none';
+  const res = await fetch('/setup/pair/request', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      server_url: document.getElementById('srv').value.trim(),
+      user_id: document.getElementById('uid').value.trim()
+    })
+  });
+  if (!res.ok) return showErr(await res.text());
+  const data = await res.json();
+  document.getElementById('pairStep2').style.display = 'block';
+  document.getElementById('pairSas').textContent = 'SAS: ' + data.sas_code;
+  document.getElementById('pairReqOut').value = data.request_b64;
+}
+async function doPairComplete() {
+  document.getElementById('errBox').style.display = 'none';
+  const res = await fetch('/setup/pair/complete', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      server_url: document.getElementById('srv').value.trim(),
+      approval_b64: document.getElementById('pairAppIn').value.trim(),
+      passphrase: document.getElementById('pass').value
+    })
+  });
+  if (!res.ok) return showErr(await res.text());
+  window.location.reload();
+}
+async function doRecover() {
+  document.getElementById('errBox').style.display = 'none';
+  const btn = document.getElementById('recBtn');
+  btn.disabled = true; btn.textContent = 'Verifying SigChain & unwrapping PQ keys...';
+  const res = await fetch('/setup/recover', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({
+      server_url: document.getElementById('srv').value.trim(),
+      user_id: document.getElementById('uid').value.trim(),
+      paper_key: document.getElementById('paper').value.trim(),
+      display_name: document.getElementById('name').value.trim(),
+      passphrase: document.getElementById('pass').value
+    })
+  });
+  if (!res.ok) { btn.disabled = false; btn.textContent = 'Recover Account & Provision Device'; return showErr(await res.text()); }
+  window.location.reload();
+}
+loadState();
+</script>
+</body>
+</html>

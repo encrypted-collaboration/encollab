@@ -1,0 +1,10 @@
+target/
+data/
+.git/
+gemkey
+test_instance_*
+*.pem
+*.key
+config.yaml
+startclaude.sh
+.codex/

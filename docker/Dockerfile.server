@@ -1,0 +1,34 @@
+# Multi-stage build for encollab-server (single zero-knowledge PQ-hybrid Rust binary)
+FROM rust:bookworm AS builder
+WORKDIR /src
+RUN apt-get update && apt-get install -y --no-install-recommends cmake perl pkg-config && rm -rf /var/lib/apt/lists/*
+ENV CARGO_BUILD_JOBS=4
+
+# Cache dependency compilation across source edits (works with classic docker build & BuildKit)
+COPY Cargo.toml ./
+COPY crates/encollab-crypto/Cargo.toml crates/encollab-crypto/Cargo.toml
+COPY crates/encollab-proto/Cargo.toml crates/encollab-proto/Cargo.toml
+COPY crates/encollab-server/Cargo.toml crates/encollab-server/Cargo.toml
+COPY crates/encollab-client/Cargo.toml crates/encollab-client/Cargo.toml
+COPY crates/encollab-tests/Cargo.toml crates/encollab-tests/Cargo.toml
+RUN mkdir -p crates/encollab-crypto/src crates/encollab-proto/src crates/encollab-server/src crates/encollab-client/src crates/encollab-tests/src && \
+    touch crates/encollab-crypto/src/lib.rs crates/encollab-proto/src/lib.rs crates/encollab-server/src/lib.rs crates/encollab-client/src/lib.rs crates/encollab-tests/src/lib.rs && \
+    echo 'fn main() {}' > crates/encollab-server/src/main.rs && \
+    echo 'fn main() {}' > crates/encollab-client/src/main.rs && \
+    cargo build --release --bin encollab-server && \
+    rm -rf crates/*/src
+
+COPY crates ./crates
+RUN touch crates/encollab-crypto/src/lib.rs crates/encollab-proto/src/lib.rs crates/encollab-server/src/lib.rs crates/encollab-server/src/main.rs && \
+    cargo build --release --bin encollab-server
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN useradd -r -u 10001 -m encollab
+COPY --from=builder /src/target/release/encollab-server /usr/local/bin/encollab-server
+RUN mkdir -p /var/lib/encollab && chown encollab:encollab /var/lib/encollab
+USER encollab
+EXPOSE 8443
+VOLUME ["/var/lib/encollab"]
+ENTRYPOINT ["/usr/local/bin/encollab-server"]
+CMD ["serve", "--data-dir", "/var/lib/encollab", "--bind", "0.0.0.0:8443"]

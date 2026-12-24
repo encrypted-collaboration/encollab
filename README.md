@@ -1,0 +1,260 @@
+# encollab
+
+**encollab** is a self-hosted, zero-knowledge, post-quantum hybrid end-to-end encrypted (E2EE) collaboration platform packaged as **two standalone Rust binaries**:
+
+- **`encollab-server`** — Untrusted zero-knowledge event/blob store, RFC 9497 OPRF invite verifier, real-time WebSocket relay, and append-only Merkle transparency log.
+- **`encollab-client`** — Local E2EE daemon, SQLite materialized projection + `yrs` CRDT engine, browser Web UI, and local Git Smart HTTP bridge.
+
+---
+
+## Features
+
+- **Chat, Threads, Ephemeral Rooms & Calls**
+  - Persistent encrypted team channels with FTS5 full-text search, message edits/deletes, pins, file/image attachments (drag-and-drop & `Ctrl+V` paste), and inline calendar invite cards (`Accept` / `Tentative` / `Decline`).
+  - Threaded replies that stay off the main channel unless **Also send to #channel** is checked.
+  - Emoji reactions with quick bar, preset grid, and custom Unicode emoji input (any emoji).
+  - Never-stored ephemeral text chat relayed strictly in RAM over WebSockets (automatically wiped on member removal).
+  - P2P WebRTC audio/video calling with SFrame key derivation (requires `localhost` or HTTPS).
+- **Task Tracker**
+  - Drag-and-drop Kanban board with customizable columns per team.
+  - **List view** with advanced filtering (FTS5 query, status, priority, assignee, tag, created/updated date range) and bulk edit/delete. Views and filters persist per workspace across reloads.
+  - Dedicated **Issue View** page with rendered Markdown descriptions + inline edit toggle, Markdown comments (`Ctrl+Enter` to post), tags, custom fields, and activity audit log.
+  - **Directional and undirectional linking**: link issues (`Parent of` / `Child of`, `Blocks` / `Blocked by`, `References`), Git commits, workspace files, and calendar entries using real bookmarkable `#/...` links (right-click open in new tab supported).
+  - **Git auto-linking & auto-close**: commit messages mentioning an issue key auto-link to it (and link straight to a PR when a PR references the issue directly). Closing keywords (`fix`, `fixes`, `fixed`, `close`, `closes`, `closed`, `resolve`, `resolves`, `resolved` + `#?KEY`, case-insensitive) automatically move the issue to `Done` when landing on `main` or `master`.
+- **Merged Personal & Team Calendars**
+  - Month grid and proportional 24-hour Week timeline merging Personal and Team calendars with per-calendar visibility toggles.
+  - Calendar selector on event creation, recurring events (`Daily` / `Weekly` / `Monthly`), typed calendar invites with RSVP tracking, and `#` issue/PR references.
+- **Files & Collaborative Suite**
+  - Folder browser with drag-and-drop encrypted uploads (chunked 1 MiB blobs with per-file random FEKs).
+  - Default inline viewing for **images**, **PDFs** (`application/pdf`), and **Markdown (`.md`)** (opens in clean Read View with an Edit toggle and same-folder relative image/link support).
+  - Collaborative editors with `Ctrl+S`, 4.5s idle auto-sync, and blocking **"Saving..."** confirmation on click-away (with retry/stay/discard on failure):
+    - `.md` — Markdown with live split preview and image insertion.
+    - `.rdoc` — Rich text WYSIWYG editor.
+    - `.sheet` — Spreadsheet with 70+ formulas (including financial payment/interest functions `PMT`, `IPMT`, `PPMT`, `PV`, `FV`, `NPER`, `RATE`, `CUMIPMT`, `CUMPRINC`, `EFFECT`, `NOMINAL`, `NPV`, `IRR`), formula autocomplete & signature hints, resizable columns, multi-cell/row/column selection, copy/cut/paste, undo/redo, row/column insert/delete with formula reference shifting, CSV import/export, cell formatting, and inline SVG **Bar**, **Line**, **Pie**, and **X-Y Scatter** charts.
+    - `.deck` — Slide presentations with fullscreen presenter mode.
+- **Encrypted Git Hosting**
+  - Standard `git clone` / `git push` / `git pull` through a local Git Smart HTTP bridge on `127.0.0.1` (no custom Git remote helpers needed).
+  - Separate repository list and focused repository browser with a **Clone** modal (hiding long URLs until clicked).
+  - Branch browsing & creation, **Pull Requests** (auto-filled from the latest commit on the source branch), review approvals, and bare merges (`git merge-tree --write-tree` + `git commit-tree`).
+  - Automatic Markdown rendering for `.md` files (with Raw toggle) and automatic root `README.md` / `README.txt` display.
+  - Paged commit history (20 per page with infinite scroll) and dedicated single-commit diff view with delayed **Pull Request** badges showing which PR(s) contain that commit.
+  - Downloadable `pre-commit` hook to prevent committing real email addresses.
+- **Universal Links & `#` Autocomplete**
+  - Type `#` in inputs/textareas (Chat, Issues, Calendar, PRs, Docs) to autocomplete and link Issues (`#ENG-1`) and Pull Requests (`#PR-1`).
+  - URL hash routing (`#/<space>/...`) updates as you browse so every chat channel, issue, PR, commit, file, folder, and calendar event is bookmarkable and works with browser Back/Forward.
+
+---
+
+## Architecture & Security Model
+
+### Storage & Sync
+Each client keeps a **local SQLite database** (`local.sqlite`) as a deterministic materialized view of signed, epoch-encrypted immutable events and content-addressed blobs fetched from the untrusted server over TLS 1.3 (`X25519MLKEM768`) + zero-PII mTLS.
+
+- **Offline-ready & lock-free:** Concurrent edits converge deterministically via Hybrid Logical Clocks (`HlcTimestamp`) for scalar fields and `yrs` CRDTs for collaborative text.
+- **Snapshot compaction:** Authorized writers can upload signed, epoch-encrypted state snapshots so new joiners fast-sync without replaying full history.
+- **Automatic team sync:** Newly added team members receive live `TeamMembershipChanged` notifications over WebSocket when online and automatically sync team history (name, files, calendar, issues, chat, Git repos) on startup, team discovery, and calendar load.
+
+### Threat Model & Security Invariants
+**What the server can see:** Bech32m IDs (`u1...` users, `d1...` devices, `t1...` teams), PQ public keys and SigChain role/membership structure, encrypted object sizes, event counts, timestamps, connection timing, and per-user/per-team byte totals.
+
+**What the server never sees:** Display names, team names, channel names, file names/paths, issue titles/descriptions/fields, calendar details, Git repo/branch names, commit messages, chat content, or plaintext invite codes.
+
+Hard invariants:
+1. **Zero plaintext on server:** All application content and metadata are encrypted client-side before upload.
+2. **Cryptographic write authorization:** Honest clients verify every event's author device key and Team SigChain role (`write` / `admin`) at the referenced epoch *before* decrypting or applying it.
+3. **O(1) post-removal confidentiality:** Removing a member rotates the Per-Team Key (`PTK_g -> PTK_{g+1}`), wraps `PTK_{g+1}` only to remaining members' current PUKs, wraps `PTK_g` under `PTK_{g+1}` for history, and immediately evicts the removed member's live WebSocket subscriptions and ephemeral rooms. No historical data needs re-encryption.
+4. **Anti-rollback & equivocation detection:** All SigChain links are hash-chained and appended to a server RFC 6962 Merkle transparency log; clients pin heads and verify consistency proofs, raising security alerts on rollback or equivocation.
+5. **Local Web UI & preview isolation:** Local API routes require an `HttpOnly; SameSite=Strict` session cookie (or Bearer/Basic token for Git CLI). Uploaded `.svg` / `.html` and untrusted files are forced to `application/octet-stream` + `Content-Disposition: attachment` + `CSP: sandbox; default-src 'none'`; safe images and PDFs render inline with `X-Content-Type-Options: nosniff`.
+
+### Cryptographic Primitives (PQ-Hybrid Suite v1)
+- **Hybrid KEM:** `X25519` + `ML-KEM-768` (FIPS 203), combined with `BLAKE3-KDF`.
+- **Hybrid Signatures:** `Ed25519` + `ML-DSA-65` (FIPS 204) — verification requires **both** signatures to succeed.
+- **Symmetric AEAD:** `XChaCha20-Poly1305` (256-bit key, 192-bit nonce) with AAD binding space, epoch, object type, and author.
+- **Hashing & KDF:** `BLAKE3` and `Argon2id` (optional local keystore passphrase).
+- **Transport:** `rustls` + `aws-lc-rs`, TLS 1.3 (`X25519MLKEM768`) + zero-PII mTLS client certificates (`urn:encollab:user:<u1...>:device:<d1...>`).
+- **Invite Provisioning (no server CA file required):** RFC 9497 OPRF (`ristretto255-sha512`). The plaintext invite code is never sent to or stored on the server. During CA-less registration, the client captures the server's TLS leaf certificate on `oprf_eval`, **channel-binds** the OPRF invite proof tag to the BLAKE3 hash of that certificate (`encollab-v1-invite-proof-v2-tls-bound`), prevents MITM forwarding/hijacking, and pins that exact certificate in the local keystore for all future mTLS connections.
+
+---
+
+## Building from Source
+
+Requirements: Rust toolchain (`cargo`), `cmake`, `perl`, `pkg-config`, and `git` (for client Git bridge).
+
+```bash
+# Development build
+cargo build --bins
+
+# Production release build
+cargo build --release --bins
+```
+
+Binaries are written to `target/debug/` (or `target/release/`): `encollab-server` and `encollab-client`.
+
+---
+
+## Running encollab
+
+### 1. Start `encollab-server`
+
+```bash
+./target/debug/encollab-server serve \
+  --data-dir ./data/server \
+  --bind 0.0.0.0:8443 \
+  --dns-names localhost,127.0.0.1
+```
+
+On first run, the server generates its OPRF secret key, internal certificate authority, and server TLS certificate inside `--data-dir`. Include your real server hostname(s) or IP(s) in `--dns-names` (comma-separated).
+
+#### Server Admin CLI
+```bash
+# Create the initial Owner invite code (plaintext printed ONCE, never stored)
+./target/debug/encollab-server admin --data-dir ./data/server invite-create --role owner --uses 1
+
+# Create non-owner invites from CLI (also available in the Owner Admin Web UI)
+./target/debug/encollab-server admin --data-dir ./data/server invite-create --role ordinary --uses 5 --expires-hours 24
+./target/debug/encollab-server admin --data-dir ./data/server invite-create --role super --uses 1
+
+# List invite records (IDs, roles, remaining uses, expiry, status — never plaintext codes)
+./target/debug/encollab-server admin --data-dir ./data/server invite-list
+
+# Disable one invite or all active invites
+./target/debug/encollab-server admin --data-dir ./data/server invite-disable --id <invite-uuid>
+./target/debug/encollab-server admin --data-dir ./data/server invite-disable
+
+# Optional: export the internal CA certificate PEM (not required with OPRF bootstrap)
+./target/debug/encollab-server admin --data-dir ./data/server ca-cert > ./ca.pem
+```
+
+> **Note:** For security, **Owner** invites can only be created via the server CLI. Once logged in as an Owner, you can list invites, create `ordinary` / `super` invites, and disable invites directly from the **Owner Admin** tab in the Web UI without server shell access.
+
+### 2. Start `encollab-client`
+
+```bash
+./target/debug/encollab-client serve \
+  --data-dir ./data/client \
+  --bind 127.0.0.1:8080 \
+  --server-url https://127.0.0.1:8443
+```
+
+No `--ca-cert-file` is required — trust is established automatically via channel-bound OPRF invite registration and pinned in the local keystore.
+
+| Flag | Env Var | Default | Description |
+|---|---|---|---|
+| `--data-dir` | — | `./data/client` | Local keystore, SQLite DB, and Git cache directory |
+| `--bind` | — | `127.0.0.1:8080` | Bind address for Web UI & Git Smart HTTP bridge |
+| `--server-url` | `ENCOLLAB_SERVER_URL` | — | Default server URL pre-filled in onboarding UI |
+| `--ca-cert-file` | `ENCOLLAB_CA_CERT_FILE` | — | Optional CA certificate PEM for explicit CA pinning |
+| `--passphrase` | `ENCOLLAB_PASSPHRASE` | — | Optional passphrase to auto-unlock at startup |
+| `--web-dir` | `ENCOLLAB_WEB_DIR` | embedded | Serve `web/` from disk for zero-rebuild UI development |
+
+You can also register headlessly from the CLI (`--ca-cert-file` and `--passphrase` are both optional):
+
+```bash
+./target/debug/encollab-client register \
+  --data-dir ./data/client \
+  --server-url https://127.0.0.1:8443 \
+  --invite-code XXXX-XXXX-XXXX-... \
+  --display-name "Alice"
+```
+
+### 3. Onboarding in the Browser
+
+1. Open **`http://127.0.0.1:8080`**.
+2. Choose **New Account (Invite)**, enter your **Server URL**, **Invite Code**, and **Display Name**.
+3. **Local Keystore Passphrase** is optional:
+   - Enter a passphrase to protect `keystore.enc` with Argon2id.
+   - Leave it blank to stay **unlocked** (a random 256-bit key is saved locally in `autounlock.key` with mode `0600` — use only on trusted, full-disk-encrypted endpoints).
+4. Click **Register**.
+5. **Write down your 24-word Backup Paper Key** (shown once) before opening the workspace.
+
+Existing passphrase-protected clients can also enable/disable **Endpoint Auto-Unlock** under **Devices & Security** or via the unlock screen checkbox.
+
+---
+
+## Running with Docker (Unprivileged)
+
+Both images run as non-root users and require no `FUSE`, `CAP_SYS_ADMIN`, or privileged flags.
+
+```bash
+# Build images
+docker build -f docker/Dockerfile.server -t encollab-server:latest .
+docker build -f docker/Dockerfile.client -t encollab-client:latest .
+
+# 1. Start the server
+docker run -d --name encollab-server \
+  -p 8443:8443 \
+  -v encollab_server:/var/lib/encollab \
+  encollab-server:latest serve \
+  --data-dir /var/lib/encollab \
+  --bind 0.0.0.0:8443 \
+  --dns-names <YOUR_SERVER_HOST>,localhost
+
+# 2. Create the initial Owner invite
+docker exec encollab-server encollab-server admin \
+  --data-dir /var/lib/encollab invite-create --role owner --uses 1
+
+# 3. Start the client (no ca.pem mount required)
+docker run -d --name encollab-client \
+  -p 127.0.0.1:8080:8080 \
+  -v encollab_client:/data \
+  -e ENCOLLAB_SERVER_URL=https://<YOUR_SERVER_HOST>:8443 \
+  encollab-client:latest serve --data-dir /data --bind 0.0.0.0:8080
+```
+
+If the client runs on a remote VM, forward port `8080` over SSH and open `http://localhost:8080`:
+
+```bash
+ssh -L 8080:127.0.0.1:8080 user@client-vm
+```
+
+---
+
+## Multi-Device Pairing & Account Recovery
+
+- **Pair a second device** (no server CA file needed):
+  1. On the new device's setup screen, choose **Pair Device**, enter your `u1...` UserID, and click **1. Generate Pairing Request**.
+  2. On an existing unlocked device under **Devices & Security**, paste the Pairing Request, confirm the **8-character SAS code** matches, and click **Verify & Generate Sealed Approval**.
+  3. Paste the sealed Approval Bundle back on the new device (passphrase optional) and click **3. Complete Device Pairing**. Device 1's pinned server certificate is transferred inside the PQ-encrypted approval bundle.
+- **Revoke a device:** Under **Devices & Security**, revoke any other device to rotate `PUK_g -> PUK_{g+1}`.
+- **Recover with 24-Word Paper Key:** If all devices are lost, choose **24-Word Recovery** on a fresh client, enter your `u1...` UserID and 24-word phrase to provision a new device and unwrap your full encryption key history.
+
+---
+
+## Using Encrypted Git Hosting
+
+1. Create a repository inside a team under **Git Hosting**.
+2. Click **Clone** to copy the authenticated local URL (`http://encollab:<token>@127.0.0.1:8080/git/<team_id>/<repo>.git`).
+3. Configure a pseudonymous Git identity before committing (and optionally install the downloadable `pre-commit` PII guard hook from the Git page):
+   ```bash
+   git config user.name "anon"
+   git config user.email "<short-id>@encollab.invalid"
+   ```
+4. Use standard `git clone`, `git push`, `git pull`, and branch workflows. The Web UI supports browsing files/Markdown/READMEs, creating branches, opening and reviewing **Pull Requests**, bare merging, and linking commits/PRs to issues.
+
+---
+
+## Development & Testing
+
+- **Hot-reload Web UI:** pass `--web-dir ./web` to `encollab-client serve` so edits to `web/{index.html,onboarding.html,app.css,app.js,sheet.js}` apply immediately on browser refresh without recompiling Rust. Release builds embed `web/` into the binary via `include_str!`.
+- **Test suite:** runs unit tests (`encollab-crypto`, `encollab-proto`) plus end-to-end security and collaboration integration tests (`encollab-tests`):
+  ```bash
+  cargo test --workspace
+  ```
+- **JS syntax check:**
+  ```bash
+  node --check web/app.js && node --check web/sheet.js
+  ```
+
+---
+
+## Workspace Layout
+
+| Path | Description |
+|---|---|
+| `crates/encollab-crypto` | PQ-hybrid KEM/signatures, AEAD, Bech32m IDs, RFC 9497 OPRF (+ TLS cert channel binding), SigChains, Merkle log, TLS 1.3 / leaf-pinning / mTLS |
+| `crates/encollab-proto` | Wire RPC types, signed encrypted event payloads, HLC timestamps, universal `#/...` link parser, issue key & closing-keyword extraction |
+| `crates/encollab-server` | Zero-knowledge SQLite + blob store, OPRF invite verifier, Merkle log, Owner Admin API, RAM-only WebSocket relay & eviction |
+| `crates/encollab-client` | Keystore (Argon2id or unlocked `0600` keyfile), TLS transport, realtime client, deterministic SQLite reducer + `yrs` CRDTs, Git Smart HTTP bridge, managed onboarding/unlock router, local Web UI API |
+| `crates/encollab-tests` | End-to-end security and collaboration integration tests |
+| `web/` | Single-page Web UI (`index.html`, `onboarding.html`, `app.css`, `app.js`, `sheet.js`) |
+| `docker/` | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client` |

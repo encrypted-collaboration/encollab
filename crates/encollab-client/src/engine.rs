@@ -1,0 +1,3238 @@
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use chrono::Utc;
+use rand_core::{OsRng, RngCore};
+use yrs::updates::decoder::Decode;
+use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
+
+use encollab_crypto::{
+    aead_decrypt, aead_encrypt, client_blind_invite, from_cbor, open_box, seal_box, to_cbor,
+    unwrap_prev_puk, verify_consistency, wrap_prev_ptk, wrap_prev_puk, wrap_ptk_for_member,
+    wrap_puk_for_device, DeviceId, DeviceKeypair, DevicePublicBundle, DeviceSecretBytes,
+    EncryptedEnvelope, Hash32, HybridSignature, MerkleRoot, PaperKey, PukSecretPayload, SealedBox,
+    ServerRole, SignedTeamLink, SignedUserLink, SymKey, TeamId, TeamLinkPayload, TeamRole,
+    TeamSigChainBody, UserId, UserLinkPayload, UserLinkSigner, UserSigChainBody, VerifiedTeamState,
+    VerifiedUserState, DEVICE_PROVISION_COUNTERSIG_DOMAIN,
+};
+use encollab_proto::{
+    extract_closing_issue_keys, extract_issue_keys, AdminInviteSummary, AdminTeamSummary,
+    AdminUserSummary, AllocateIssueSeqRequest, AllocateIssueSeqResponse, AppendEventsRequest,
+    AppendEventsResponse, CalendarInviteDetails, CommitTeamLinkRequest, CommitTeamLinkResponse,
+    CommitUserLinkRequest, CommitUserLinkResponse, CreateInviteRequest, CreateInviteResponse,
+    CreateTeamRequest, CreateTeamResponse, EncryptedPackRef, EventPayload, FetchEventsRequest,
+    FetchEventsResponse, FileChunkRef, GitCasRefRequest, GitCasRefResponse, GitRefPlaintextState,
+    HlcTimestamp, InboxMessage, InboxSendRequest, IssueLinkRelation, IssueLinkTarget,
+    IssueScalarField, MerkleProofResponse, OprfEvalRequest, OprfEvalResponse, PrReviewVerdict,
+    PrState, RegisterRequest, RegisterResponse, RsvpStatus, SealedContactRequestBody,
+    SetUserRoleRequest, SignedEncryptedEvent, SignedGitRefHead, SnapshotRecord, SpaceId,
+    TeamSigChainResponse, UploadSnapshotRequest, UserSigChainResponse, UserTeamMembership,
+    GIT_REF_DOMAIN, SNAPSHOT_DOMAIN,
+};
+
+use crate::keystore::KeystorePlaintext;
+use crate::local_db::{decode_chunks_json, LocalDb};
+use crate::transport::MtlsClient;
+
+const FILE_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunks
+const CONTACT_SIG_DOMAIN: &str = "encollab-v1-contact-request";
+const EPHEMERAL_SIG_DOMAIN: &str = "encollab-v1-ephemeral-msg";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EphemeralMessageView {
+    pub team_id: String,
+    pub room_name: String,
+    pub sender_user_id: String,
+    pub body: String,
+    pub timestamp_ms: i64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct UiPushEvent {
+    pub kind: String,
+    pub space_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payload: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct ClientEngine {
+    pub data_dir: PathBuf,
+    keystore_path: PathBuf,
+    keystore_salt: [u8; 16],
+    keystore_key: Arc<SymKey>,
+    pub ks: Arc<RwLock<KeystorePlaintext>>,
+    pub device: Arc<DeviceKeypair>,
+    pub transport: Arc<MtlsClient>,
+    pub db: Arc<LocalDb>,
+    hlc_last: Arc<Mutex<Option<HlcTimestamp>>>,
+    /// Cached verified User SigChains
+    user_cache: Arc<RwLock<HashMap<UserId, VerifiedUserState>>>,
+    /// Cached verified Team SigChains & recovered PTK rings
+    team_cache: Arc<RwLock<HashMap<TeamId, (VerifiedTeamState, BTreeMap<u32, SymKey>)>>>,
+    /// RAM-only ring buffer for NEVER-STORED ephemeral chat messages
+    ephemeral_buf: Arc<Mutex<HashMap<(TeamId, String), VecDeque<EphemeralMessageView>>>>,
+    /// Broadcast channel for live local Web UI updates over `/api/ws`
+    ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
+}
+
+fn save_keystore_with_optional_passphrase(
+    data_dir: &Path,
+    keystore_path: &Path,
+    ks: &KeystorePlaintext,
+    passphrase: &str,
+) -> anyhow::Result<([u8; 16], SymKey)> {
+    if passphrase.is_empty() {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let key = SymKey::random();
+        ks.save_with_derived_key(keystore_path, &salt, &key)?;
+        crate::keystore::save_autounlock_key(&data_dir.join("autounlock.key"), &key)?;
+        Ok((salt, key))
+    } else {
+        ks.save_encrypted(keystore_path, passphrase)
+    }
+}
+
+impl ClientEngine {
+    /// Register a brand-new user via RFC 9497 OPRF invite code over PQ-hybrid TLS 1.3
+    /// using an explicit out-of-band server CA certificate.
+    pub async fn register_with_invite(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: &str,
+        invite_code: &str,
+        display_name: &str,
+        passphrase: &str,
+    ) -> anyhow::Result<(Self, String)> {
+        Self::register_with_invite_opt_ca(
+            data_dir,
+            server_url,
+            Some(ca_cert_pem),
+            invite_code,
+            display_name,
+            passphrase,
+        )
+        .await
+    }
+
+    /// Register a brand-new user via RFC 9497 OPRF invite code over PQ-hybrid TLS 1.3.
+    /// When `ca_cert_pem` is `None`, NO out-of-band server CA file is required: the client
+    /// captures the server's TLS leaf certificate during `oprf_eval`, channel-binds the
+    /// OPRF invite proof tag directly to the leaf certificate's BLAKE3 hash (preventing
+    /// active MITM invite hijacking), and pins that exact certificate in the keystore.
+    /// Passing an empty `passphrase` stores a local `0600` keyfile so the client stays unlocked.
+    pub async fn register_with_invite_opt_ca(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: Option<&str>,
+        invite_code: &str,
+        display_name: &str,
+        passphrase: &str,
+    ) -> anyhow::Result<(Self, String)> {
+        std::fs::create_dir_all(data_dir)?;
+        let (anon_client, cap_slot) = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
+            Some(pem) => (MtlsClient::new(server_url, pem, None)?, None),
+            None => {
+                let (c, slot) = MtlsClient::new_bootstrap(server_url)?;
+                (c, Some(slot))
+            }
+        };
+
+        // Generate PQ-hybrid device keypair, 24-word backup paper key, and PUK_1
+        let device = DeviceKeypair::generate()?;
+        let paper = PaperKey::generate()?;
+        let paper_phrase = paper.phrase();
+        let (puk1, puk1_pub) = PukSecretPayload::generate(1)?;
+        let now = Utc::now().timestamp_millis();
+
+        let (user_id, link1) =
+            SignedUserLink::create_eldest(&device, paper.sign.public.clone(), puk1_pub, now)?;
+
+        // Step 1: OPRF blind invite code -> server never sees plaintext invite code
+        let (oprf_state, blinded) = client_blind_invite(invite_code)?;
+        let eval_resp: OprfEvalResponse = anon_client
+            .post_cbor(
+                "/v1/auth/oprf_eval",
+                &OprfEvalRequest {
+                    blinded_element: blinded,
+                },
+            )
+            .await?;
+
+        // Step 2: Unblind & bind proof tag to (challenge_nonce, link1_hash, device_id[, tls_leaf_hash])
+        let (reg_client, pinned_leaf_pem, proof_tag, tls_cert_bound) = match cap_slot {
+            Some(slot) => {
+                let leaf_der = slot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("failed to capture server TLS certificate"))?;
+                let leaf_hash = *blake3::hash(&leaf_der).as_bytes();
+                let leaf_pem = encollab_crypto::tls::cert_der_to_pem(&leaf_der);
+                let tag = oprf_state.finalize_proof_bound(
+                    invite_code,
+                    &eval_resp.evaluation_element,
+                    &eval_resp.challenge_nonce,
+                    link1.link_hash.as_bytes(),
+                    device.device_id().as_bytes(),
+                    &leaf_hash,
+                )?;
+                let pinned = MtlsClient::new_pinned_leaf(server_url, &leaf_pem, None)?;
+                (pinned, Some(leaf_pem), tag, true)
+            }
+            None => {
+                let tag = oprf_state.finalize_proof(
+                    invite_code,
+                    &eval_resp.evaluation_element,
+                    &eval_resp.challenge_nonce,
+                    link1.link_hash.as_bytes(),
+                    device.device_id().as_bytes(),
+                )?;
+                (anon_client, None, tag, false)
+            }
+        };
+
+        let link1_hash = link1.link_hash;
+        let reg_resp: RegisterResponse = reg_client
+            .post_cbor(
+                "/v1/auth/register",
+                &RegisterRequest {
+                    challenge_nonce: eval_resp.challenge_nonce,
+                    invite_proof_tag: proof_tag.to_vec(),
+                    link1,
+                    tls_cert_bound,
+                },
+            )
+            .await?;
+
+        assert_eq!(reg_resp.user_id, user_id);
+
+        let mut puks = BTreeMap::new();
+        puks.insert(1, puk1.clone());
+
+        let mut token_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut token_bytes);
+        let local_api_token = hex::encode(token_bytes);
+
+        let server_ca_pem = ca_cert_pem
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or(reg_resp.server_ca_pem.clone())
+            .unwrap_or_default();
+
+        let ks = KeystorePlaintext {
+            user_id,
+            display_name: display_name.to_string(),
+            server_role: reg_resp.server_role,
+            server_url: server_url.to_string(),
+            server_ca_pem,
+            server_cert_pem: pinned_leaf_pem,
+            client_cert_pem: reg_resp.client_cert_pem,
+            client_key_pem: reg_resp.client_key_pem,
+            device_secrets: device.export_secret_bytes(),
+            puks,
+            pinned_merkle_root: Some(reg_resp.merkle_root),
+            local_api_token,
+            paper_kem_pub: Some(paper.kem.public.clone()),
+        };
+
+        let keystore_path = data_dir.join("keystore.enc");
+        let (salt, ks_key) =
+            save_keystore_with_optional_passphrase(data_dir, &keystore_path, &ks, passphrase)?;
+
+        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)?;
+        // Record Link 2 wrapping PUK_1 to the 24-word Backup Paper Key KEM so recovery
+        // restores full decryption access to all history.
+        let paper_aad = format!("paper-puk:{}:1", user_id);
+        let paper_sealed = seal_box(&paper.kem.public, paper_aad.as_bytes(), &to_cbor(&puk1)?)?;
+        let link2 = SignedUserLink::sign_next(
+            UserSigChainBody {
+                seq: 2,
+                prev_hash: link1_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                signer: UserLinkSigner::Device(device.device_id()),
+                payload: UserLinkPayload::BackupPukForPaper {
+                    puk_gen: 1,
+                    sealed: paper_sealed,
+                },
+            },
+            &device.sign,
+        )?;
+        let commit2: CommitUserLinkResponse = engine
+            .transport
+            .post_cbor(
+                "/v1/user/sigchain/commit",
+                &CommitUserLinkRequest {
+                    user_id,
+                    link: link2,
+                    issue_cert_for_device: None,
+                },
+            )
+            .await?;
+        engine.verify_merkle_consistency(&commit2.merkle_root).await?;
+
+        // Record own contact entry so display name resolves locally
+        engine
+            .db
+            .upsert_contact(&user_id, display_name, true, "Me")?;
+        Ok((engine, paper_phrase))
+    }
+
+    pub fn open_existing(data_dir: &Path, passphrase: &str) -> anyhow::Result<Self> {
+        let keystore_path = data_dir.join("keystore.enc");
+        let (ks, salt, ks_key) = KeystorePlaintext::load_encrypted(&keystore_path, passphrase)?;
+        Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)
+    }
+
+    pub fn open_autounlock(data_dir: &Path) -> anyhow::Result<Self> {
+        let keystore_path = data_dir.join("keystore.enc");
+        let auto_path = data_dir.join("autounlock.key");
+        let ks_key = crate::keystore::load_autounlock_key(&auto_path)?;
+        let (ks, salt) = KeystorePlaintext::load_with_derived_key(&keystore_path, &ks_key)?;
+        Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)
+    }
+
+    pub fn is_autounlock_enabled(&self) -> bool {
+        self.data_dir.join("autounlock.key").exists()
+    }
+
+    pub fn enable_autounlock(&self) -> anyhow::Result<()> {
+        crate::keystore::save_autounlock_key(
+            &self.data_dir.join("autounlock.key"),
+            &self.keystore_key,
+        )
+    }
+
+    pub fn disable_autounlock(&self) -> anyhow::Result<()> {
+        let p = self.data_dir.join("autounlock.key");
+        if p.exists() {
+            std::fs::remove_file(p)?;
+        }
+        Ok(())
+    }
+
+    fn from_keystore(
+        data_dir: &Path,
+        keystore_path: PathBuf,
+        keystore_salt: [u8; 16],
+        keystore_key: SymKey,
+        ks: KeystorePlaintext,
+    ) -> anyhow::Result<Self> {
+        let device = Arc::new(ks.device_keypair()?);
+        let transport = Arc::new(MtlsClient::new_auto(
+            &ks.server_url,
+            &ks.server_ca_pem,
+            ks.server_cert_pem.as_deref(),
+            Some((&ks.client_cert_pem, &ks.client_key_pem)),
+        )?);
+        let db = Arc::new(LocalDb::open(&data_dir.join("local.sqlite"))?);
+        let (ui_tx, _) = tokio::sync::broadcast::channel(256);
+        Ok(Self {
+            data_dir: data_dir.to_path_buf(),
+            keystore_path,
+            keystore_salt,
+            keystore_key: Arc::new(keystore_key),
+            ks: Arc::new(RwLock::new(ks)),
+            device,
+            transport,
+            db,
+            hlc_last: Arc::new(Mutex::new(None)),
+            user_cache: Arc::new(RwLock::new(HashMap::new())),
+            team_cache: Arc::new(RwLock::new(HashMap::new())),
+            ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
+            ui_tx,
+        })
+    }
+
+    pub fn subscribe_ui_events(&self) -> tokio::sync::broadcast::Receiver<UiPushEvent> {
+        self.ui_tx.subscribe()
+    }
+
+    pub fn notify_ui(&self, kind: &str, space_id: &str) {
+        self.notify_ui_payload(kind, space_id, None);
+    }
+
+    pub fn notify_ui_payload(&self, kind: &str, space_id: &str, payload: Option<String>) {
+        let _ = self.ui_tx.send(UiPushEvent {
+            kind: kind.to_string(),
+            space_id: space_id.to_string(),
+            payload,
+        });
+    }
+
+    pub fn user_id(&self) -> UserId {
+        self.ks.read().unwrap().user_id
+    }
+
+    pub fn device_id(&self) -> DeviceId {
+        self.device.device_id()
+    }
+
+    pub fn server_role(&self) -> ServerRole {
+        self.ks.read().unwrap().server_role
+    }
+
+    pub fn display_name(&self) -> String {
+        self.ks.read().unwrap().display_name.clone()
+    }
+
+    pub fn local_api_token(&self) -> String {
+        self.ks.read().unwrap().local_api_token.clone()
+    }
+
+    pub fn pinned_merkle_root(&self) -> Option<MerkleRoot> {
+        self.ks.read().unwrap().pinned_merkle_root.clone()
+    }
+
+    /// Derive a 32-byte SFrame media encryption key for a team's ephemeral WebRTC call room.
+    pub async fn derive_sframe_room_key(
+        &self,
+        team_id: TeamId,
+        room_name: &str,
+    ) -> anyhow::Result<(u32, [u8; 32])> {
+        let (epoch, ptk) = self.get_space_current_key(SpaceId::Team(team_id)).await?;
+        let sframe_key =
+            ptk.derive_subkey_with_salt("encollab-v1-webrtc-sframe-key", room_name.as_bytes());
+        Ok((epoch, *sframe_key.as_bytes()))
+    }
+
+    fn next_hlc(&self) -> HlcTimestamp {
+        let mut guard = self.hlc_last.lock().unwrap();
+        let ts = HlcTimestamp::now(&self.device.device_id(), *guard);
+        *guard = Some(ts);
+        ts
+    }
+
+    fn persist_keystore(&self) -> anyhow::Result<()> {
+        let ks = self.ks.read().unwrap().clone();
+        ks.save_with_derived_key(&self.keystore_path, &self.keystore_salt, &self.keystore_key)?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Merkle Transparency Log Consistency Verification (Anti-Rollback)
+    // ========================================================================
+
+    pub async fn verify_merkle_consistency(&self, observed_root: &MerkleRoot) -> anyhow::Result<()> {
+        let pinned = self.ks.read().unwrap().pinned_merkle_root.clone();
+        if let Some(prev) = pinned {
+            if observed_root.tree_size < prev.tree_size {
+                let msg = format!(
+                    "SERVER ROLLBACK DETECTED: merkle tree shrank from {} to {}",
+                    prev.tree_size, observed_root.tree_size
+                );
+                let _ = self.db.record_security_alert("merkle", &msg);
+                anyhow::bail!(msg);
+            }
+            if observed_root.tree_size == prev.tree_size && observed_root.root_hash != prev.root_hash
+            {
+                let msg = "SERVER EQUIVOCATION DETECTED: merkle root changed at same tree_size";
+                let _ = self.db.record_security_alert("merkle", msg);
+                anyhow::bail!(msg);
+            }
+            if observed_root.tree_size > prev.tree_size {
+                let proof_resp: MerkleProofResponse = self
+                    .transport
+                    .get_cbor(&format!("/v1/merkle/proof?from_size={}", prev.tree_size))
+                    .await?;
+                let cproof = proof_resp
+                    .consistency
+                    .ok_or_else(|| anyhow::anyhow!("server omitted merkle consistency proof"))?;
+                if let Err(e) = verify_consistency(&prev, &proof_resp.root, &cproof) {
+                    let msg = format!("MERKLE CONSISTENCY FAILURE: {e}");
+                    let _ = self.db.record_security_alert("merkle", &msg);
+                    anyhow::bail!(msg);
+                }
+                self.ks.write().unwrap().pinned_merkle_root = Some(proof_resp.root);
+                self.persist_keystore()?;
+                return Ok(());
+            }
+        } else {
+            self.ks.write().unwrap().pinned_merkle_root = Some(observed_root.clone());
+            self.persist_keystore()?;
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Multi-Device Provisioning & Device Revocation
+    // ========================================================================
+
+    /// Provision a second device onto this user's SigChain (returns the new device's ClientEngine).
+    pub async fn provision_new_device(
+        &self,
+        new_device_dir: &Path,
+        new_passphrase: &str,
+    ) -> anyhow::Result<Self> {
+        let uid = self.user_id();
+        let state = self.fetch_and_verify_user(&uid).await?;
+        let new_dev = DeviceKeypair::generate()?;
+        let new_dev_id = new_dev.device_id();
+        let next_seq = state.head_seq + 1;
+
+        // New device countersigns (user_id, seq, prev_hash, new_device_id)
+        let mut cs_msg = Vec::new();
+        cs_msg.extend_from_slice(uid.as_bytes());
+        cs_msg.extend_from_slice(&next_seq.to_be_bytes());
+        cs_msg.extend_from_slice(state.head_hash.as_bytes());
+        cs_msg.extend_from_slice(new_dev_id.as_bytes());
+        let countersig = new_dev
+            .sign
+            .sign(DEVICE_PROVISION_COUNTERSIG_DOMAIN, &cs_msg)?;
+
+        let current_puk = self
+            .ks
+            .read()
+            .unwrap()
+            .current_puk()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing current PUK"))?;
+        let puk_box = wrap_puk_for_device(&uid, new_dev_id, &new_dev.kem.public, &current_puk)?;
+
+        let link = SignedUserLink::sign_next(
+            UserSigChainBody {
+                seq: next_seq,
+                prev_hash: state.head_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                signer: UserLinkSigner::Device(self.device_id()),
+                payload: UserLinkPayload::ProvisionDevice {
+                    new_device: new_dev.public_bundle(),
+                    new_device_countersig: countersig,
+                    puk_box_for_new_device: puk_box,
+                },
+            },
+            &self.device.sign,
+        )?;
+
+        let resp: CommitUserLinkResponse = self
+            .transport
+            .post_cbor(
+                "/v1/user/sigchain/commit",
+                &CommitUserLinkRequest {
+                    user_id: uid,
+                    link,
+                    issue_cert_for_device: Some(new_dev_id),
+                },
+            )
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+
+        let (cert_pem, key_pem) = match (resp.issued_cert_pem, resp.issued_key_pem) {
+            (Some(c), Some(k)) => (c, k),
+            _ => anyhow::bail!("server did not issue cert for provisioned device"),
+        };
+
+        let ks_old = self.ks.read().unwrap().clone();
+        let mut token_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut token_bytes);
+
+        let new_ks = KeystorePlaintext {
+            user_id: uid,
+            display_name: ks_old.display_name,
+            server_role: ks_old.server_role,
+            server_url: ks_old.server_url,
+            server_ca_pem: ks_old.server_ca_pem,
+            server_cert_pem: ks_old.server_cert_pem,
+            client_cert_pem: cert_pem,
+            client_key_pem: key_pem,
+            device_secrets: new_dev.export_secret_bytes(),
+            puks: ks_old.puks,
+            pinned_merkle_root: Some(resp.merkle_root),
+            local_api_token: hex::encode(token_bytes),
+            paper_kem_pub: ks_old.paper_kem_pub,
+        };
+        std::fs::create_dir_all(new_device_dir)?;
+        let ks_path = new_device_dir.join("keystore.enc");
+        let (salt, ks_key) = save_keystore_with_optional_passphrase(
+            new_device_dir,
+            &ks_path,
+            &new_ks,
+            new_passphrase,
+        )?;
+        Self::from_keystore(new_device_dir, ks_path, salt, ks_key, new_ks)
+    }
+
+    /// Recover full account access on a brand-new device using UserID + 24-word Backup Paper Key.
+    pub async fn recover_with_paper_key(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: &str,
+        user_id: UserId,
+        paper_phrase: &str,
+        display_name: &str,
+        passphrase: &str,
+    ) -> anyhow::Result<Self> {
+        Self::recover_with_paper_key_opt_ca(
+            data_dir,
+            server_url,
+            Some(ca_cert_pem),
+            user_id,
+            paper_phrase,
+            display_name,
+            passphrase,
+        )
+        .await
+    }
+
+    pub async fn recover_with_paper_key_opt_ca(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: Option<&str>,
+        user_id: UserId,
+        paper_phrase: &str,
+        display_name: &str,
+        passphrase: &str,
+    ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(data_dir)?;
+        let (anon_client, cap_slot) = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
+            Some(pem) => (MtlsClient::new(server_url, pem, None)?, None),
+            None => {
+                let (c, slot) = MtlsClient::new_bootstrap(server_url)?;
+                (c, Some(slot))
+            }
+        };
+        let paper = PaperKey::from_phrase(paper_phrase)?;
+
+        let sig_resp: UserSigChainResponse = anon_client
+            .get_cbor(&format!("/v1/auth/sigchain/{}", user_id.encode()))
+            .await?;
+        let pinned_leaf_pem = match cap_slot {
+            Some(slot) => {
+                let leaf_der = slot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("failed to capture server TLS certificate"))?;
+                Some(encollab_crypto::tls::cert_der_to_pem(&leaf_der))
+            }
+            None => None,
+        };
+        let state = VerifiedUserState::verify_chain(Some(&user_id), &sig_resp.links)?;
+        if state.paper_key_pub != paper.sign.public {
+            anyhow::bail!("24-word Backup Paper Key does not match this UserID's SigChain");
+        }
+
+        // Unwrap PUKs backed up to the Paper Key + walk reverse chain downward
+        let mut puks: BTreeMap<u32, PukSecretPayload> = BTreeMap::new();
+        for (&puk_gen, boxed) in &state.paper_puk_boxes {
+            let aad = format!("paper-puk:{}:{}", user_id, puk_gen);
+            if let Ok(pt) = open_box(&paper.kem, aad.as_bytes(), boxed) {
+                if let Ok(puk) = from_cbor::<PukSecretPayload>(&pt) {
+                    puks.insert(puk_gen, puk);
+                }
+            }
+        }
+        if let Some(&max_g) = puks.keys().next_back() {
+            for g in (2..=max_g).rev() {
+                if !puks.contains_key(&(g - 1)) {
+                    if let (Some(cur), Some(env)) = (puks.get(&g), state.wrapped_prev_puks.get(&g))
+                    {
+                        let prev = unwrap_prev_puk(&user_id, cur, g - 1, env)?;
+                        puks.insert(g - 1, prev);
+                    }
+                }
+            }
+        }
+        let current_puk = puks
+            .get(&state.current_puk_gen)
+            .or_else(|| puks.values().next_back())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("no PUK backup box found for paper key"))?;
+
+        let new_dev = DeviceKeypair::generate()?;
+        let new_dev_id = new_dev.device_id();
+        let next_seq = state.head_seq + 1;
+
+        let mut cs_msg = Vec::new();
+        cs_msg.extend_from_slice(user_id.as_bytes());
+        cs_msg.extend_from_slice(&next_seq.to_be_bytes());
+        cs_msg.extend_from_slice(state.head_hash.as_bytes());
+        cs_msg.extend_from_slice(new_dev_id.as_bytes());
+        let countersig = new_dev
+            .sign
+            .sign(DEVICE_PROVISION_COUNTERSIG_DOMAIN, &cs_msg)?;
+        let puk_box = wrap_puk_for_device(&user_id, new_dev_id, &new_dev.kem.public, &current_puk)?;
+
+        let link = SignedUserLink::sign_next(
+            UserSigChainBody {
+                seq: next_seq,
+                prev_hash: state.head_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                signer: UserLinkSigner::PaperKey,
+                payload: UserLinkPayload::ProvisionDevice {
+                    new_device: new_dev.public_bundle(),
+                    new_device_countersig: countersig,
+                    puk_box_for_new_device: puk_box,
+                },
+            },
+            &paper.sign,
+        )?;
+
+        let reg_resp: RegisterResponse = anon_client
+            .post_cbor(
+                "/v1/auth/recover",
+                &CommitUserLinkRequest {
+                    user_id,
+                    link,
+                    issue_cert_for_device: Some(new_dev_id),
+                },
+            )
+            .await?;
+
+        let mut token_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut token_bytes);
+        let server_ca_pem = ca_cert_pem
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .or(reg_resp.server_ca_pem.clone())
+            .unwrap_or_default();
+        let ks = KeystorePlaintext {
+            user_id,
+            display_name: display_name.to_string(),
+            server_role: reg_resp.server_role,
+            server_url: server_url.to_string(),
+            server_ca_pem,
+            server_cert_pem: pinned_leaf_pem,
+            client_cert_pem: reg_resp.client_cert_pem,
+            client_key_pem: reg_resp.client_key_pem,
+            device_secrets: new_dev.export_secret_bytes(),
+            puks,
+            pinned_merkle_root: Some(reg_resp.merkle_root),
+            local_api_token: hex::encode(token_bytes),
+            paper_kem_pub: Some(paper.kem.public),
+        };
+
+        let keystore_path = data_dir.join("keystore.enc");
+        let (salt, ks_key) =
+            save_keystore_with_optional_passphrase(data_dir, &keystore_path, &ks, passphrase)?;
+        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)?;
+        engine
+            .db
+            .upsert_contact(&user_id, display_name, true, "Me")?;
+        Ok(engine)
+    }
+
+    // --- Two-Step Interactive Device Pairing (New Device <-> Existing Device) ---
+
+    /// Step 1 (on new/unlinked device): Generate pending DeviceKeypair, countersign, and return `(request_b64, sas_code)`.
+    pub async fn create_pairing_request(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: &str,
+        user_id: UserId,
+    ) -> anyhow::Result<(String, String)> {
+        Self::create_pairing_request_opt_ca(data_dir, server_url, Some(ca_cert_pem), user_id).await
+    }
+
+    pub async fn create_pairing_request_opt_ca(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: Option<&str>,
+        user_id: UserId,
+    ) -> anyhow::Result<(String, String)> {
+        use base64::Engine as _;
+        std::fs::create_dir_all(data_dir)?;
+        let anon_client = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
+            Some(pem) => MtlsClient::new(server_url, pem, None)?,
+            None => MtlsClient::new_bootstrap(server_url)?.0,
+        };
+        let sig_resp: UserSigChainResponse = anon_client
+            .get_cbor(&format!("/v1/auth/sigchain/{}", user_id.encode()))
+            .await?;
+        let state = VerifiedUserState::verify_chain(Some(&user_id), &sig_resp.links)?;
+
+        let new_dev = DeviceKeypair::generate()?;
+        let new_dev_id = new_dev.device_id();
+        let next_seq = state.head_seq + 1;
+
+        let mut cs_msg = Vec::new();
+        cs_msg.extend_from_slice(user_id.as_bytes());
+        cs_msg.extend_from_slice(&next_seq.to_be_bytes());
+        cs_msg.extend_from_slice(state.head_hash.as_bytes());
+        cs_msg.extend_from_slice(new_dev_id.as_bytes());
+        let countersig = new_dev
+            .sign
+            .sign(DEVICE_PROVISION_COUNTERSIG_DOMAIN, &cs_msg)?;
+
+        let pending = PendingPairingSecrets {
+            user_id,
+            device_secrets: new_dev.export_secret_bytes(),
+        };
+        std::fs::write(data_dir.join("pending_pair.cbor"), to_cbor(&pending)?)?;
+
+        let req = PairingRequestWire {
+            user_id,
+            seq: next_seq,
+            prev_hash: state.head_hash,
+            new_device: new_dev.public_bundle(),
+            countersig,
+        };
+        let req_bytes = to_cbor(&req)?;
+        let sas_hash = Hash32::hash_domain("encollab-v1-pair-sas", &req_bytes);
+        let sas_code = sas_hash.to_hex()[..8].to_uppercase();
+        let req_b64 = base64::engine::general_purpose::STANDARD.encode(&req_bytes);
+        Ok((req_b64, sas_code))
+    }
+
+    /// Step 2 (on existing unlocked device): Verify Pairing Request, commit ProvisionDevice to server,
+    /// and seal credentials + PUK ring to the new device's PQ-hybrid KEM key.
+    pub async fn approve_pairing_request(
+        &self,
+        request_b64: &str,
+    ) -> anyhow::Result<(String, String)> {
+        use base64::Engine as _;
+        let req_bytes = base64::engine::general_purpose::STANDARD.decode(request_b64.trim())?;
+        let sas_hash = Hash32::hash_domain("encollab-v1-pair-sas", &req_bytes);
+        let sas_code = sas_hash.to_hex()[..8].to_uppercase();
+
+        let req: PairingRequestWire = from_cbor(&req_bytes)?;
+        if req.user_id != self.user_id() {
+            anyhow::bail!("pairing request belongs to a different UserID");
+        }
+        let state = self.fetch_and_verify_user(&self.user_id()).await?;
+        if req.seq != state.head_seq + 1 || req.prev_hash != state.head_hash {
+            anyhow::bail!("pairing request is stale; regenerate on new device");
+        }
+        let new_dev_id = req.new_device.device_id();
+        let current_puk = self
+            .ks
+            .read()
+            .unwrap()
+            .current_puk()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing current PUK"))?;
+        let puk_box =
+            wrap_puk_for_device(&self.user_id(), new_dev_id, &req.new_device.kem, &current_puk)?;
+
+        let link = SignedUserLink::sign_next(
+            UserSigChainBody {
+                seq: req.seq,
+                prev_hash: req.prev_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                signer: UserLinkSigner::Device(self.device_id()),
+                payload: UserLinkPayload::ProvisionDevice {
+                    new_device: req.new_device.clone(),
+                    new_device_countersig: req.countersig,
+                    puk_box_for_new_device: puk_box,
+                },
+            },
+            &self.device.sign,
+        )?;
+
+        let resp: CommitUserLinkResponse = self
+            .transport
+            .post_cbor(
+                "/v1/user/sigchain/commit",
+                &CommitUserLinkRequest {
+                    user_id: self.user_id(),
+                    link,
+                    issue_cert_for_device: Some(new_dev_id),
+                },
+            )
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+
+        let (cert_pem, key_pem) = match (resp.issued_cert_pem, resp.issued_key_pem) {
+            (Some(c), Some(k)) => (c, k),
+            _ => anyhow::bail!("server omitted device certificate"),
+        };
+
+        let ks_cur = self.ks.read().unwrap().clone();
+        let secret_payload = PairingApprovalSecret {
+            user_id: ks_cur.user_id,
+            display_name: ks_cur.display_name,
+            server_role: ks_cur.server_role,
+            client_cert_pem: cert_pem,
+            client_key_pem: key_pem,
+            puks: ks_cur.puks,
+            merkle_root: resp.merkle_root,
+            paper_kem_pub: ks_cur.paper_kem_pub,
+            server_ca_pem: ks_cur.server_ca_pem,
+            server_cert_pem: ks_cur.server_cert_pem,
+        };
+        let sealed = seal_box(
+            &req.new_device.kem,
+            b"encollab-v1-pair-approval",
+            &to_cbor(&secret_payload)?,
+        )?;
+        let approval_b64 = base64::engine::general_purpose::STANDARD.encode(to_cbor(&sealed)?);
+        Ok((sas_code, approval_b64))
+    }
+
+    /// Step 3 (on new device): Open sealed Pairing Approval Bundle and initialize keystore.
+    pub fn complete_pairing_request(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: &str,
+        approval_b64: &str,
+        passphrase: &str,
+    ) -> anyhow::Result<Self> {
+        Self::complete_pairing_request_opt_ca(
+            data_dir,
+            server_url,
+            Some(ca_cert_pem),
+            approval_b64,
+            passphrase,
+        )
+    }
+
+    pub fn complete_pairing_request_opt_ca(
+        data_dir: &Path,
+        server_url: &str,
+        ca_cert_pem: Option<&str>,
+        approval_b64: &str,
+        passphrase: &str,
+    ) -> anyhow::Result<Self> {
+        use base64::Engine as _;
+        let pending_path = data_dir.join("pending_pair.cbor");
+        let pending: PendingPairingSecrets = from_cbor(&std::fs::read(&pending_path)?)?;
+        let new_dev = DeviceKeypair::from_secret_bytes(&pending.device_secrets)?;
+
+        let sealed_bytes = base64::engine::general_purpose::STANDARD.decode(approval_b64.trim())?;
+        let sealed: SealedBox = from_cbor(&sealed_bytes)?;
+        let pt = open_box(&new_dev.kem, b"encollab-v1-pair-approval", &sealed)?;
+        let payload: PairingApprovalSecret = from_cbor(&pt)?;
+        if payload.user_id != pending.user_id {
+            anyhow::bail!("approval UserID mismatch");
+        }
+
+        let mut token_bytes = [0u8; 24];
+        OsRng.fill_bytes(&mut token_bytes);
+        let server_ca_pem = ca_cert_pem
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or(payload.server_ca_pem);
+        let ks = KeystorePlaintext {
+            user_id: payload.user_id,
+            display_name: payload.display_name.clone(),
+            server_role: payload.server_role,
+            server_url: server_url.to_string(),
+            server_ca_pem,
+            server_cert_pem: payload.server_cert_pem,
+            client_cert_pem: payload.client_cert_pem,
+            client_key_pem: payload.client_key_pem,
+            device_secrets: pending.device_secrets,
+            puks: payload.puks,
+            pinned_merkle_root: Some(payload.merkle_root),
+            local_api_token: hex::encode(token_bytes),
+            paper_kem_pub: payload.paper_kem_pub,
+        };
+        let keystore_path = data_dir.join("keystore.enc");
+        let (salt, ks_key) =
+            save_keystore_with_optional_passphrase(data_dir, &keystore_path, &ks, passphrase)?;
+        let _ = std::fs::remove_file(&pending_path);
+        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)?;
+        engine
+            .db
+            .upsert_contact(&payload.user_id, &payload.display_name, true, "Me")?;
+        Ok(engine)
+    }
+
+    /// Revoke another device on this user's SigChain and rotate PUK_g -> PUK_{g+1}.
+    pub async fn revoke_device(&self, target_device_id: DeviceId) -> anyhow::Result<u32> {
+        let uid = self.user_id();
+        let state = self.fetch_and_verify_user(&uid).await?;
+        let prev_puk = self
+            .ks
+            .read()
+            .unwrap()
+            .current_puk()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("missing current PUK"))?;
+        let new_gen = state.current_puk_gen + 1;
+        let (new_puk, new_puk_pub) = PukSecretPayload::generate(new_gen)?;
+
+        let mut boxes = Vec::new();
+        for (did, bundle) in &state.active_devices {
+            if *did == target_device_id {
+                continue;
+            }
+            boxes.push(wrap_puk_for_device(&uid, *did, &bundle.kem, &new_puk)?);
+        }
+        let wrapped_prev = wrap_prev_puk(&uid, &new_puk, &prev_puk)?;
+
+        let link = SignedUserLink::sign_next(
+            UserSigChainBody {
+                seq: state.head_seq + 1,
+                prev_hash: state.head_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                signer: UserLinkSigner::Device(self.device_id()),
+                payload: UserLinkPayload::RevokeDevice {
+                    target_device_id,
+                    new_puk_gen: new_gen,
+                    new_puk_kem_pub: new_puk_pub,
+                    puk_boxes: boxes,
+                    wrapped_prev_puk: wrapped_prev,
+                },
+            },
+            &self.device.sign,
+        )?;
+
+        let resp: CommitUserLinkResponse = self
+            .transport
+            .post_cbor(
+                "/v1/user/sigchain/commit",
+                &CommitUserLinkRequest {
+                    user_id: uid,
+                    link,
+                    issue_cert_for_device: None,
+                },
+            )
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+
+        let paper_pub_opt = self.ks.read().unwrap().paper_kem_pub.clone();
+        if let Some(paper_kem_pub) = paper_pub_opt {
+            let st_after = self.fetch_and_verify_user(&uid).await?;
+            let aad = format!("paper-puk:{}:{}", uid, new_gen);
+            let sealed = seal_box(&paper_kem_pub, aad.as_bytes(), &to_cbor(&new_puk)?)?;
+            let backup_link = SignedUserLink::sign_next(
+                UserSigChainBody {
+                    seq: st_after.head_seq + 1,
+                    prev_hash: st_after.head_hash,
+                    timestamp_ms: Utc::now().timestamp_millis(),
+                    signer: UserLinkSigner::Device(self.device_id()),
+                    payload: UserLinkPayload::BackupPukForPaper {
+                        puk_gen: new_gen,
+                        sealed,
+                    },
+                },
+                &self.device.sign,
+            )?;
+            let r2: CommitUserLinkResponse = self
+                .transport
+                .post_cbor(
+                    "/v1/user/sigchain/commit",
+                    &CommitUserLinkRequest {
+                        user_id: uid,
+                        link: backup_link,
+                        issue_cert_for_device: None,
+                    },
+                )
+                .await?;
+            self.verify_merkle_consistency(&r2.merkle_root).await?;
+        }
+
+        self.ks.write().unwrap().puks.insert(new_gen, new_puk);
+        self.persist_keystore()?;
+        Ok(new_gen)
+    }
+
+    // ========================================================================
+    // User & Team SigChain Resolution + Team Management
+    // ========================================================================
+
+    pub async fn fetch_and_verify_user(&self, user_id: &UserId) -> anyhow::Result<VerifiedUserState> {
+        let resp: UserSigChainResponse = self
+            .transport
+            .get_cbor(&format!("/v1/user/{}/sigchain", user_id.encode()))
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+        let verified = VerifiedUserState::verify_chain(Some(user_id), &resp.links)?;
+        self.user_cache.write().unwrap().insert(*user_id, verified.clone());
+        Ok(verified)
+    }
+
+    pub async fn list_my_teams(&self) -> anyhow::Result<Vec<UserTeamMembership>> {
+        Ok(self.transport.get_cbor("/v1/user/me/teams").await?)
+    }
+
+    pub async fn create_team(
+        &self,
+        name: &str,
+        description: &str,
+        issue_prefix: &str,
+    ) -> anyhow::Result<TeamId> {
+        let uid = self.user_id();
+        let (puk_gen, puk_pub) = {
+            let ks = self.ks.read().unwrap();
+            let g = ks.current_puk_gen();
+            let p = ks
+                .puks
+                .get(&g)
+                .ok_or_else(|| anyhow::anyhow!("missing current puk"))?
+                .kem_keypair()?
+                .public;
+            (g, p)
+        };
+
+        let (team_id, _ptk_1, link1) = SignedTeamLink::create_genesis(
+            uid,
+            &self.device,
+            puk_gen,
+            &puk_pub,
+            None,
+            Utc::now().timestamp_millis(),
+        )?;
+
+        let resp: CreateTeamResponse = self
+            .transport
+            .post_cbor("/v1/team/create", &CreateTeamRequest { link1 })
+            .await?;
+        assert_eq!(resp.team_id, team_id);
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+
+        // Refresh cache and publish initial encrypted workspace metadata + #general channel
+        self.refresh_team(&team_id).await?;
+        let space = SpaceId::Team(team_id);
+        self.publish_event(
+            space,
+            EventPayload::WorkspaceMetaUpdate {
+                name: name.to_string(),
+                description: description.to_string(),
+                issue_prefix: issue_prefix.to_uppercase(),
+                kanban_columns: vec![
+                    "Backlog".into(),
+                    "In Progress".into(),
+                    "Review".into(),
+                    "Done".into(),
+                ],
+            },
+        )
+        .await?;
+        self.publish_event(
+            space,
+            EventPayload::ChannelCreate {
+                channel_id: "general".into(),
+                name: "general".into(),
+                topic: "Team discussion".into(),
+            },
+        )
+        .await?;
+
+        Ok(team_id)
+    }
+
+    pub async fn refresh_team(
+        &self,
+        team_id: &TeamId,
+    ) -> anyhow::Result<(VerifiedTeamState, BTreeMap<u32, SymKey>)> {
+        let resp: TeamSigChainResponse = self
+            .transport
+            .get_cbor(&format!("/v1/team/{}/sigchain", team_id.encode()))
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+
+        // Fetch & verify all user sigchains referenced as link authors
+        for link in &resp.links {
+            let body = link.decode_body()?;
+            if !self.user_cache.read().unwrap().contains_key(&body.author_user_id) {
+                self.fetch_and_verify_user(&body.author_user_id).await?;
+            }
+        }
+
+        let verified = {
+            let ucache = self.user_cache.read().unwrap();
+            VerifiedTeamState::verify_chain(Some(team_id), &resp.links, |uid, did| {
+                ucache.get(uid).and_then(|u| u.device_sign_key(did))
+            })?
+        };
+
+        let my_uid = self.user_id();
+        let my_puks = self.ks.read().unwrap().puks.clone();
+        let ring = verified.recover_ptk_ring(&my_uid, &my_puks)?;
+        self.team_cache
+            .write()
+            .unwrap()
+            .insert(*team_id, (verified.clone(), ring.clone()));
+        Ok((verified, ring))
+    }
+
+    pub async fn add_team_member(
+        &self,
+        team_id: &TeamId,
+        target_user_id: UserId,
+        role: TeamRole,
+    ) -> anyhow::Result<()> {
+        let (team_state, ring) = self.refresh_team(team_id).await?;
+        let target_user = self.fetch_and_verify_user(&target_user_id).await?;
+        let target_puk_pub = target_user
+            .current_puk_kem_pub()
+            .ok_or_else(|| anyhow::anyhow!("target user has no active PUK"))?;
+
+        let cur_ptk = ring
+            .get(&team_state.current_ptk_gen)
+            .ok_or_else(|| anyhow::anyhow!("missing current PTK"))?;
+        let kb = wrap_ptk_for_member(
+            team_id,
+            target_user_id,
+            target_user.current_puk_gen,
+            target_puk_pub,
+            team_state.current_ptk_gen,
+            cur_ptk,
+        )?;
+
+        let link = SignedTeamLink::sign_next(
+            TeamSigChainBody {
+                seq: team_state.head_seq + 1,
+                prev_hash: team_state.head_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                author_user_id: self.user_id(),
+                author_device_id: self.device_id(),
+                payload: TeamLinkPayload::AddMember {
+                    target_user_id,
+                    role,
+                    key_boxes: vec![kb],
+                },
+            },
+            &self.device,
+        )?;
+
+        let resp: CommitTeamLinkResponse = self
+            .transport
+            .post_cbor(
+                "/v1/team/sigchain/commit",
+                &CommitTeamLinkRequest {
+                    team_id: *team_id,
+                    link,
+                },
+            )
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+        self.refresh_team(team_id).await?;
+        Ok(())
+    }
+
+    /// Remove a member from a team and atomically rotate PTK_g -> PTK_{g+1} so the
+    /// removed member cannot decrypt any future data even with full server access.
+    pub async fn remove_team_member(
+        &self,
+        team_id: &TeamId,
+        target_user_id: UserId,
+    ) -> anyhow::Result<u32> {
+        let (team_state, ring) = self.refresh_team(team_id).await?;
+        let prev_gen = team_state.current_ptk_gen;
+        let prev_ptk = ring
+            .get(&prev_gen)
+            .ok_or_else(|| anyhow::anyhow!("missing previous PTK"))?;
+        let new_gen = prev_gen + 1;
+        let new_ptk = SymKey::random();
+
+        let mut boxes = Vec::new();
+        for &member_uid in team_state.members.keys() {
+            if member_uid == target_user_id {
+                continue;
+            }
+            let ustate = self.fetch_and_verify_user(&member_uid).await?;
+            let puk_pub = ustate
+                .current_puk_kem_pub()
+                .ok_or_else(|| anyhow::anyhow!("member missing PUK"))?;
+            boxes.push(wrap_ptk_for_member(
+                team_id,
+                member_uid,
+                ustate.current_puk_gen,
+                puk_pub,
+                new_gen,
+                &new_ptk,
+            )?);
+        }
+        let wrapped_prev = wrap_prev_ptk(team_id, new_gen, &new_ptk, prev_gen, prev_ptk)?;
+
+        let link = SignedTeamLink::sign_next(
+            TeamSigChainBody {
+                seq: team_state.head_seq + 1,
+                prev_hash: team_state.head_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                author_user_id: self.user_id(),
+                author_device_id: self.device_id(),
+                payload: TeamLinkPayload::RemoveMember {
+                    target_user_id,
+                    new_ptk_gen: new_gen,
+                    key_boxes: boxes,
+                    wrapped_prev_ptk: wrapped_prev,
+                },
+            },
+            &self.device,
+        )?;
+
+        let resp: CommitTeamLinkResponse = self
+            .transport
+            .post_cbor(
+                "/v1/team/sigchain/commit",
+                &CommitTeamLinkRequest {
+                    team_id: *team_id,
+                    link,
+                },
+            )
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+        self.refresh_team(team_id).await?;
+        Ok(new_gen)
+    }
+
+    pub async fn change_team_member_role(
+        &self,
+        team_id: &TeamId,
+        target_user_id: UserId,
+        new_role: TeamRole,
+    ) -> anyhow::Result<()> {
+        let (team_state, ring) = self.refresh_team(team_id).await?;
+        let old_role = team_state
+            .members
+            .get(&target_user_id)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("target is not a team member"))?;
+        let demoting = new_role < old_role;
+
+        let (rotated_ptk_gen, key_boxes, wrapped_prev_ptk) = if demoting {
+            let prev_gen = team_state.current_ptk_gen;
+            let prev_ptk = ring.get(&prev_gen).ok_or_else(|| anyhow::anyhow!("missing PTK"))?;
+            let new_gen = prev_gen + 1;
+            let new_ptk = SymKey::random();
+            let mut boxes = Vec::new();
+            for &member_uid in team_state.members.keys() {
+                let ustate = self.fetch_and_verify_user(&member_uid).await?;
+                let puk_pub = ustate.current_puk_kem_pub().unwrap();
+                boxes.push(wrap_ptk_for_member(
+                    team_id,
+                    member_uid,
+                    ustate.current_puk_gen,
+                    puk_pub,
+                    new_gen,
+                    &new_ptk,
+                )?);
+            }
+            let wrapped = wrap_prev_ptk(team_id, new_gen, &new_ptk, prev_gen, prev_ptk)?;
+            (Some(new_gen), boxes, Some(wrapped))
+        } else {
+            (None, vec![], None)
+        };
+
+        let link = SignedTeamLink::sign_next(
+            TeamSigChainBody {
+                seq: team_state.head_seq + 1,
+                prev_hash: team_state.head_hash,
+                timestamp_ms: Utc::now().timestamp_millis(),
+                author_user_id: self.user_id(),
+                author_device_id: self.device_id(),
+                payload: TeamLinkPayload::ChangeRole {
+                    target_user_id,
+                    new_role,
+                    rotated_ptk_gen,
+                    key_boxes,
+                    wrapped_prev_ptk,
+                },
+            },
+            &self.device,
+        )?;
+
+        let resp: CommitTeamLinkResponse = self
+            .transport
+            .post_cbor(
+                "/v1/team/sigchain/commit",
+                &CommitTeamLinkRequest {
+                    team_id: *team_id,
+                    link,
+                },
+            )
+            .await?;
+        self.verify_merkle_consistency(&resp.merkle_root).await?;
+        self.refresh_team(team_id).await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Event Publishing & Cryptographically Verified Sync
+    // ========================================================================
+
+    pub async fn get_space_current_key(&self, space_id: SpaceId) -> anyhow::Result<(u32, SymKey)> {
+        match space_id {
+            SpaceId::Personal(uid) => {
+                if uid != self.user_id() {
+                    anyhow::bail!("cannot access another user's personal key");
+                }
+                let ks = self.ks.read().unwrap();
+                let g = ks.current_puk_gen();
+                let key = ks
+                    .puks
+                    .get(&g)
+                    .ok_or_else(|| anyhow::anyhow!("missing personal PUK"))?
+                    .vault_key()?;
+                Ok((g, key))
+            }
+            SpaceId::Team(tid) => {
+                if !self.team_cache.read().unwrap().contains_key(&tid) {
+                    self.refresh_team(&tid).await?;
+                }
+                let guard = self.team_cache.read().unwrap();
+                let (st, ring) = guard
+                    .get(&tid)
+                    .ok_or_else(|| anyhow::anyhow!("team not loaded"))?;
+                let g = st.current_ptk_gen;
+                let key = ring
+                    .get(&g)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("no PTK for epoch {g} (removed?)"))?;
+                Ok((g, key))
+            }
+        }
+    }
+
+    pub async fn get_space_key_for_epoch(
+        &self,
+        space_id: SpaceId,
+        epoch: u32,
+    ) -> anyhow::Result<SymKey> {
+        match space_id {
+            SpaceId::Personal(_) => {
+                let ks = self.ks.read().unwrap();
+                let key = ks
+                    .puks
+                    .get(&epoch)
+                    .ok_or_else(|| anyhow::anyhow!("missing personal PUK epoch {epoch}"))?
+                    .vault_key()?;
+                Ok(key)
+            }
+            SpaceId::Team(tid) => {
+                if !self.team_cache.read().unwrap().contains_key(&tid) {
+                    self.refresh_team(&tid).await?;
+                }
+                let guard = self.team_cache.read().unwrap();
+                let (_, ring) = guard
+                    .get(&tid)
+                    .ok_or_else(|| anyhow::anyhow!("team not loaded"))?;
+                ring.get(&epoch)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing PTK for epoch {epoch}"))
+            }
+        }
+    }
+
+    pub async fn publish_event(
+        &self,
+        space_id: SpaceId,
+        payload: EventPayload,
+    ) -> anyhow::Result<u64> {
+        let (epoch, key) = self.get_space_current_key(space_id).await?;
+        let hlc = self.next_hlc();
+        let ev = SignedEncryptedEvent::create_signed(
+            space_id,
+            epoch,
+            &key,
+            hlc,
+            self.user_id(),
+            &self.device,
+            vec![],
+            &payload,
+        )?;
+        let resp: AppendEventsResponse = self
+            .transport
+            .post_cbor(
+                "/v1/sync/append",
+                &AppendEventsRequest {
+                    space_id,
+                    events: vec![ev.clone()],
+                },
+            )
+            .await?;
+        let seq = resp.assigned_seqs.first().copied().unwrap_or(0);
+        // Apply locally right away so UI reflects immediately
+        self.db.apply_event(
+            &space_id,
+            seq,
+            epoch,
+            hlc,
+            &self.user_id(),
+            &ev.event_hash,
+            &payload,
+        )?;
+        self.notify_ui("event", &space_id.as_str_id());
+        Ok(seq)
+    }
+
+    /// Build, encrypt (under current epoch key), sign (PQ-hybrid), and upload a compaction snapshot
+    /// for `space_id` so new joiners can fast-sync without replaying years of log history.
+    pub async fn create_and_upload_snapshot(&self, space_id: SpaceId) -> anyhow::Result<u64> {
+        // Ensure our local cursor is caught up before exporting
+        let _ = self.sync_space(space_id).await?;
+        let (up_to_seq, cbor_pt) = self.db.export_space_snapshot_cbor(&space_id)?;
+        let (epoch, root_key) = self.get_space_current_key(space_id).await?;
+        let snap_key = root_key.derive_subkey("encollab-v1-snapshot");
+        let aad = format!("snapshot:{}:{}:{}", space_id.as_str_id(), epoch, up_to_seq);
+        let env = aead_encrypt(&snap_key, aad.as_bytes(), &cbor_pt)?;
+        let env_bytes = to_cbor(&env)?;
+        let blob_hash = Hash32(*blake3::hash(&env_bytes).as_bytes());
+
+        self.transport
+            .put_bytes(
+                &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
+                env_bytes,
+            )
+            .await?;
+
+        let sig_input = snapshot_sig_input(&space_id, up_to_seq, epoch, &blob_hash);
+        let signature = self.device.sign.sign(SNAPSHOT_DOMAIN, &sig_input)?;
+
+        self.transport
+            .post_cbor_empty(
+                "/v1/sync/snapshot",
+                &UploadSnapshotRequest {
+                    space_id,
+                    up_to_seq,
+                    epoch,
+                    author_user_id: self.user_id(),
+                    author_device_id: self.device_id(),
+                    blob_hash,
+                    signature,
+                },
+            )
+            .await?;
+        Ok(up_to_seq)
+    }
+
+    /// Fetch, cryptographically verify (author User SigChain + Team write role + PQ-hybrid signature
+    /// + blob hash), decrypt, and restore the latest snapshot for `space_id`.
+    pub async fn restore_from_latest_snapshot(&self, space_id: SpaceId) -> anyhow::Result<Option<u64>> {
+        if let SpaceId::Team(tid) = space_id {
+            self.refresh_team(&tid).await?;
+        }
+        let snap_opt: Option<SnapshotRecord> = self
+            .transport
+            .get_cbor(&format!("/v1/sync/snapshot/{}", space_id.as_str_id()))
+            .await?;
+        let Some(rec) = snap_opt else {
+            return Ok(None);
+        };
+        if rec.space_id != space_id {
+            anyhow::bail!("snapshot space_id mismatch");
+        }
+        // Verify author's User SigChain device key
+        let author_state = self.fetch_and_verify_user(&rec.author_user_id).await?;
+        let author_pk = author_state
+            .device_sign_key(&rec.author_device_id)
+            .ok_or_else(|| anyhow::anyhow!("snapshot author device not active"))?;
+        // Verify write authorization at rec.epoch
+        match space_id {
+            SpaceId::Personal(owner) => {
+                if owner != rec.author_user_id {
+                    anyhow::bail!("unauthorized personal snapshot author");
+                }
+            }
+            SpaceId::Team(tid) => {
+                let can_write = self
+                    .team_cache
+                    .read()
+                    .unwrap()
+                    .get(&tid)
+                    .map(|(st, _)| st.can_user_write_at_epoch(&rec.author_user_id, rec.epoch))
+                    .unwrap_or(false);
+                if !can_write {
+                    anyhow::bail!("snapshot author lacks write/admin role at epoch {}", rec.epoch);
+                }
+            }
+        }
+        let sig_input = snapshot_sig_input(&rec.space_id, rec.up_to_seq, rec.epoch, &rec.blob_hash);
+        author_pk.verify(SNAPSHOT_DOMAIN, &sig_input, &rec.signature)?;
+
+        let env_bytes = self
+            .transport
+            .get_bytes(&format!(
+                "/v1/blob/{}/{}",
+                space_id.as_str_id(),
+                rec.blob_hash.to_hex()
+            ))
+            .await?;
+        let actual_hash = Hash32(*blake3::hash(&env_bytes).as_bytes());
+        if actual_hash != rec.blob_hash {
+            anyhow::bail!("snapshot blob hash mismatch");
+        }
+        let env: EncryptedEnvelope = from_cbor(&env_bytes)?;
+        let root_key = self.get_space_key_for_epoch(space_id, rec.epoch).await?;
+        let snap_key = root_key.derive_subkey("encollab-v1-snapshot");
+        let aad = format!("snapshot:{}:{}:{}", space_id.as_str_id(), rec.epoch, rec.up_to_seq);
+        let pt = aead_decrypt(&snap_key, aad.as_bytes(), &env)?;
+        let restored_seq = self.db.import_space_snapshot_cbor(&space_id, &pt)?;
+        Ok(Some(restored_seq))
+    }
+
+    /// Fetch, cryptographically verify (signature + Team SigChain write-role at epoch),
+    /// decrypt, and apply all new events for `space_id` into local SQLite.
+    /// Returns `(applied_count, rejected_count)`.
+    pub async fn sync_space(&self, space_id: SpaceId) -> anyhow::Result<(usize, usize)> {
+        if let SpaceId::Team(tid) = space_id {
+            self.refresh_team(&tid).await?;
+        }
+
+        let mut cursor = self.db.get_sync_cursor(&space_id)?;
+        if cursor == 0 {
+            if let Ok(Some(snap_seq)) = self.restore_from_latest_snapshot(space_id).await {
+                cursor = snap_seq;
+            }
+        }
+        let mut applied = 0usize;
+        let mut rejected = 0usize;
+
+        loop {
+            let resp: FetchEventsResponse = self
+                .transport
+                .post_cbor(
+                    "/v1/sync/fetch",
+                    &FetchEventsRequest {
+                        space_id,
+                        after_seq: cursor,
+                        limit: 200,
+                    },
+                )
+                .await?;
+            if resp.events.is_empty() {
+                break;
+            }
+            for ev in resp.events {
+                cursor = cursor.max(ev.seq);
+                match self.verify_and_apply_event(&ev).await {
+                    Ok(true) => applied += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        rejected += 1;
+                        let _ = self.db.record_security_alert(
+                            &space_id.as_str_id(),
+                            &format!("Rejected invalid/unauthorized event seq={}: {}", ev.seq, e),
+                        );
+                    }
+                }
+            }
+            self.db.set_sync_cursor(&space_id, cursor)?;
+            if cursor >= resp.head_seq {
+                break;
+            }
+        }
+
+        Ok((applied, rejected))
+    }
+
+    /// Core client-side security gate: verifies author's User SigChain device key AND
+    /// author's Team SigChain `write`/`admin` role at `ev.header.epoch` BEFORE decrypting!
+    pub async fn verify_and_apply_event(&self, ev: &SignedEncryptedEvent) -> anyhow::Result<bool> {
+        Ok(self.verify_and_apply_event_with_payload(ev).await?.0)
+    }
+
+    pub async fn verify_and_apply_event_with_payload(
+        &self,
+        ev: &SignedEncryptedEvent,
+    ) -> anyhow::Result<(bool, Option<EventPayload>)> {
+        let space_id = ev.header.space_id;
+        let author_uid = ev.header.author_user_id;
+        let author_did = ev.header.author_device_id;
+
+        // 1. Resolve and verify author's User SigChain (re-fetch if device not yet cached)
+        let mut author_sign_pk = {
+            let uc = self.user_cache.read().unwrap();
+            uc.get(&author_uid)
+                .and_then(|u| u.device_sign_key(&author_did))
+                .cloned()
+        };
+        if author_sign_pk.is_none() {
+            self.fetch_and_verify_user(&author_uid).await?;
+            author_sign_pk = {
+                let uc = self.user_cache.read().unwrap();
+                uc.get(&author_uid)
+                    .and_then(|u| u.device_sign_key(&author_did))
+                    .cloned()
+            };
+        }
+        let author_sign_pk = author_sign_pk
+            .ok_or_else(|| anyhow::anyhow!("author device {} not active in user sigchain", author_did))?;
+
+        // 2. Verify write authorization for space at epoch
+        match space_id {
+            SpaceId::Personal(owner) => {
+                if owner != author_uid {
+                    anyhow::bail!("unauthorized author for personal space");
+                }
+            }
+            SpaceId::Team(tid) => {
+                let can_write = {
+                    let tc = self.team_cache.read().unwrap();
+                    tc.get(&tid)
+                        .map(|(st, _)| st.can_user_write_at_epoch(&author_uid, ev.header.epoch))
+                        .unwrap_or(false)
+                };
+                if !can_write {
+                    anyhow::bail!(
+                        "author {} lacks write/admin role in team {} at epoch {}",
+                        author_uid,
+                        tid,
+                        ev.header.epoch
+                    );
+                }
+            }
+        }
+
+        // 3. Verify PQ-hybrid signature + AAD + decrypt payload
+        let epoch_key = self
+            .get_space_key_for_epoch(space_id, ev.header.epoch)
+            .await?;
+        let payload = ev.verify_and_decrypt(&author_sign_pk, &epoch_key)?;
+
+        // 4. Advance local HLC & apply deterministically to local SQLite
+        {
+            let mut hlc_guard = self.hlc_last.lock().unwrap();
+            *hlc_guard = Some(HlcTimestamp::observe(
+                *hlc_guard,
+                ev.header.hlc,
+                &self.device.device_id(),
+            ));
+        }
+
+        let applied = self.db.apply_event(
+            &space_id,
+            ev.seq,
+            ev.header.epoch,
+            ev.header.hlc,
+            &author_uid,
+            &ev.event_hash,
+            &payload,
+        )?;
+        Ok((applied, Some(payload)))
+    }
+
+    // ========================================================================
+    // Contacts & Sealed Inbox
+    // ========================================================================
+
+    pub async fn send_contact_request(
+        &self,
+        recipient_user_id: UserId,
+        note: &str,
+        is_acceptance: bool,
+        calendar_invite: Option<CalendarInviteDetails>,
+    ) -> anyhow::Result<u64> {
+        let recip_state = self.fetch_and_verify_user(&recipient_user_id).await?;
+        let recip_puk = recip_state
+            .current_puk_kem_pub()
+            .ok_or_else(|| anyhow::anyhow!("recipient missing PUK"))?;
+
+        let ts = Utc::now().timestamp_millis();
+        let display_name = self.display_name();
+        let sign_input = format!(
+            "{}:{}:{}:{}:{}:{}",
+            self.user_id(),
+            self.device_id(),
+            display_name,
+            note,
+            ts,
+            is_acceptance
+        );
+        let signature = self
+            .device
+            .sign
+            .sign(CONTACT_SIG_DOMAIN, sign_input.as_bytes())?;
+
+        let body = SealedContactRequestBody {
+            sender_user_id: self.user_id(),
+            sender_device_id: self.device_id(),
+            display_name,
+            note: note.to_string(),
+            timestamp_ms: ts,
+            is_acceptance,
+            calendar_invite,
+            signature,
+        };
+        let pt = to_cbor(&body)?;
+        let aad = format!("inbox:{}", recipient_user_id);
+        let sealed = seal_box(recip_puk, aad.as_bytes(), &pt)?;
+
+        let msg_id: u64 = self
+            .transport
+            .post_cbor(
+                "/v1/inbox/send",
+                &InboxSendRequest {
+                    recipient_user_id,
+                    sealed,
+                },
+            )
+            .await?;
+        Ok(msg_id)
+    }
+
+    pub async fn pull_inbox(&self) -> anyhow::Result<Vec<SealedContactRequestBody>> {
+        let msgs: Vec<InboxMessage> = self.transport.get_cbor("/v1/inbox/pull").await?;
+        let my_uid = self.user_id();
+        let aad = format!("inbox:{}", my_uid);
+        let puks = self.ks.read().unwrap().puks.clone();
+
+        let mut decrypted = Vec::new();
+        for msg in msgs {
+            // Try opening with any PUK generation we hold
+            let mut opened_opt = None;
+            for puk in puks.values().rev() {
+                if let Ok(kem) = puk.kem_keypair() {
+                    if let Ok(pt) = open_box(&kem, aad.as_bytes(), &msg.sealed) {
+                        opened_opt = Some(pt);
+                        break;
+                    }
+                }
+            }
+            if let Some(pt) = opened_opt {
+                if let Ok(body) = from_cbor::<SealedContactRequestBody>(&pt) {
+                    // Verify sender signature against their User SigChain
+                    if let Ok(sender_state) = self.fetch_and_verify_user(&body.sender_user_id).await
+                    {
+                        if let Some(pk) = sender_state.device_sign_key(&body.sender_device_id) {
+                            let sign_input = format!(
+                                "{}:{}:{}:{}:{}:{}",
+                                body.sender_user_id,
+                                body.sender_device_id,
+                                body.display_name,
+                                body.note,
+                                body.timestamp_ms,
+                                body.is_acceptance
+                            );
+                            if pk
+                                .verify(CONTACT_SIG_DOMAIN, sign_input.as_bytes(), &body.signature)
+                                .is_ok()
+                            {
+                                self.db.upsert_contact(
+                                    &body.sender_user_id,
+                                    &body.display_name,
+                                    body.is_acceptance,
+                                    &body.note,
+                                )?;
+                                decrypted.push(body);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = self
+                .transport
+                .post_cbor_empty(&format!("/v1/inbox/ack/{}", msg.msg_id), &())
+                .await;
+        }
+        Ok(decrypted)
+    }
+
+    // ========================================================================
+    // Chat (Persistent & Ephemeral)
+    // ========================================================================
+
+    pub async fn send_chat_message(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        body_md: &str,
+        reply_to: Option<String>,
+        calendar_invite: Option<CalendarInviteDetails>,
+    ) -> anyhow::Result<String> {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            space_id,
+            EventPayload::ChatMessage {
+                channel_id: channel_id.to_string(),
+                message_id: message_id.clone(),
+                body_md: body_md.to_string(),
+                reply_to,
+                calendar_invite,
+            },
+        )
+        .await?;
+        Ok(message_id)
+    }
+
+    pub async fn send_thread_reply(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        parent_message_id: &str,
+        body_md: &str,
+        also_send_to_channel: bool,
+    ) -> anyhow::Result<String> {
+        let message_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            space_id,
+            EventPayload::ChatThreadReply {
+                channel_id: channel_id.to_string(),
+                message_id: message_id.clone(),
+                parent_message_id: parent_message_id.to_string(),
+                body_md: body_md.to_string(),
+                also_send_to_channel,
+            },
+        )
+        .await?;
+        Ok(message_id)
+    }
+
+    pub async fn edit_chat_message(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        message_id: &str,
+        new_body_md: &str,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::ChatMessageEdit {
+                channel_id: channel_id.to_string(),
+                message_id: message_id.to_string(),
+                new_body_md: new_body_md.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_chat_message(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        message_id: &str,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::ChatMessageDelete {
+                channel_id: channel_id.to_string(),
+                message_id: message_id.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn react_chat_message(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+        added: bool,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::ChatReaction {
+                channel_id: channel_id.to_string(),
+                message_id: message_id.to_string(),
+                emoji: emoji.to_string(),
+                added,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn pin_chat_message(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        message_id: &str,
+        pinned: bool,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::ChannelPin {
+                channel_id: channel_id.to_string(),
+                message_id: message_id.to_string(),
+                pinned,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub fn encrypt_ephemeral_frame(
+        &self,
+        team_id: TeamId,
+        room_name: &str,
+        epoch: u32,
+        ptk: &SymKey,
+        plaintext_body: &str,
+    ) -> anyhow::Result<(Hash32, EncryptedEnvelope, encollab_crypto::HybridSignature)> {
+        let room_key = ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
+        let room_hash = Hash32::hash_domain("encollab-v1-room-hash", room_key.as_bytes());
+        let aad = format!("eph:{}:{}:{}", team_id, room_hash, epoch);
+        let env = aead_encrypt(&room_key, aad.as_bytes(), plaintext_body.as_bytes())?;
+        let env_cbor = to_cbor(&env)?;
+        let sig = self.device.sign.sign(EPHEMERAL_SIG_DOMAIN, &env_cbor)?;
+        Ok((room_hash, env, sig))
+    }
+
+    pub fn record_ephemeral_in_ram(&self, msg: EphemeralMessageView) {
+        let tid = match TeamId::decode(&msg.team_id) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let tid_str = msg.team_id.clone();
+        let mut buf = self.ephemeral_buf.lock().unwrap();
+        let q = buf.entry((tid, msg.room_name.clone())).or_default();
+        q.push_back(msg);
+        while q.len() > 200 {
+            q.pop_front();
+        }
+        drop(buf);
+        self.notify_ui("ephemeral", &tid_str);
+    }
+
+    pub async fn create_channel(
+        &self,
+        space_id: SpaceId,
+        channel_id: &str,
+        name: &str,
+        topic: &str,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::ChannelCreate {
+                channel_id: channel_id.to_string(),
+                name: name.to_string(),
+                topic: topic.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub fn list_ephemeral_in_ram(&self, team_id: TeamId, room_name: &str) -> Vec<EphemeralMessageView> {
+        self.ephemeral_buf
+            .lock()
+            .unwrap()
+            .get(&(team_id, room_name.to_string()))
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn wipe_ephemeral_room(&self, team_id: TeamId, room_name: &str) {
+        self.ephemeral_buf
+            .lock()
+            .unwrap()
+            .remove(&(team_id, room_name.to_string()));
+    }
+
+    // ========================================================================
+    // Task Tracker (CRDT Description + LWW Fields + FTS5)
+    // ========================================================================
+
+    pub async fn create_issue(
+        &self,
+        team_id: TeamId,
+        title: &str,
+        status: &str,
+        priority: &str,
+        assignee_id: Option<UserId>,
+        description_md: &str,
+        tags: Vec<String>,
+        custom_fields: Vec<(String, String)>,
+    ) -> anyhow::Result<(String, String)> {
+        self.create_issue_in_space(
+            SpaceId::Team(team_id),
+            title,
+            status,
+            priority,
+            assignee_id,
+            description_md,
+            tags,
+            custom_fields,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_issue_in_space(
+        &self,
+        space: SpaceId,
+        title: &str,
+        status: &str,
+        priority: &str,
+        assignee_id: Option<UserId>,
+        description_md: &str,
+        tags: Vec<String>,
+        custom_fields: Vec<(String, String)>,
+    ) -> anyhow::Result<(String, String)> {
+        let (prefix, issue_num) = match space {
+            SpaceId::Team(team_id) => {
+                let seq_resp: AllocateIssueSeqResponse = self
+                    .transport
+                    .post_cbor(
+                        "/v1/sync/issue_seq",
+                        &AllocateIssueSeqRequest { team_id },
+                    )
+                    .await?;
+                let pfx = self
+                    .db
+                    .get_workspace(&space)?
+                    .map(|w| w.issue_prefix)
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| "TASK".into());
+                (pfx, seq_resp.issue_number)
+            }
+            SpaceId::Personal(_) => {
+                let next = (self.db.list_issues(&space)?.len() as u64) + 1;
+                ("ME".to_string(), next)
+            }
+        };
+        let issue_key = format!("{}-{}", prefix, issue_num);
+        let issue_id = uuid::Uuid::new_v4().to_string();
+
+        self.publish_event(
+            space,
+            EventPayload::IssueCreate {
+                issue_id: issue_id.clone(),
+                issue_key: issue_key.clone(),
+                title: title.to_string(),
+                status: status.to_string(),
+                priority: priority.to_string(),
+                reporter_id: self.user_id(),
+                assignee_id,
+                initial_description_md: description_md.to_string(),
+                tags,
+                custom_fields,
+            },
+        )
+        .await?;
+        Ok((issue_id, issue_key))
+    }
+
+    pub async fn update_issue_field(
+        &self,
+        team_id: TeamId,
+        issue_id: &str,
+        field: IssueScalarField,
+    ) -> anyhow::Result<()> {
+        self.update_issue_field_in_space(SpaceId::Team(team_id), issue_id, field)
+            .await
+    }
+
+    pub async fn update_issue_field_in_space(
+        &self,
+        space: SpaceId,
+        issue_id: &str,
+        field: IssueScalarField,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space,
+            EventPayload::IssueSetField {
+                issue_id: issue_id.to_string(),
+                field,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_issue_in_space(
+        &self,
+        space: SpaceId,
+        issue_id: &str,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space,
+            EventPayload::IssueDelete {
+                issue_id: issue_id.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_issue_tag_in_space(
+        &self,
+        space: SpaceId,
+        issue_id: &str,
+        tag: &str,
+        added: bool,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space,
+            EventPayload::IssueTagOp {
+                issue_id: issue_id.to_string(),
+                tag: tag.to_string(),
+                added,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_issue_custom_field_in_space(
+        &self,
+        space: SpaceId,
+        issue_id: &str,
+        key: &str,
+        value: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space,
+            EventPayload::IssueCustomFieldSet {
+                issue_id: issue_id.to_string(),
+                key: key.to_string(),
+                value,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn add_issue_comment_in_space(
+        &self,
+        space: SpaceId,
+        issue_id: &str,
+        body_md: &str,
+    ) -> anyhow::Result<String> {
+        let comment_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            space,
+            EventPayload::IssueComment {
+                issue_id: issue_id.to_string(),
+                comment_id: comment_id.clone(),
+                body_md: body_md.to_string(),
+            },
+        )
+        .await?;
+        Ok(comment_id)
+    }
+
+    pub async fn add_issue_link_in_space(
+        &self,
+        space: SpaceId,
+        source_issue_id: &str,
+        relation: IssueLinkRelation,
+        target: IssueLinkTarget,
+    ) -> anyhow::Result<String> {
+        let link_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            space,
+            EventPayload::IssueLinkUpsert {
+                link_id: link_id.clone(),
+                source_issue_id: source_issue_id.to_string(),
+                relation,
+                target,
+            },
+        )
+        .await?;
+        Ok(link_id)
+    }
+
+    pub async fn remove_issue_link_in_space(
+        &self,
+        space: SpaceId,
+        link_id: &str,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space,
+            EventPayload::IssueLinkRemove {
+                link_id: link_id.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn replace_issue_description_crdt_in_space(
+        &self,
+        space: SpaceId,
+        issue_id: &str,
+        new_content: &str,
+    ) -> anyhow::Result<()> {
+        let cur_state = self
+            .db
+            .get_issue_crdt_state(&space, issue_id)?
+            .unwrap_or_default();
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("content");
+        if !cur_state.is_empty() {
+            let mut txn = doc.transact_mut();
+            let u = Update::decode_v1(&cur_state)
+                .map_err(|e| anyhow::anyhow!("decode yrs state: {e}"))?;
+            txn.apply_update(u)
+                .map_err(|e| anyhow::anyhow!("apply yrs state: {e}"))?;
+        }
+        let sv_before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let len = text.len(&txn);
+            if len > 0 {
+                text.remove_range(&mut txn, 0, len);
+            }
+            if !new_content.is_empty() {
+                text.insert(&mut txn, 0, new_content);
+            }
+        }
+        let delta = doc.transact().encode_state_as_update_v1(&sv_before);
+        self.publish_event(
+            space,
+            EventPayload::IssueDescriptionCrdt {
+                issue_id: issue_id.to_string(),
+                yrs_update: delta,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_calendar_event(
+        &self,
+        space_id: SpaceId,
+        event_id: &str,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::CalendarEventDelete {
+                event_id: event_id.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_file(&self, space_id: SpaceId, path: &str) -> anyhow::Result<()> {
+        self.publish_event(
+            space_id,
+            EventPayload::FileDelete {
+                path: path.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn replace_live_doc_crdt(
+        &self,
+        space_id: SpaceId,
+        doc_path: &str,
+        new_content: &str,
+    ) -> anyhow::Result<()> {
+        let cur_state = self
+            .db
+            .get_live_doc(&space_id, doc_path)?
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("content");
+        if !cur_state.is_empty() {
+            let mut txn = doc.transact_mut();
+            let u = Update::decode_v1(&cur_state)
+                .map_err(|e| anyhow::anyhow!("decode live doc: {e}"))?;
+            txn.apply_update(u)
+                .map_err(|e| anyhow::anyhow!("apply live doc: {e}"))?;
+        }
+        let sv_before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let len = text.len(&txn);
+            if len > 0 {
+                text.remove_range(&mut txn, 0, len);
+            }
+            if !new_content.is_empty() {
+                text.insert(&mut txn, 0, new_content);
+            }
+        }
+        let delta = doc.transact().encode_state_as_update_v1(&sv_before);
+        self.publish_event(
+            space_id,
+            EventPayload::LiveDocCrdtUpdate {
+                doc_path: doc_path.to_string(),
+                yrs_update: delta,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_issue_tag(
+        &self,
+        team_id: TeamId,
+        issue_id: &str,
+        tag: &str,
+        added: bool,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            SpaceId::Team(team_id),
+            EventPayload::IssueTagOp {
+                issue_id: issue_id.to_string(),
+                tag: tag.to_string(),
+                added,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_issue_custom_field(
+        &self,
+        team_id: TeamId,
+        issue_id: &str,
+        key: &str,
+        value: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            SpaceId::Team(team_id),
+            EventPayload::IssueCustomFieldSet {
+                issue_id: issue_id.to_string(),
+                key: key.to_string(),
+                value,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Apply a collaborative CRDT edit to an issue description (appending or inserting at offset).
+    pub async fn edit_issue_description_crdt(
+        &self,
+        team_id: TeamId,
+        issue_id: &str,
+        insert_pos: u32,
+        insert_text: &str,
+    ) -> anyhow::Result<()> {
+        let space = SpaceId::Team(team_id);
+        let cur_state = self
+            .db
+            .get_issue_crdt_state(&space, issue_id)?
+            .unwrap_or_default();
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("content");
+        if !cur_state.is_empty() {
+            let mut txn = doc.transact_mut();
+            let u = Update::decode_v1(&cur_state)
+                .map_err(|e| anyhow::anyhow!("decode yrs state: {e}"))?;
+            txn.apply_update(u)
+                .map_err(|e| anyhow::anyhow!("apply yrs update: {e}"))?;
+        }
+        let sv_before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let clamped = insert_pos.min(text.len(&txn));
+            text.insert(&mut txn, clamped, insert_text);
+        }
+        let delta = doc.transact().encode_state_as_update_v1(&sv_before);
+        self.publish_event(
+            space,
+            EventPayload::IssueDescriptionCrdt {
+                issue_id: issue_id.to_string(),
+                yrs_update: delta,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // Calendar & Calendar Invites
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_calendar_event(
+        &self,
+        space_id: SpaceId,
+        event_id: Option<String>,
+        invite_uid: Option<String>,
+        title: &str,
+        start_ms: i64,
+        end_ms: i64,
+        timezone: &str,
+        rrule: Option<String>,
+        location: &str,
+        description: &str,
+    ) -> anyhow::Result<String> {
+        let eid = event_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        self.publish_event(
+            space_id,
+            EventPayload::CalendarEventUpsert {
+                event_id: eid.clone(),
+                invite_uid,
+                title: title.to_string(),
+                start_ms,
+                end_ms,
+                timezone: timezone.to_string(),
+                rrule,
+                location: location.to_string(),
+                description: description.to_string(),
+                organizer_id: self.user_id(),
+            },
+        )
+        .await?;
+        Ok(eid)
+    }
+
+    /// Accept (or tentative/decline) a CalendarInvite: auto-adds to personal calendar on Accept/Tentative
+    /// and optionally sends an E2EE RSVP back to the source space.
+    pub async fn respond_to_calendar_invite(
+        &self,
+        invite: &CalendarInviteDetails,
+        status: RsvpStatus,
+        notify_source: bool,
+    ) -> anyhow::Result<()> {
+        if matches!(status, RsvpStatus::Accepted | RsvpStatus::Tentative) {
+            let personal = SpaceId::Personal(self.user_id());
+            self.publish_event(
+                personal,
+                EventPayload::CalendarEventUpsert {
+                    event_id: invite.invite_uid.clone(),
+                    invite_uid: Some(invite.invite_uid.clone()),
+                    title: invite.title.clone(),
+                    start_ms: invite.start_ms,
+                    end_ms: invite.end_ms,
+                    timezone: invite.timezone.clone(),
+                    rrule: invite.rrule.clone(),
+                    location: invite.location.clone(),
+                    description: invite.description.clone(),
+                    organizer_id: invite.organizer_user_id,
+                },
+            )
+            .await?;
+        }
+        if notify_source {
+            let _ = self
+                .publish_event(
+                    invite.source_space_id,
+                    EventPayload::CalendarRsvp {
+                        event_id: invite.invite_uid.clone(),
+                        invite_uid: Some(invite.invite_uid.clone()),
+                        responder_id: self.user_id(),
+                        status,
+                    },
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    // ========================================================================
+    // Chunked Encrypted Files & Live Collaborative Markdown Docs
+    // ========================================================================
+
+    pub async fn upload_file(
+        &self,
+        space_id: SpaceId,
+        virtual_path: &str,
+        mime_type: &str,
+        bytes: &[u8],
+        parent_version_id: Option<String>,
+        is_live_doc: bool,
+    ) -> anyhow::Result<String> {
+        let (epoch, space_key) = self.get_space_current_key(space_id).await?;
+        let file_wrap_key = space_key.derive_subkey("encollab-v1-file-wrap");
+
+        // Unique random FEK per file version (prevents cross-team/cross-epoch equality leakage)
+        let fek = SymKey::random();
+        let version_id = uuid::Uuid::new_v4().to_string();
+        let fek_aad = format!("fek:{}:{}:{}", space_id.as_str_id(), virtual_path, version_id);
+        let wrapped_fek = aead_encrypt(&file_wrap_key, fek_aad.as_bytes(), fek.as_bytes())?;
+
+        let mut chunks = Vec::new();
+        for (idx, chunk) in bytes.chunks(FILE_CHUNK_SIZE).enumerate() {
+            let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version_id, idx);
+            let env = aead_encrypt(&fek, chunk_aad.as_bytes(), chunk)?;
+            let ct = env.ciphertext;
+            let blob_hash = Hash32(*blake3::hash(&ct).as_bytes());
+            self.transport
+                .put_bytes(
+                    &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
+                    ct.clone(),
+                )
+                .await?;
+            chunks.push(FileChunkRef {
+                blob_hash,
+                ciphertext_len: ct.len() as u64,
+                plaintext_len: chunk.len() as u64,
+                nonce: env.nonce,
+            });
+        }
+        // Handle 0-byte empty file cleanly
+        if bytes.is_empty() {
+            let chunk_aad = format!("chunk:{}:{}:0", space_id.as_str_id(), version_id);
+            let env = aead_encrypt(&fek, chunk_aad.as_bytes(), &[])?;
+            let blob_hash = Hash32(*blake3::hash(&env.ciphertext).as_bytes());
+            self.transport
+                .put_bytes(
+                    &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
+                    env.ciphertext.clone(),
+                )
+                .await?;
+            chunks.push(FileChunkRef {
+                blob_hash,
+                ciphertext_len: env.ciphertext.len() as u64,
+                plaintext_len: 0,
+                nonce: env.nonce,
+            });
+        }
+
+        self.publish_event(
+            space_id,
+            EventPayload::FileUpsert {
+                path: virtual_path.to_string(),
+                version_id: version_id.clone(),
+                parent_version_id,
+                mime_type: mime_type.to_string(),
+                total_size: bytes.len() as u64,
+                wrapped_fek,
+                chunks,
+                is_live_doc,
+            },
+        )
+        .await?;
+
+        if is_live_doc {
+            if let Ok(text_str) = std::str::from_utf8(bytes) {
+                let doc = Doc::new();
+                let text = doc.get_or_insert_text("content");
+                let update = {
+                    let mut txn = doc.transact_mut();
+                    text.insert(&mut txn, 0, text_str);
+                    txn.encode_state_as_update_v1(&StateVector::default())
+                };
+                self.publish_event(
+                    space_id,
+                    EventPayload::LiveDocCrdtUpdate {
+                        doc_path: virtual_path.to_string(),
+                        yrs_update: update,
+                    },
+                )
+                .await?;
+            }
+        }
+
+        let _ = epoch;
+        Ok(version_id)
+    }
+
+    pub async fn download_file(
+        &self,
+        space_id: SpaceId,
+        virtual_path: &str,
+    ) -> anyhow::Result<(String, Vec<u8>)> {
+        let rec = self
+            .db
+            .get_file_record(&space_id, virtual_path)?
+            .ok_or_else(|| anyhow::anyhow!("file not found: {virtual_path}"))?;
+        let space_key = self.get_space_key_for_epoch(space_id, rec.epoch).await?;
+        let file_wrap_key = space_key.derive_subkey("encollab-v1-file-wrap");
+        let wrapped_fek: EncryptedEnvelope = from_cbor(&rec.wrapped_fek_cbor)?;
+        let fek_aad = format!(
+            "fek:{}:{}:{}",
+            space_id.as_str_id(),
+            rec.path,
+            rec.version_id
+        );
+        // If conflict copy renamed path, fall back to original path? Wait: if conflict copy happened,
+        // original path was used in fek_aad! Let's check stripped conflict suffix if needed.
+        let fek_bytes = match aead_decrypt(&file_wrap_key, fek_aad.as_bytes(), &wrapped_fek) {
+            Ok(b) => b,
+            Err(_) => {
+                let orig_path = rec
+                    .path
+                    .split(".conflict-")
+                    .next()
+                    .unwrap_or(&rec.path);
+                let orig_aad = format!(
+                    "fek:{}:{}:{}",
+                    space_id.as_str_id(),
+                    orig_path,
+                    rec.version_id
+                );
+                aead_decrypt(&file_wrap_key, orig_aad.as_bytes(), &wrapped_fek)?
+            }
+        };
+        let fek_arr: [u8; 32] = fek_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid FEK length"))?;
+        let fek = SymKey::from_bytes(fek_arr);
+
+        let chunks = decode_chunks_json(&rec.chunks_json)?;
+        let mut out = Vec::with_capacity(rec.total_size as usize);
+        for (idx, ch) in chunks.iter().enumerate() {
+            let ct = self
+                .transport
+                .get_bytes(&format!(
+                    "/v1/blob/{}/{}",
+                    space_id.as_str_id(),
+                    ch.blob_hash.to_hex()
+                ))
+                .await?;
+            // Verify content hash before decryption
+            let actual = Hash32(*blake3::hash(&ct).as_bytes());
+            if actual != ch.blob_hash {
+                anyhow::bail!("blob integrity mismatch for chunk {idx}");
+            }
+            let chunk_aad = format!(
+                "chunk:{}:{}:{}",
+                space_id.as_str_id(),
+                rec.version_id,
+                idx
+            );
+            let pt = aead_decrypt(
+                &fek,
+                chunk_aad.as_bytes(),
+                &EncryptedEnvelope {
+                    suite_version: encollab_crypto::SUITE_VERSION_V1,
+                    nonce: ch.nonce.clone(),
+                    ciphertext: ct,
+                },
+            )?;
+            out.extend_from_slice(&pt);
+        }
+
+        Ok((rec.mime_type, out))
+    }
+
+    pub async fn edit_live_doc(
+        &self,
+        space_id: SpaceId,
+        doc_path: &str,
+        insert_pos: u32,
+        delete_len: u32,
+        insert_text: &str,
+    ) -> anyhow::Result<String> {
+        let cur_state = self
+            .db
+            .get_live_doc(&space_id, doc_path)?
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let doc = Doc::new();
+        let text = doc.get_or_insert_text("content");
+        if !cur_state.is_empty() {
+            let mut txn = doc.transact_mut();
+            let u = Update::decode_v1(&cur_state)
+                .map_err(|e| anyhow::anyhow!("decode live doc yrs: {e}"))?;
+            txn.apply_update(u)
+                .map_err(|e| anyhow::anyhow!("apply live doc yrs: {e}"))?;
+        }
+        let sv_before = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            let len = text.len(&txn);
+            let pos = insert_pos.min(len);
+            if delete_len > 0 && pos < len {
+                text.remove_range(&mut txn, pos, delete_len.min(len - pos));
+            }
+            if !insert_text.is_empty() {
+                text.insert(&mut txn, pos, insert_text);
+            }
+        }
+        let delta = doc.transact().encode_state_as_update_v1(&sv_before);
+        self.publish_event(
+            space_id,
+            EventPayload::LiveDocCrdtUpdate {
+                doc_path: doc_path.to_string(),
+                yrs_update: delta,
+            },
+        )
+        .await?;
+        let rendered = self
+            .db
+            .get_live_doc(&space_id, doc_path)?
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        Ok(rendered)
+    }
+
+    // ========================================================================
+    // Encrypted Git Repositories (CAS Refs + Encrypted Pack Blobs)
+    // ========================================================================
+
+    pub async fn create_git_repo(
+        &self,
+        team_id: TeamId,
+        repo_name: &str,
+        description: &str,
+    ) -> anyhow::Result<String> {
+        let repo_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            SpaceId::Team(team_id),
+            EventPayload::GitRepoCreate {
+                repo_id: repo_id.clone(),
+                repo_name: repo_name.to_string(),
+                description: description.to_string(),
+                default_branch: "refs/heads/main".into(),
+            },
+        )
+        .await?;
+        Ok(repo_id)
+    }
+
+    pub async fn create_pull_request(
+        &self,
+        team_id: TeamId,
+        repo_name: &str,
+        title: &str,
+        description_md: &str,
+        source_branch: &str,
+        target_branch: &str,
+    ) -> anyhow::Result<(String, String)> {
+        let seq_resp: AllocateIssueSeqResponse = self
+            .transport
+            .post_cbor("/v1/sync/pr_seq", &AllocateIssueSeqRequest { team_id })
+            .await?;
+        let pr_number = seq_resp.issue_number;
+        let pr_key = format!("PR-{pr_number}");
+        let pr_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            SpaceId::Team(team_id),
+            EventPayload::PullRequestCreate {
+                pr_id: pr_id.clone(),
+                pr_number,
+                pr_key: pr_key.clone(),
+                repo_name: repo_name.to_string(),
+                title: title.to_string(),
+                description_md: description_md.to_string(),
+                source_branch: source_branch.to_string(),
+                target_branch: target_branch.to_string(),
+            },
+        )
+        .await?;
+        Ok((pr_id, pr_key))
+    }
+
+    pub async fn review_pull_request(
+        &self,
+        team_id: TeamId,
+        pr_id: &str,
+        verdict: PrReviewVerdict,
+        body_md: &str,
+    ) -> anyhow::Result<String> {
+        let review_id = uuid::Uuid::new_v4().to_string();
+        self.publish_event(
+            SpaceId::Team(team_id),
+            EventPayload::PullRequestReview {
+                pr_id: pr_id.to_string(),
+                review_id: review_id.clone(),
+                verdict,
+                body_md: body_md.to_string(),
+            },
+        )
+        .await?;
+        Ok(review_id)
+    }
+
+    pub async fn set_pull_request_state(
+        &self,
+        team_id: TeamId,
+        pr_id: &str,
+        state: PrState,
+        merged_commit_oid: Option<String>,
+    ) -> anyhow::Result<()> {
+        self.publish_event(
+            SpaceId::Team(team_id),
+            EventPayload::PullRequestSetState {
+                pr_id: pr_id.to_string(),
+                state,
+                merged_commit_oid,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Encrypt a git packfile + update a signed CAS ref head on the server.
+    /// Zero plaintext repo names, branch names, or commit contents touch the server.
+    pub async fn push_encrypted_git_pack(
+        &self,
+        team_id: TeamId,
+        repo_name: &str,
+        ref_name: &str,
+        target_oid: &str,
+        pack_bytes: &[u8],
+        commit_messages: &[String],
+        expected_version: u64,
+    ) -> anyhow::Result<GitCasRefResponse> {
+        let entries: Vec<(String, String)> = commit_messages
+            .iter()
+            .map(|m| (target_oid.to_string(), m.clone()))
+            .collect();
+        self.push_encrypted_git_pack_with_commits(
+            team_id,
+            repo_name,
+            ref_name,
+            target_oid,
+            pack_bytes,
+            &entries,
+            expected_version,
+        )
+        .await
+    }
+
+    pub async fn push_encrypted_git_pack_with_commits(
+        &self,
+        team_id: TeamId,
+        repo_name: &str,
+        ref_name: &str,
+        target_oid: &str,
+        pack_bytes: &[u8],
+        commit_entries: &[(String, String)],
+        expected_version: u64,
+    ) -> anyhow::Result<GitCasRefResponse> {
+        let (epoch, ptk) = self.get_space_current_key(SpaceId::Team(team_id)).await?;
+        let git_wrap_key = ptk.derive_subkey("encollab-v1-git-wrap");
+        let git_name_key = self
+            .get_space_key_for_epoch(SpaceId::Team(team_id), 1)
+            .await?
+            .derive_subkey("encollab-v1-git-name-hash");
+
+        // Encrypt pack with fresh random pack key (AAD bound to team_id so historical packs remain valid across pushes)
+        let pack_key = SymKey::random();
+        let pack_aad = format!("git-pack:{}", team_id);
+        let pack_env = aead_encrypt(&pack_key, pack_aad.as_bytes(), pack_bytes)?;
+        let pack_cbor = to_cbor(&pack_env)?;
+        let blob_hash = Hash32(*blake3::hash(&pack_cbor).as_bytes());
+
+        self.transport
+            .put_bytes(
+                &format!("/v1/blob/{}/{}", team_id.encode(), blob_hash.to_hex()),
+                pack_cbor.clone(),
+            )
+            .await?;
+
+        let wrapped_pack_key = aead_encrypt(
+            &git_wrap_key,
+            format!("git-pack-key:{}:{}", team_id, blob_hash).as_bytes(),
+            pack_key.as_bytes(),
+        )?;
+
+        let repo_id_hash = Hash32(
+            *blake3::keyed_hash(git_name_key.as_bytes(), repo_name.as_bytes()).as_bytes(),
+        );
+        let ref_name_hash = Hash32(
+            *blake3::keyed_hash(git_name_key.as_bytes(), ref_name.as_bytes()).as_bytes(),
+        );
+
+        // Preserve prior packs for this ref so clones receive full object history
+        let mut pack_blobs = self
+            .fetch_decrypted_git_refs(team_id)
+            .await?
+            .into_iter()
+            .find(|(_, st)| st.repo_name == repo_name && st.ref_name == ref_name)
+            .map(|(_, st)| st.pack_blobs)
+            .unwrap_or_default();
+
+        pack_blobs.push(EncryptedPackRef {
+            blob_hash,
+            size_bytes: pack_cbor.len() as u64,
+            wrapped_pack_key,
+        });
+
+        let ref_state = GitRefPlaintextState {
+            repo_name: repo_name.to_string(),
+            ref_name: ref_name.to_string(),
+            target_oid: target_oid.to_string(),
+            pack_blobs,
+        };
+        let ref_pt = to_cbor(&ref_state)?;
+        let ref_aad = format!("git-ref:{}:{}:{}", team_id, epoch, expected_version + 1);
+        let encrypted_ref_state = aead_encrypt(&git_wrap_key, ref_aad.as_bytes(), &ref_pt)?;
+
+        let mut sig_input = Vec::new();
+        sig_input.extend_from_slice(team_id.as_bytes());
+        sig_input.extend_from_slice(repo_id_hash.as_bytes());
+        sig_input.extend_from_slice(ref_name_hash.as_bytes());
+        sig_input.extend_from_slice(&(expected_version + 1).to_be_bytes());
+        sig_input.extend_from_slice(&epoch.to_be_bytes());
+        sig_input.extend_from_slice(&to_cbor(&encrypted_ref_state)?);
+        let signature = self.device.sign.sign(GIT_REF_DOMAIN, &sig_input)?;
+
+        let head = SignedGitRefHead {
+            team_id,
+            repo_id_hash,
+            ref_name_hash,
+            version: expected_version + 1,
+            epoch,
+            author_user_id: self.user_id(),
+            author_device_id: self.device_id(),
+            encrypted_ref_state,
+            signature,
+        };
+
+        let resp: GitCasRefResponse = self
+            .transport
+            .post_cbor(
+                "/v1/git/cas_ref",
+                &GitCasRefRequest {
+                    expected_version,
+                    new_head: head,
+                },
+            )
+            .await?;
+
+        if resp.accepted {
+            let space = SpaceId::Team(team_id);
+            // Index any issue references per-commit inside the encrypted event log
+            let mut closing_keys = Vec::new();
+            for (commit_oid, msg) in commit_entries {
+                let mut issue_keys = extract_issue_keys(msg);
+                for ck in extract_closing_issue_keys(msg) {
+                    if !issue_keys.contains(&ck) {
+                        issue_keys.push(ck.clone());
+                    }
+                    if !closing_keys.contains(&ck) {
+                        closing_keys.push(ck);
+                    }
+                }
+                if !issue_keys.is_empty() {
+                    let _ = self
+                        .publish_event(
+                            space,
+                            EventPayload::GitRefMetadata {
+                                repo_id: repo_name.to_string(),
+                                ref_name: ref_name.to_string(),
+                                commit_oid: commit_oid.clone(),
+                                referenced_issues: issue_keys,
+                            },
+                        )
+                        .await;
+                }
+            }
+
+            // Auto-move referenced issues to "Done" when a closing commit lands on main/master
+            let is_default_branch = matches!(
+                ref_name,
+                "refs/heads/main" | "refs/heads/master" | "main" | "master"
+            );
+            if is_default_branch && !closing_keys.is_empty() {
+                let _ = self.sync_space(space).await;
+                let cols = self
+                    .db
+                    .get_workspace(&space)?
+                    .map(|w| w.kanban_columns)
+                    .filter(|c| !c.is_empty())
+                    .unwrap_or_else(|| {
+                        vec![
+                            "Backlog".into(),
+                            "In Progress".into(),
+                            "Review".into(),
+                            "Done".into(),
+                        ]
+                    });
+                if let Some(done_col) = cols.into_iter().find(|c| c.eq_ignore_ascii_case("done")) {
+                    for key in closing_keys {
+                        if let Ok(Some(issue)) = self.db.get_issue_by_key(&space, &key) {
+                            if !issue.status.eq_ignore_ascii_case(&done_col) {
+                                let _ = self
+                                    .update_issue_field_in_space(
+                                        space,
+                                        &issue.issue_id,
+                                        IssueScalarField::Status(done_col.clone()),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(resp)
+    }
+
+    pub async fn fetch_decrypted_git_refs(
+        &self,
+        team_id: TeamId,
+    ) -> anyhow::Result<Vec<(SignedGitRefHead, GitRefPlaintextState)>> {
+        self.refresh_team(&team_id).await?;
+        let heads: Vec<SignedGitRefHead> = self
+            .transport
+            .get_cbor(&format!("/v1/git/{}/refs", team_id.encode()))
+            .await?;
+
+        let mut out = Vec::new();
+        for h in heads {
+            // Verify author's User SigChain + Team SigChain write role at h.epoch!
+            if !self
+                .user_cache
+                .read()
+                .unwrap()
+                .contains_key(&h.author_user_id)
+            {
+                self.fetch_and_verify_user(&h.author_user_id).await?;
+            }
+            let author_pk = self
+                .user_cache
+                .read()
+                .unwrap()
+                .get(&h.author_user_id)
+                .and_then(|u| u.device_sign_key(&h.author_device_id))
+                .cloned();
+            let can_write = self
+                .team_cache
+                .read()
+                .unwrap()
+                .get(&team_id)
+                .map(|(st, _)| st.can_user_write_at_epoch(&h.author_user_id, h.epoch))
+                .unwrap_or(false);
+            let Some(pk) = author_pk else { continue };
+            if !can_write {
+                continue;
+            }
+
+            let mut sig_input = Vec::new();
+            sig_input.extend_from_slice(h.team_id.as_bytes());
+            sig_input.extend_from_slice(h.repo_id_hash.as_bytes());
+            sig_input.extend_from_slice(h.ref_name_hash.as_bytes());
+            sig_input.extend_from_slice(&h.version.to_be_bytes());
+            sig_input.extend_from_slice(&h.epoch.to_be_bytes());
+            sig_input.extend_from_slice(&to_cbor(&h.encrypted_ref_state)?);
+            if pk.verify(GIT_REF_DOMAIN, &sig_input, &h.signature).is_err() {
+                continue;
+            }
+
+            let ptk = self
+                .get_space_key_for_epoch(SpaceId::Team(team_id), h.epoch)
+                .await?;
+            let git_wrap_key = ptk.derive_subkey("encollab-v1-git-wrap");
+            let ref_aad = format!("git-ref:{}:{}:{}", team_id, h.epoch, h.version);
+            let pt = aead_decrypt(&git_wrap_key, ref_aad.as_bytes(), &h.encrypted_ref_state)?;
+            let state: GitRefPlaintextState = from_cbor(&pt)?;
+            out.push((h, state));
+        }
+        Ok(out)
+    }
+
+    pub async fn fetch_decrypted_git_pack(
+        &self,
+        team_id: TeamId,
+        epoch: u32,
+        target_oid: &str,
+        pack_ref: &EncryptedPackRef,
+    ) -> anyhow::Result<Vec<u8>> {
+        let ptk = self
+            .get_space_key_for_epoch(SpaceId::Team(team_id), epoch)
+            .await?;
+        let git_wrap_key = ptk.derive_subkey("encollab-v1-git-wrap");
+        let pack_key_bytes = aead_decrypt(
+            &git_wrap_key,
+            format!("git-pack-key:{}:{}", team_id, pack_ref.blob_hash).as_bytes(),
+            &pack_ref.wrapped_pack_key,
+        )?;
+        let arr: [u8; 32] = pack_key_bytes
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid pack key length"))?;
+        let pack_key = SymKey::from_bytes(arr);
+
+        let pack_cbor = self
+            .transport
+            .get_bytes(&format!(
+                "/v1/blob/{}/{}",
+                team_id.encode(),
+                pack_ref.blob_hash.to_hex()
+            ))
+            .await?;
+        let actual = Hash32(*blake3::hash(&pack_cbor).as_bytes());
+        if actual != pack_ref.blob_hash {
+            anyhow::bail!("git pack blob integrity mismatch");
+        }
+        let pack_env: EncryptedEnvelope = from_cbor(&pack_cbor)?;
+        let pack_aad = format!("git-pack:{}", team_id);
+        match aead_decrypt(&pack_key, pack_aad.as_bytes(), &pack_env) {
+            Ok(pt) => Ok(pt),
+            Err(_) => {
+                // Backward compatibility for packs created before AAD decoupling from mutable target_oid
+                let legacy_aad = format!("git-pack:{}:{}:{}", team_id, epoch, target_oid);
+                Ok(aead_decrypt(&pack_key, legacy_aad.as_bytes(), &pack_env)?)
+            }
+        }
+    }
+
+    // ========================================================================
+    // Owner Admin RPC Wrappers
+    // ========================================================================
+
+    pub async fn admin_list_users(&self) -> anyhow::Result<Vec<AdminUserSummary>> {
+        Ok(self.transport.get_cbor("/v1/admin/users").await?)
+    }
+
+    pub async fn admin_list_teams(&self) -> anyhow::Result<Vec<AdminTeamSummary>> {
+        Ok(self.transport.get_cbor("/v1/admin/teams").await?)
+    }
+
+    pub async fn admin_set_user_role(
+        &self,
+        target_user_id: UserId,
+        new_role: ServerRole,
+    ) -> anyhow::Result<()> {
+        self.transport
+            .post_cbor_empty(
+                "/v1/admin/role",
+                &SetUserRoleRequest {
+                    target_user_id,
+                    new_role,
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn admin_delete_user(&self, target_user_id: UserId) -> anyhow::Result<()> {
+        self.transport
+            .delete_empty(&format!("/v1/admin/user/{}", target_user_id.encode()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn admin_delete_team(&self, target_team_id: TeamId) -> anyhow::Result<()> {
+        self.transport
+            .delete_empty(&format!("/v1/admin/team/{}", target_team_id.encode()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn admin_list_invites(&self) -> anyhow::Result<Vec<AdminInviteSummary>> {
+        Ok(self.transport.get_cbor("/v1/admin/invites").await?)
+    }
+
+    pub async fn admin_create_invite(
+        &self,
+        target_role: ServerRole,
+        uses: u32,
+        expires_hours: Option<u64>,
+    ) -> anyhow::Result<CreateInviteResponse> {
+        if target_role == ServerRole::Owner {
+            anyhow::bail!("cannot create owner invites via the UI/API; use the server CLI");
+        }
+        Ok(self
+            .transport
+            .post_cbor(
+                "/v1/admin/invites",
+                &CreateInviteRequest {
+                    target_role,
+                    uses,
+                    expires_hours,
+                },
+            )
+            .await?)
+    }
+
+    pub async fn admin_disable_invite(&self, invite_id: &str) -> anyhow::Result<()> {
+        self.transport
+            .delete_empty(&format!("/v1/admin/invites/{invite_id}"))
+            .await?;
+        Ok(())
+    }
+}
+
+fn snapshot_sig_input(space_id: &SpaceId, up_to_seq: u64, epoch: u32, blob_hash: &Hash32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(space_id.as_str_id().as_bytes());
+    out.extend_from_slice(&up_to_seq.to_be_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(blob_hash.as_bytes());
+    out
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingPairingSecrets {
+    user_id: UserId,
+    device_secrets: DeviceSecretBytes,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PairingRequestWire {
+    user_id: UserId,
+    seq: u64,
+    prev_hash: Hash32,
+    new_device: DevicePublicBundle,
+    countersig: HybridSignature,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PairingApprovalSecret {
+    user_id: UserId,
+    display_name: String,
+    server_role: ServerRole,
+    client_cert_pem: String,
+    client_key_pem: String,
+    puks: BTreeMap<u32, PukSecretPayload>,
+    merkle_root: MerkleRoot,
+    paper_kem_pub: Option<encollab_crypto::HybridKemPublicKey>,
+    #[serde(default)]
+    server_ca_pem: String,
+    #[serde(default)]
+    server_cert_pem: Option<String>,
+}

@@ -1,0 +1,4450 @@
+const SPACE_COLORS = ['#2563eb', '#2ea043', '#8957e5', '#c97a16', '#bf4b8a', '#0ea5e9', '#d97706'];
+const HOUR_PX = 48;
+
+let state = {
+  me: null,
+  teams: [],
+  contacts: [],
+  space: null,
+  tab: 'chat',
+  channel: 'general',
+  activeThreadId: null,
+  threadDraft: '',
+  threadAttachments: [],
+  threadAlsoChannel: false,
+  editingMsgId: null,
+  chatDraft: '',
+  chatAttachments: [], // [{ path, name, is_image, size }]
+  chatQuery: '',
+  issueView: 'kanban', // 'kanban' | 'search'
+  activeIssueId: null,
+  activeIssueKey: null,
+  issueEditingDesc: false,
+  issueEditingTitle: false,
+  issueFilter: { q: '', status: '', priority: '', assignee_id: '', tag: '', date_field: 'updated', from: '', to: '' },
+  selectedIssues: new Set(),
+  spaceMembers: [],
+  dragIssueId: null,
+  calView: 'month',
+  calDate: new Date(),
+  disabledCalendars: new Set(),
+  activeFolder: '',
+  activeFile: null, // { path, mime_type, total_size, is_live_doc }
+  mdViewMode: 'read', // 'read' | 'edit'
+  textFileEditing: false,
+  docDirty: false,
+  docSavePending: null, // { space, path, kind, versionId, mimeType }
+  sheetData: null,
+  sheetMeta: null,
+  deckData: null,
+  activeSlideIdx: 0,
+  activeRepo: null,
+  activeGitBranch: '',
+  activeRepoView: 'tree', // 'tree' | 'commits' | 'branches' | 'prs'
+  activeRepoPath: '',
+  activeCommitOid: null,
+  activeBlobPath: null,
+  gitBlobRaw: false,
+  gitCommits: { key: '', items: [], total: 0, hasMore: false, loading: false },
+  activePrId: null,
+  allRefs: [], // [{ kind:'issue'|'pr', space_id, key, title, status, repo_name }]
+  chatNotifications: [], // [{ id, space_id, channel_id, message_id, parent_message_id, author_id, snippet, is_ephemeral, timestamp_ms, unread }]
+  _applyingHash: false,
+  call: {
+    active: false, teamId: null, room: null, sframeFp: '',
+    localStream: null, peers: new Map(), micMuted: false, camOff: false,
+  },
+  ws: null,
+};
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  const ct = res.headers.get('content-type') || '';
+  return ct.includes('application/json') ? res.json() : res.text();
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+function spaceColor(sid) {
+  let h = 0;
+  for (let i = 0; i < sid.length; i++) h = (h * 31 + sid.charCodeAt(i)) >>> 0;
+  return SPACE_COLORS[h % SPACE_COLORS.length];
+}
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.borderColor = isErr ? 'var(--danger)' : 'var(--accent)';
+  el.style.display = 'block';
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3400);
+}
+
+function resolveName(uid) {
+  if (!uid) return 'Unassigned';
+  if (state.me && uid === state.me.user_id) return state.me.display_name + ' (you)';
+  const c = state.contacts.find(x => x.user_id === uid);
+  return c ? `${c.display_name} (${uid.slice(0, 10)}...)` : uid.slice(0, 14) + '...';
+}
+
+function spaceLabel(sid) {
+  if (state.me && sid === state.me.user_id) return 'Personal (#/me)';
+  const t = state.teams.find(x => x.team_id === sid);
+  return t ? (t.name || sid.slice(0, 14) + '...') : sid.slice(0, 14) + '...';
+}
+
+function writableSpaces() {
+  const out = [{ id: state.me.user_id, label: 'Personal (#/me)' }];
+  for (const t of state.teams) {
+    if (t.role === 'write' || t.role === 'admin') {
+      out.push({ id: t.team_id, label: t.name || t.team_id.slice(0, 14) + '...' });
+    }
+  }
+  return out;
+}
+
+function sanitizeRichHtml(html) {
+  const doc = new DOMParser().parseFromString(html || '', 'text/html');
+  const allowed = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'H1', 'H2', 'H3', 'H4', 'P', 'BR', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'CODE', 'PRE', 'DIV', 'SPAN', 'HR']);
+  function clean(node) {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        if (!allowed.has(child.tagName)) child.replaceWith(document.createTextNode(child.textContent || ''));
+        else {
+          for (const attr of Array.from(child.attributes)) child.removeAttribute(attr.name);
+          clean(child);
+        }
+      }
+    }
+  }
+  clean(doc.body);
+  return doc.body.innerHTML;
+}
+
+// ============================================================================
+// PATH RESOLUTION & MARKDOWN RENDERER (Same-folder images + universal links)
+// ============================================================================
+
+function dirOf(filePath) {
+  const idx = (filePath || '').lastIndexOf('/');
+  return idx >= 0 ? filePath.slice(0, idx) : '';
+}
+
+function safeDecodeUri(s) {
+  try { return decodeURIComponent(s); } catch (_) { return s; }
+}
+
+function extractMdTarget(rawInner) {
+  let t = String(rawInner || '').trim();
+  const titleMatch = t.match(/^(.*?)\s+(?:"[^"]*"|'[^']*')$/);
+  if (titleMatch) t = titleMatch[1].trim();
+  if (t.startsWith('<') && t.endsWith('>')) t = t.slice(1, -1).trim();
+  return t;
+}
+
+function resolveVaultPath(baseFilePath, relTarget) {
+  const raw = relTarget.split('#')[0].split('?')[0].trim();
+  const cleanTarget = safeDecodeUri(raw);
+  if (!cleanTarget) return '';
+  const baseDir = dirOf(baseFilePath);
+  const combined = cleanTarget.startsWith('/')
+    ? cleanTarget.slice(1)
+    : (baseDir ? `${baseDir}/${cleanTarget}` : cleanTarget);
+  const parts = [];
+  for (const seg of combined.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') parts.pop();
+    else parts.push(seg);
+  }
+  return parts.join('/');
+}
+
+function resolveImageUrl(rawSrc, baseFilePath) {
+  const src = rawSrc.trim();
+  if (src.startsWith('#/')) {
+    const rest = src.slice(2);
+    const parts = rest.split('/');
+    if (parts.length >= 3 && parts[1] === 'folder') {
+      const sp = parts[0] === 'me' ? state.me.user_id : parts[0];
+      const fpath = safeDecodeUri(parts.slice(2).join('/'));
+      return `/api/spaces/${encodeURIComponent(sp)}/file_raw?path=${encodeURIComponent(fpath)}`;
+    }
+    return '';
+  }
+  if (/^(https?:|javascript:|data:|vbscript:)/i.test(src)) return '';
+  const resolved = resolveVaultPath(baseFilePath, src);
+  if (!resolved) return '';
+  return `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(resolved)}`;
+}
+
+function renderInlineMd(text, baseFilePath) {
+  const tokens = [];
+  const stash = (html) => { tokens.push(html); return `\u0000TOK${tokens.length - 1}\u0000`; };
+
+  let s = String(text || '');
+  // 1. Inline code
+  s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="mono">${esc(code)}</code>`));
+  // 2. Markdown images ![alt](src) — supports spaces and %20 in filenames
+  s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawInner) => {
+    const src = extractMdTarget(rawInner);
+    const url = resolveImageUrl(src, baseFilePath);
+    if (!url) return stash(esc(`![${alt}](${src})`));
+    return stash(`<img class="md-img" src="${esc(url)}" alt="${esc(alt)}" loading="lazy" />`);
+  });
+  // 3. Markdown links [label](target) — supports spaces and %20 in filenames
+  s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, rawInner) => {
+    const t = extractMdTarget(rawInner);
+    if (t.startsWith('#/')) {
+      return stash(`<a href="${esc(t)}" data-nav="${esc(t)}">${esc(label)}</a>`);
+    }
+    if (/^https?:\/\//i.test(t)) {
+      return stash(`<a href="${esc(t)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`);
+    }
+    if (/^[a-z]+:/i.test(t)) return stash(esc(label)); // block javascript:/data:
+    const resolved = resolveVaultPath(baseFilePath, t);
+    return stash(`<a href="#" data-open-file="${esc(resolved)}">${esc(label)}</a>`);
+  });
+  // Escape remaining raw text
+  s = esc(s);
+  s = s.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  s = s.replace(/\*([^*]+)\*/g, '<i>$1</i>');
+  // Bare universal links (#/...)
+  s = s.replace(/(#\/(?:me|t1[a-z0-9]+)\/(?:folder|issue|chat|calendar|git|pr)\/[^\s<]+)/g,
+    m => stash(`<a href="${esc(m)}" data-nav="${esc(m)}">${esc(m)}</a>`));
+  // #PR-123 or PR-123 references
+  s = s.replace(/(^|[\s(])(#?PR-\d+)\b/g, (full, pre, tok) => {
+    const key = tok.startsWith('#') ? tok.slice(1) : tok;
+    const hit = (state.allRefs || []).find(r => r.kind === 'pr' && r.key.toUpperCase() === key.toUpperCase());
+    const sp = hit?.space_id || ((state.space && state.space.startsWith('t1')) ? state.space : null);
+    if (!sp) return full;
+    const href = `#/${sp}/pr/${key}`;
+    return `${pre}${stash(`<a class="ref-pill" href="${esc(href)}" data-nav="${esc(href)}">${esc(tok)}</a>`)}`;
+  });
+  // #ENG-123 or ENG-123 issue references (resolves active team or cross-team via allRefs!)
+  s = s.replace(/(^|[\s(])(#?[A-Z]{2,10}-\d+)\b/g, (full, pre, tok) => {
+    const key = tok.startsWith('#') ? tok.slice(1) : tok;
+    if (key.startsWith('PR-')) return full;
+    const hit = (state.allRefs || []).find(r => r.kind === 'issue' && r.key.toUpperCase() === key.toUpperCase() && r.space_id === state.space)
+      || (state.allRefs || []).find(r => r.kind === 'issue' && r.key.toUpperCase() === key.toUpperCase());
+    const sp = hit?.space_id || ((state.space && state.space.startsWith('t1')) ? state.space : null);
+    if (!sp) return full;
+    const spHref = sp === state.me?.user_id ? 'me' : sp;
+    const href = `#/${spHref}/issue/${key}`;
+    return `${pre}${stash(`<a class="ref-pill" href="${esc(href)}" data-nav="${esc(href)}">${esc(tok)}</a>`)}`;
+  });
+  return s.replace(/\u0000TOK(\d+)\u0000/g, (_, idx) => tokens[Number(idx)]);
+}
+
+function splitMdTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\\' && s[i + 1] === '|') {
+      cur += '|';
+      i++;
+    } else if (s[i] === '|') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += s[i];
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseMdTableSep(line) {
+  if (!line || !line.includes('|') && !line.trim().match(/^:?-{3,}:?$/)) return null;
+  const cells = splitMdTableRow(line);
+  if (!cells.length) return null;
+  const aligns = [];
+  for (const c of cells) {
+    const m = c.match(/^(:?)-{3,}(:?)$/);
+    if (!m) return null;
+    if (m[1] && m[2]) aligns.push('center');
+    else if (m[2]) aligns.push('right');
+    else aligns.push('left');
+  }
+  return aligns;
+}
+
+function renderMarkdown(md, baseFilePath = state.activeFile?.path || '') {
+  const lines = String(md || '').replace(/\r\n/g, '\n').split('\n');
+  let html = '';
+  let inCode = false, codeBuf = [];
+  let listTag = null;
+  const closeList = () => { if (listTag) { html += `</${listTag}>`; listTag = null; } };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith('```')) {
+      closeList();
+      if (!inCode) { inCode = true; codeBuf = []; }
+      else { html += `<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`; inCode = false; }
+      continue;
+    }
+    if (inCode) { codeBuf.push(line); continue; }
+    if (!line.trim()) { closeList(); continue; }
+    if (/^---+$/.test(line.trim())) { closeList(); html += '<hr/>'; continue; }
+    // GFM pipe table: header row followed by separator row (e.g. | --- | ---: |)
+    if (line.includes('|') && i + 1 < lines.length) {
+      const aligns = parseMdTableSep(lines[i + 1]);
+      if (aligns) {
+        const headers = splitMdTableRow(line);
+        if (headers.length === aligns.length || headers.length >= 1) {
+          closeList();
+          const colCount = aligns.length;
+          html += '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
+          for (let c = 0; c < colCount; c++) {
+            const al = aligns[c] || 'left';
+            html += `<th style="text-align:${al}">${renderInlineMd(headers[c] ?? '', baseFilePath)}</th>`;
+          }
+          html += '</tr></thead><tbody>';
+          i += 2;
+          while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+            const rowCells = splitMdTableRow(lines[i]);
+            html += '<tr>';
+            for (let c = 0; c < colCount; c++) {
+              const al = aligns[c] || 'left';
+              html += `<td style="text-align:${al}">${renderInlineMd(rowCells[c] ?? '', baseFilePath)}</td>`;
+            }
+            html += '</tr>';
+            i++;
+          }
+          i -= 1; // loop increment advances past last table row
+          html += '</tbody></table></div>';
+          continue;
+        }
+      }
+    }
+    const hm = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hm) {
+      closeList();
+      const lvl = hm[1].length;
+      html += `<h${lvl}>${renderInlineMd(hm[2], baseFilePath)}</h${lvl}>`;
+      continue;
+    }
+    if (line.startsWith('> ')) {
+      closeList();
+      html += `<blockquote>${renderInlineMd(line.slice(2), baseFilePath)}</blockquote>`;
+      continue;
+    }
+    const ul = line.match(/^[-*]\s+(.+)$/);
+    if (ul) {
+      if (listTag !== 'ul') { closeList(); listTag = 'ul'; html += '<ul>'; }
+      html += `<li>${renderInlineMd(ul[1], baseFilePath)}</li>`;
+      continue;
+    }
+    const ol = line.match(/^\d+\.\s+(.+)$/);
+    if (ol) {
+      if (listTag !== 'ol') { closeList(); listTag = 'ol'; html += '<ol>'; }
+      html += `<li>${renderInlineMd(ol[1], baseFilePath)}</li>`;
+      continue;
+    }
+    closeList();
+    html += `<p style="margin:6px 0">${renderInlineMd(line, baseFilePath)}</p>`;
+  }
+  closeList();
+  if (inCode) html += `<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`;
+  return html;
+}
+
+document.addEventListener('click', (ev) => {
+  const navEl = ev.target.closest('[data-nav]');
+  if (navEl) {
+    if (ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey || ev.button !== 0) return;
+    ev.preventDefault();
+    handleHashNav(navEl.dataset.nav);
+    return;
+  }
+  const openEl = ev.target.closest('[data-open-file]');
+  if (openEl) { ev.preventDefault(); openWorkspaceFile(openEl.dataset.openFile); return; }
+  if (ev.target.classList?.contains('md-img') && ev.target.tagName === 'IMG') {
+    openModal(`
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <b>${esc(ev.target.alt || 'Image')}</b>
+        <button class="sm" onclick="closeModal()">✕</button>
+      </div>
+      <div style="text-align:center"><img src="${esc(ev.target.src)}" style="max-width:100%;max-height:76vh;border-radius:6px" /></div>`);
+  }
+});
+
+function computeCurrentHash() {
+  if (!state.me) return '';
+  if (state.tab === 'admin') return '#/admin';
+  const sp = state.space === state.me.user_id ? 'me' : state.space;
+  if (state.tab === 'chat') return `#/${sp}/chat/${encodeURIComponent(state.channel || 'general')}`;
+  if (state.tab === 'issues') {
+    if (state.activeIssueId) {
+      const ref = (state.allRefs || []).find(r => r.kind === 'issue' && r.id === state.activeIssueId);
+      const key = state.activeIssueKey || ref?.key || state.activeIssueId;
+      return `#/${sp}/issue/${encodeURIComponent(key)}`;
+    }
+    return state.issueView === 'search' ? `#/${sp}/issues/search` : `#/${sp}/issues`;
+  }
+  if (state.tab === 'calendar') return `#/${sp}/calendar/${state.calView}`;
+  if (state.tab === 'files') {
+    const p = state.activeFile ? state.activeFile.path : state.activeFolder;
+    return p ? `#/${sp}/folder/${encodeURIComponent(p)}` : `#/${sp}/folder`;
+  }
+  if (state.tab === 'git') {
+    if (!state.activeRepo) return `#/${sp}/git`;
+    if (state.activeRepoView === 'prs' && state.activePrId) {
+      const pr = (state.allRefs || []).find(r => r.kind === 'pr' && r.space_id === state.space && (r.key === state.activePrId || r.id === state.activePrId));
+      return `#/${sp}/pr/${encodeURIComponent(pr ? pr.key : state.activePrId)}`;
+    }
+    if (state.activeRepoView === 'commits' && state.activeCommitOid) return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/commit/${state.activeCommitOid}`;
+    if (state.activeRepoView === 'tree' && state.activeBlobPath) return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/blob/${encodeURIComponent(state.activeGitBranch || 'HEAD')}/${encodeURIComponent(state.activeBlobPath)}`;
+    if (state.activeRepoView === 'prs') return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/prs`;
+    if (state.activeRepoView === 'branches') return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/branches`;
+    if (state.activeRepoView === 'commits') return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/commits/${encodeURIComponent(state.activeGitBranch || 'HEAD')}`;
+    const tp = state.activeRepoPath ? `/${encodeURIComponent(state.activeRepoPath)}` : '';
+    return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/tree/${encodeURIComponent(state.activeGitBranch || 'HEAD')}${tp}`;
+  }
+  if (state.tab === 'contacts') return `#/${sp}/contacts`;
+  if (state.tab === 'security') return `#/${sp}/security`;
+  return `#/${sp}/chat/general`;
+}
+
+function syncHashFromState() {
+  if (state._applyingHash || !state.me) return;
+  const target = computeCurrentHash();
+  if (target && window.location.hash !== target) {
+    history.pushState(null, '', target);
+  }
+}
+
+async function applyHashRoute(href) {
+  if (!href || !href.startsWith('#/') || !state.me) {
+    await render();
+    return;
+  }
+  state._applyingHash = true;
+  try {
+    const rest = href.slice(2);
+    if (rest === 'admin' && state.me.server_role === 'owner') {
+      state.tab = 'admin';
+      await render();
+      return;
+    }
+    const parts = rest.split('/');
+    if (parts.length < 2) { await render(); return; }
+    const targetSpace = parts[0] === 'me' ? state.me.user_id : parts[0];
+    if (targetSpace !== state.space) {
+      state.space = targetSpace;
+      const sel = document.getElementById('spaceSelect');
+      if (sel) sel.value = state.space;
+    }
+    const kind = parts[1];
+    if (kind === 'chat') {
+      state.tab = 'chat';
+      if (parts[2]) state.channel = safeDecodeUri(parts[2]);
+      await render();
+    } else if (kind === 'issues') {
+      state.tab = 'issues';
+      state.activeIssueId = null;
+      state.activeIssueKey = null;
+      state.issueEditingDesc = false;
+      state.issueEditingTitle = false;
+      state.issueView = parts[2] === 'search' ? 'search' : 'kanban';
+      await render();
+    } else if (kind === 'issue' && parts[2]) {
+      const keyOrId = safeDecodeUri(parts[2]);
+      state.tab = 'issues';
+      state.issueView = 'kanban';
+      const issues = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues`);
+      const found = issues.find(i => i.issue_id === keyOrId || i.issue_key.toUpperCase() === keyOrId.toUpperCase());
+      if (found) {
+        state.activeIssueId = found.issue_id;
+        state.activeIssueKey = found.issue_key;
+        state.issueEditingDesc = false;
+        state.issueEditingTitle = false;
+      } else {
+        state.activeIssueId = null;
+        toast(`Issue ${keyOrId} not found`, true);
+      }
+      await render();
+    } else if (kind === 'calendar') {
+      state.tab = 'calendar';
+      if (parts[2] === 'week' || parts[2] === 'month') {
+        state.calView = parts[2];
+        await render();
+      } else if (parts[2]) {
+        const evId = safeDecodeUri(parts[2]);
+        const evs = await api('/api/calendar/merged').catch(() => []);
+        const ev = evs.find(x => x.event_id === evId);
+        if (ev) state.calDate = new Date(ev.start_ms);
+        await render();
+        if (ev) openCalEventDetail(`${ev.space_id}:${ev.event_id}`);
+      } else {
+        await render();
+      }
+    } else if (kind === 'folder') {
+      state.tab = 'files';
+      const targetPath = parts.slice(2).map(safeDecodeUri).join('/');
+      if (!targetPath) {
+        state.activeFolder = '';
+        state.activeFile = null;
+        await render();
+      } else {
+        const files = await api(`/api/spaces/${encodeURIComponent(state.space)}/files`);
+        const exact = files.find(f => f.path === targetPath);
+        if (exact) {
+          state.activeFolder = dirOf(exact.path);
+          state.activeFile = exact;
+          state.sheetMeta = null;
+          state.textFileEditing = false;
+          state.activeSlideIdx = 0;
+        } else {
+          state.activeFile = null;
+          state.activeFolder = targetPath;
+        }
+        await render();
+      }
+    } else if (kind === 'pr' && parts[2]) {
+      const keyOrId = safeDecodeUri(parts[2]);
+      const prs = await api(`/api/spaces/${encodeURIComponent(state.space)}/prs`);
+      const found = prs.find(p => p.pr_id === keyOrId || p.pr_key.toUpperCase() === keyOrId.toUpperCase());
+      state.tab = 'git';
+      if (found) {
+        state.activeRepo = found.repo_name;
+        state.activeRepoView = 'prs';
+        state.activePrId = found.pr_key;
+        state.activeCommitOid = null;
+        state.activeBlobPath = null;
+      }
+      await render();
+    } else if (kind === 'git') {
+      state.tab = 'git';
+      state.activePrId = null;
+      state.activeCommitOid = null;
+      state.activeBlobPath = null;
+      if (!parts[2]) {
+        state.activeRepo = null;
+      } else {
+        state.activeRepo = safeDecodeUri(parts[2]);
+        const sub = parts[3] || 'tree';
+        if (sub === 'prs') state.activeRepoView = 'prs';
+        else if (sub === 'branches') state.activeRepoView = 'branches';
+        else if (sub === 'commits') {
+          state.activeRepoView = 'commits';
+          if (parts[4] && parts[4] !== 'HEAD') state.activeGitBranch = safeDecodeUri(parts[4]);
+        } else if (sub === 'commit' && parts[4]) {
+          state.activeRepoView = 'commits';
+          state.activeCommitOid = parts[4];
+        } else if (sub === 'blob' && parts[4]) {
+          state.activeRepoView = 'tree';
+          state.activeGitBranch = safeDecodeUri(parts[4]);
+          state.activeBlobPath = parts.slice(5).map(safeDecodeUri).join('/');
+          state.activeRepoPath = dirOf(state.activeBlobPath);
+        } else if (sub === 'tree') {
+          state.activeRepoView = 'tree';
+          if (parts[4] && parts[4] !== 'HEAD') state.activeGitBranch = safeDecodeUri(parts[4]);
+          state.activeRepoPath = parts.slice(5).map(safeDecodeUri).join('/');
+        }
+      }
+      await render();
+    } else if (kind === 'contacts' || kind === 'security') {
+      state.tab = kind;
+      await render();
+    } else {
+      await render();
+    }
+  } finally {
+    state._applyingHash = false;
+  }
+}
+
+async function handleHashNav(href) {
+  if (!(await flushPendingDocSave())) return;
+  if (window.location.hash !== href) history.pushState(null, '', href);
+  applyHashRoute(href);
+}
+window.addEventListener('hashchange', () => applyHashRoute(window.location.hash));
+
+async function openWorkspaceFile(path) {
+  try {
+    const files = await api(`/api/spaces/${encodeURIComponent(state.space)}/files`);
+    const found = files.find(f => f.path === path);
+    if (!found) {
+      toast(`File not found: ${path}`, true);
+      return;
+    }
+    state.tab = 'files';
+    state.activeFolder = dirOf(found.path);
+    state.activeFile = found;
+    state.sheetMeta = null;
+    state.textFileEditing = false;
+    state.activeSlideIdx = 0;
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ============================================================================
+// MODALS & CONFIRMATION DIALOGS (Zero browser prompt / confirm / alert)
+// ============================================================================
+
+function openModal(html) {
+  const body = document.getElementById('modalBody');
+  body.innerHTML = html;
+  document.getElementById('modalBackdrop').style.display = 'flex';
+  const focusEl = body.querySelector('[autofocus]') || body.querySelector('input:not([type=hidden]):not([type=file]), select');
+  if (focusEl) setTimeout(() => focusEl.focus(), 0);
+}
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'Enter' || ev.isComposing) return;
+  const backdrop = document.getElementById('modalBackdrop');
+  if (!backdrop || backdrop.style.display !== 'flex') return;
+  const body = document.getElementById('modalBody');
+  if (!body || !body.contains(ev.target)) return;
+  if (refAcState?.matches?.length) return;
+  const el = ev.target;
+  if (!el || el.tagName !== 'INPUT' || el.type === 'file' || el.type === 'checkbox' || el.type === 'radio') return;
+  if (el.dataset.enterCustom) return;
+  const submitBtn = body.querySelector('button.primary, button.danger');
+  if (submitBtn) {
+    ev.preventDefault();
+    submitBtn.click();
+  }
+});
+function closeModal() {
+  document.getElementById('modalBackdrop').style.display = 'none';
+  window._confirmAction = null;
+  if (window.location.hash.includes('/issue/')) syncHashFromState();
+}
+function openConfirmModal(title, message, confirmLabel, onConfirm) {
+  window._confirmAction = async () => {
+    closeModal();
+    await onConfirm();
+  };
+  openModal(`
+    <h3>${esc(title)}</h3>
+    <p class="muted" style="margin:0 0 14px">${esc(message)}</p>
+    <div class="row">
+      <button class="danger" onclick="window._confirmAction && window._confirmAction()">${esc(confirmLabel)}</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+
+function connectLocalWs() {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+  state.ws = ws;
+  const badge = document.getElementById('wsStatus');
+  ws.onopen = () => { badge.textContent = 'WS: live'; badge.style.color = '#56d364'; };
+  ws.onclose = () => {
+    badge.textContent = 'WS: reconnecting...';
+    badge.style.color = 'var(--warn)';
+    setTimeout(connectLocalWs, 1800);
+  };
+  ws.onmessage = async (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.kind === 'webrtc_signal' && msg.payload) {
+        await handleInboundWebRtcSignal(msg.space_id, JSON.parse(msg.payload));
+        return;
+      }
+      if (msg.kind === 'chat_message' && msg.payload) {
+        handleIncomingChatNotification(msg.space_id, JSON.parse(msg.payload));
+      }
+      if (msg.kind === 'team_revoked') {
+        toast(`Access revoked for team ${msg.space_id}`, true);
+        if (state.call.active && state.call.teamId === msg.space_id) hangupCall();
+        await refreshSpaces();
+      } else if (msg.kind === 'membership_changed' || msg.kind === 'inbox') {
+        await refreshSpaces();
+      } else if (msg.kind === 'event' && state.teams.some(t => !t.name && t.team_id === msg.space_id)) {
+        await refreshSpaces();
+      }
+      const activeEl = document.activeElement;
+      const activeId = activeEl?.id || '';
+      const activeTag = activeEl?.tagName;
+      const isEditing = activeTag === 'TEXTAREA' || activeTag === 'INPUT' || activeEl?.isContentEditable;
+      if (state.tab === 'chat' && !state.editingMsgId && (activeId === 'chatIn' || !isEditing) && !state.call.active) {
+        const hadChatFocus = activeId === 'chatIn';
+        if (hadChatFocus) state.chatDraft = activeEl.value;
+        await render();
+        if (hadChatFocus) document.getElementById('chatIn')?.focus();
+      } else if (!isEditing && !state.call.active && !state.activeFile) {
+        render();
+      }
+    } catch (_) {}
+  };
+}
+
+function handleIncomingChatNotification(spaceId, data) {
+  if (!data || (state.me && data.author_id === state.me.user_id)) return;
+  const viewingSameSpace = state.tab === 'chat' && state.space === spaceId;
+  const viewingSameChan = viewingSameSpace && state.channel === data.channel_id;
+  const viewingSameThread = !data.parent_message_id || (viewingSameChan && state.activeThreadId === data.parent_message_id);
+  const activelyReading = !document.hidden && viewingSameChan && (data.is_ephemeral || viewingSameThread);
+  if (activelyReading) return;
+
+  const notif = {
+    id: data.message_id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    space_id: spaceId,
+    channel_id: data.channel_id || 'general',
+    message_id: data.message_id || null,
+    parent_message_id: data.parent_message_id || null,
+    author_id: data.author_id || '',
+    snippet: data.snippet || '',
+    is_ephemeral: !!data.is_ephemeral,
+    timestamp_ms: data.timestamp_ms || Date.now(),
+    unread: true,
+  };
+  state.chatNotifications.unshift(notif);
+  if (state.chatNotifications.length > 30) state.chatNotifications.length = 30;
+  updateChatNotifBadges(true);
+  showChatNotifPopup(notif);
+}
+
+function updateChatNotifBadges(pulse = false) {
+  const unread = state.chatNotifications.filter(n => n.unread).length;
+  const btn = document.getElementById('chatNotifBtn');
+  const cnt = document.getElementById('chatNotifCount');
+  const navB = document.getElementById('chatNavBadge');
+  if (cnt) {
+    cnt.textContent = unread > 99 ? '99+' : String(unread);
+    cnt.style.display = unread > 0 ? 'inline-flex' : 'none';
+  }
+  if (navB) {
+    navB.textContent = unread > 99 ? '99+' : String(unread);
+    navB.style.display = unread > 0 ? 'inline-flex' : 'none';
+  }
+  if (btn) {
+    btn.classList.toggle('has-unread', unread > 0);
+    if (pulse) {
+      btn.classList.remove('pulse');
+      void btn.offsetWidth;
+      btn.classList.add('pulse');
+    }
+  }
+  const pop = document.getElementById('chatNotifPopover');
+  if (pop && pop.style.display === 'block') renderChatNotifPopover();
+}
+
+function showChatNotifPopup(notif) {
+  const el = document.getElementById('chatNotifPopup');
+  if (!el) return;
+  const who = resolveName(notif.author_id);
+  const sp = spaceLabel(notif.space_id);
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:4px">
+      <div class="row" style="min-width:0">
+        <span>🔔</span>
+        <b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(who)}</b>
+        ${notif.is_ephemeral ? '<span class="pill warn">Ephemeral</span>' : ''}
+      </div>
+      <button class="sm" style="padding:0 5px" onclick="event.stopPropagation();document.getElementById('chatNotifPopup').style.display='none'">×</button>
+    </div>
+    <div class="muted" style="font-size:11.5px;margin-bottom:3px">${esc(sp)} · #${esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
+    <div style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(notif.snippet)}</div>`;
+  el.onclick = () => {
+    el.style.display = 'none';
+    openChatNotification(notif.id);
+  };
+  el.style.display = 'block';
+  clearTimeout(window._chatNotifPopupTimer);
+  window._chatNotifPopupTimer = setTimeout(() => {
+    if (el) el.style.display = 'none';
+  }, 7000);
+}
+
+function renderChatNotifPopover() {
+  const pop = document.getElementById('chatNotifPopover');
+  if (!pop) return;
+  const hasUnread = state.chatNotifications.some(n => n.unread);
+  pop.innerHTML = `
+    <div class="row" style="justify-content:space-between;padding-bottom:6px;border-bottom:1px solid var(--border)">
+      <b>Chat Notifications</b>
+      <div class="row">
+        ${hasUnread ? `<button class="sm" onclick="markAllChatNotifsRead()">Mark all read</button>` : ''}
+        <button class="sm" onclick="popHideNotifs()">✕</button>
+      </div>
+    </div>
+    ${state.chatNotifications.map(n => `
+      <div class="notif-item ${n.unread ? 'unread' : ''}" onclick="openChatNotification('${esc(n.id)}')">
+        <div class="row" style="justify-content:space-between">
+          <b style="font-size:12.5px;color:var(--accent-hi)">${esc(resolveName(n.author_id))}</b>
+          <span class="mono muted" style="font-size:10.5px">${new Date(n.timestamp_ms).toLocaleTimeString()}</span>
+        </div>
+        <div class="muted" style="font-size:11px;margin:2px 0">${esc(spaceLabel(n.space_id))} · #${esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
+        <div style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(n.snippet)}</div>
+      </div>`).join('') || '<div class="muted" style="padding:12px 4px;font-size:12.5px">No new chat notifications.</div>'}`;
+}
+
+function popHideNotifs() {
+  const pop = document.getElementById('chatNotifPopover');
+  if (pop) pop.style.display = 'none';
+}
+
+function toggleChatNotifPopover(ev) {
+  if (ev) ev.stopPropagation();
+  const pop = document.getElementById('chatNotifPopover');
+  if (!pop) return;
+  if (pop.style.display === 'block') {
+    pop.style.display = 'none';
+  } else {
+    renderChatNotifPopover();
+    pop.style.display = 'block';
+  }
+}
+
+document.addEventListener('click', (ev) => {
+  const pop = document.getElementById('chatNotifPopover');
+  const btn = document.getElementById('chatNotifBtn');
+  if (pop && pop.style.display === 'block' && !pop.contains(ev.target) && (!btn || !btn.contains(ev.target))) {
+    pop.style.display = 'none';
+  }
+});
+
+function markAllChatNotifsRead() {
+  for (const n of state.chatNotifications) n.unread = false;
+  updateChatNotifBadges(false);
+  renderChatNotifPopover();
+}
+
+function markChannelNotifsRead(spaceId, channelId, threadId = null) {
+  let changed = false;
+  for (const n of state.chatNotifications) {
+    if (!n.unread) continue;
+    if (n.space_id === spaceId && n.channel_id === channelId) {
+      if (!n.parent_message_id || n.parent_message_id === threadId) {
+        n.unread = false;
+        changed = true;
+      }
+    }
+  }
+  if (changed) updateChatNotifBadges(false);
+}
+
+async function openChatNotification(notifId) {
+  const n = state.chatNotifications.find(x => x.id === notifId);
+  if (!n) return;
+  if (!(await flushPendingDocSave())) return;
+  n.unread = false;
+  popHideNotifs();
+  const popup = document.getElementById('chatNotifPopup');
+  if (popup) popup.style.display = 'none';
+
+  state.space = n.space_id;
+  const sel = document.getElementById('spaceSelect');
+  if (sel) sel.value = n.space_id;
+  state.tab = 'chat';
+  state.channel = n.channel_id;
+  state.chatQuery = '';
+  state.activeThreadId = n.parent_message_id || null;
+  markChannelNotifsRead(n.space_id, n.channel_id, n.parent_message_id || null);
+  updateChatNotifBadges(false);
+  await render();
+}
+
+async function refreshAllRefs() {
+  try { state.allRefs = await api('/api/refs/all'); } catch (_) {}
+}
+
+// ============================================================================
+// GLOBAL `#` ISSUE & PR AUTOCOMPLETE POPUP (works in any input / textarea)
+// ============================================================================
+
+let refAcState = { inputEl: null, matches: [], idx: 0, hashPos: -1, tokenLen: 0 };
+
+function hideRefAc() {
+  const pop = document.getElementById('refAcPopup');
+  if (pop) pop.style.display = 'none';
+  refAcState.matches = [];
+}
+
+function showRefAc(anchorEl, matches) {
+  let pop = document.getElementById('refAcPopup');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'refAcPopup';
+    pop.className = 'ref-ac-popup';
+    document.body.appendChild(pop);
+  }
+  const rect = anchorEl.getBoundingClientRect();
+  const top = rect.bottom + 4 + 260 > window.innerHeight ? Math.max(8, rect.top - 220) : rect.bottom + 4;
+  pop.style.left = `${Math.min(rect.left, window.innerWidth - 350)}px`;
+  pop.style.top = `${top}px`;
+  pop.style.display = 'block';
+  pop.innerHTML = matches.map((r, idx) => `
+    <div class="sheet-ac-item ${idx === refAcState.idx ? 'active' : ''}"
+      onmousedown="event.preventDefault();acceptRefAc(${idx})">
+      <div class="row" style="justify-content:space-between">
+        <span><span class="pill ${r.kind === 'pr' ? 'warn' : 'ok'}">${r.kind.toUpperCase()}</span> <b class="mono" style="color:var(--accent-hi)">#${esc(r.key)}</b></span>
+        <span class="muted" style="font-size:11px">${esc(r.status)}</span>
+      </div>
+      <div style="font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.title)}${r.repo_name ? ` (${esc(r.repo_name)})` : ''}</div>
+    </div>`).join('');
+}
+
+function acceptRefAc(idx) {
+  const item = refAcState.matches[idx];
+  const el = refAcState.inputEl;
+  if (!item || !el) return;
+  const val = el.value;
+  const insert = `#${item.key} `;
+  const start = refAcState.hashPos;
+  const end = start + refAcState.tokenLen;
+  el.value = val.slice(0, start) + insert + val.slice(end);
+  const newPos = start + insert.length;
+  el.focus();
+  el.setSelectionRange(newPos, newPos);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+  hideRefAc();
+}
+
+document.addEventListener('input', (ev) => {
+  const el = ev.target;
+  if (!el || !(el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && (!el.type || el.type === 'text')))) return;
+  if (el.classList.contains('sheet-cell-input') || el.id === 'sheetFormulaBar' || el.id === 'iq' || el.id === 'chatSearchIn') return;
+  const cur = el.selectionStart ?? el.value.length;
+  const before = el.value.slice(0, cur);
+  const m = before.match(/(?:^|[\s(])#([A-Za-z0-9-]{0,20})$/);
+  if (!m) { hideRefAc(); return; }
+  const q = m[1].toLowerCase();
+  const hashPos = before.length - m[1].length - 1;
+  const sorted = (state.allRefs || []).slice().sort((a, b) => (a.space_id === state.space ? -1 : 1) - (b.space_id === state.space ? -1 : 1));
+  const matches = sorted.filter(r => !q || r.key.toLowerCase().includes(q) || r.title.toLowerCase().includes(q)).slice(0, 8);
+  if (!matches.length) { hideRefAc(); return; }
+  refAcState = { inputEl: el, matches, idx: 0, hashPos, tokenLen: m[1].length + 1 };
+  showRefAc(el, matches);
+}, true);
+
+document.addEventListener('keydown', (ev) => {
+  if (!refAcState.matches.length || ev.target !== refAcState.inputEl) return;
+  if (ev.key === 'ArrowDown') {
+    ev.preventDefault(); ev.stopPropagation();
+    refAcState.idx = (refAcState.idx + 1) % refAcState.matches.length;
+    showRefAc(refAcState.inputEl, refAcState.matches);
+  } else if (ev.key === 'ArrowUp') {
+    ev.preventDefault(); ev.stopPropagation();
+    refAcState.idx = (refAcState.idx - 1 + refAcState.matches.length) % refAcState.matches.length;
+    showRefAc(refAcState.inputEl, refAcState.matches);
+  } else if (ev.key === 'Tab' || ev.key === 'Enter') {
+    ev.preventDefault(); ev.stopPropagation();
+    acceptRefAc(refAcState.idx);
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault(); ev.stopPropagation();
+    hideRefAc();
+  }
+}, true);
+document.addEventListener('focusout', () => setTimeout(hideRefAc, 160), true);
+
+const DEFAULT_ISSUE_FILTER = () => ({ q: '', status: '', priority: '', assignee_id: '', tag: '', date_field: 'updated', from: '', to: '' });
+
+function issuePrefsKey(spaceId) {
+  return `encollab_issue_prefs:${spaceId || 'default'}`;
+}
+function saveIssuePrefs() {
+  if (!state.space) return;
+  try {
+    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({
+      issueView: state.issueView,
+      issueFilter: state.issueFilter,
+    }));
+  } catch (_) {}
+}
+function loadIssuePrefs() {
+  if (!state.space) return;
+  try {
+    const raw = localStorage.getItem(issuePrefsKey(state.space));
+    if (!raw) {
+      state.issueView = 'kanban';
+      state.issueFilter = DEFAULT_ISSUE_FILTER();
+      return;
+    }
+    const p = JSON.parse(raw);
+    state.issueView = (p.issueView === 'search') ? 'search' : 'kanban';
+    state.issueFilter = { ...DEFAULT_ISSUE_FILTER(), ...(p.issueFilter || {}) };
+  } catch (_) {}
+}
+
+async function init() {
+  state.me = await api('/api/me');
+  document.getElementById('meBox').innerHTML =
+    `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
+    `<span title="Click to copy UserID" style="cursor:pointer" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied UserID')">${esc(state.me.user_id)}</span>`;
+  if (state.me.server_role === 'owner') document.getElementById('adminNav').style.display = 'block';
+  await refreshSpaces();
+  loadIssuePrefs();
+  await refreshAllRefs();
+  connectLocalWs();
+  if (window.location.hash.startsWith('#/')) await applyHashRoute(window.location.hash);
+  else await render();
+}
+
+async function refreshSpaces() {
+  state.teams = await api('/api/teams');
+  state.contacts = await api('/api/contacts');
+  const sel = document.getElementById('spaceSelect');
+  sel.innerHTML =
+    `<option value="${esc(state.me.user_id)}">Personal (#/me)</option>` +
+    state.teams.map(t => `<option value="${esc(t.team_id)}">${esc(t.name || t.team_id.slice(0, 14) + '...')} [${esc(t.role)}]</option>`).join('');
+  if (!state.space) state.space = state.teams[0]?.team_id || state.me.user_id;
+  sel.value = state.space;
+  sel.onchange = async () => {
+    if (!(await flushPendingDocSave())) {
+      sel.value = state.space;
+      return;
+    }
+    state.space = sel.value;
+    state.channel = 'general';
+    state.activeThreadId = null;
+    state.threadDraft = '';
+    state.threadAttachments = [];
+    state.threadAlsoChannel = false;
+    state.activeIssueId = null;
+    state.activeIssueKey = null;
+    state.selectedIssues.clear();
+    loadIssuePrefs();
+    state.activeFolder = '';
+    state.activeFile = null;
+    state.docSavePending = null;
+    state.docDirty = false;
+    state.sheetMeta = null;
+    state.activeRepo = null;
+    const spSnap = state.space;
+    await render();
+    api(`/api/sync/${encodeURIComponent(spSnap)}`, { method: 'POST' })
+      .then(async (r) => {
+        if (r && r.applied > 0 && state.space === spSnap) {
+          await refreshSpaces();
+          if (!state.docDirty) render();
+        }
+      })
+      .catch(() => {});
+  };
+  const alerts = await api('/api/alerts');
+  const ab = document.getElementById('alertBadge');
+  if (alerts.length) {
+    ab.style.color = 'var(--danger)';
+    ab.textContent = `${alerts.length} Security Alert(s)`;
+    ab.style.cursor = 'pointer';
+    ab.onclick = () => openModal(
+      `<h3>Security Alerts</h3>` +
+      alerts.map(a => `<div class="alert-banner mono">${esc(a.space_id)}: ${esc(a.message)}</div>`).join('') +
+      `<button onclick="closeModal()">Close</button>`
+    );
+  }
+}
+
+async function syncNow() {
+  try {
+    const r = await api(`/api/sync/${encodeURIComponent(state.space)}`, { method: 'POST' });
+    await refreshSpaces();
+    await render();
+    toast(`Synced: ${r.applied} new, ${r.rejected} rejected`);
+  } catch (e) { toast('Sync error: ' + e.message, true); }
+}
+
+async function lockKeystore() {
+  await fetch('/setup/lock', { method: 'POST', credentials: 'same-origin' });
+  window.location.reload();
+}
+
+async function switchTab(t) {
+  if (!(await flushPendingDocSave())) return;
+  state.tab = t;
+  render();
+}
+
+async function render() {
+  refreshAllRefs();
+  syncHashFromState();
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
+  const el = document.getElementById('content');
+  document.getElementById('headerTitle').textContent = `${state.tab.toUpperCase()} — ${spaceLabel(state.space)}`;
+  try {
+    if (state.tab === 'chat') await renderChat(el);
+    else if (state.tab === 'issues') await renderIssues(el);
+    else if (state.tab === 'calendar') await renderCalendar(el);
+    else if (state.tab === 'files') await renderFiles(el);
+    else if (state.tab === 'git') await renderGit(el);
+    else if (state.tab === 'contacts') await renderContacts(el);
+    else if (state.tab === 'security') await renderSecurity(el);
+    else if (state.tab === 'admin') await renderAdmin(el);
+  } catch (e) {
+    el.innerHTML = `<div class="alert-banner">${esc(e.message)}</div>`;
+  }
+}
+
+// ============================================================================
+// 1. CHAT, THREADS, EPHEMERAL ROOMS & WEBRTC CALLS
+// ============================================================================
+
+const QUICK_EMOJIS = ['👍', '❤️', '🚀', '👀', '🎉'];
+const PICKER_EMOJIS = [
+  '👍', '👎', '❤️', '🔥', '🚀', '🎉', '👀', '😂',
+  '😄', '😊', '🤔', '😮', '😢', '🙌', '👏', '🙏',
+  '💯', '✅', '❌', '⚠️', '🐛', '🔧', '📌', '💡',
+  '🎯', '🦀', '🔒', '🔑', '📅', '📄', '☕', '✨',
+];
+
+function getRootThreadId(m, byId) {
+  let cur = m;
+  const seen = new Set([cur.message_id]);
+  while (cur.reply_to && byId.has(cur.reply_to) && !seen.has(cur.reply_to)) {
+    seen.add(cur.reply_to);
+    cur = byId.get(cur.reply_to);
+  }
+  return cur.message_id;
+}
+
+function renderChatMsgCard(m, opts) {
+  const { grouped, q, threadRepliesMap, isInThreadPanel } = opts;
+  const authorName = resolveName(m.author_id);
+  const initial = (authorName[0] || '?').toUpperCase();
+  const isMine = m.author_id === state.me.user_id;
+  const byId = window._chatMsgsMap;
+  const rootId = getRootThreadId(m, byId);
+  const parent = m.reply_to ? byId.get(m.reply_to) : null;
+  const threadReplies = !isInThreadPanel ? (threadRepliesMap.get(m.message_id) || []) : [];
+
+  const reactionsHtml = (m.reactions || []).map(([emoji, users]) => {
+    const mine = users.includes(state.me.user_id);
+    const who = users.map(u => resolveName(u)).join(', ');
+    return `<button type="button" class="react-pill ${mine ? 'mine' : ''}" title="${esc(who)}" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(emoji)}" data-added="${!mine}">${esc(emoji)} ${users.length}</button>`;
+  }).join('');
+
+  return `
+  <div class="msg-item ${grouped ? 'msg-grouped' : ''} ${m.pinned ? 'msg-pinned' : ''}" id="${isInThreadPanel ? 'tmsg-' : 'msg-'}${esc(m.message_id)}">
+    <div class="row" style="justify-content:space-between">
+      ${grouped ? `<span class="mono muted" style="font-size:11px">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>` : `
+        <div class="row" style="flex-wrap:wrap">
+          <span class="msg-avatar" style="background:${spaceColor(m.author_id)}">${esc(initial)}</span>
+          <b style="color:var(--accent-hi);font-size:12.5px">${esc(authorName)}</b>
+          <span class="mono muted" style="font-size:11px">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>
+          ${q ? `<span class="tag" style="cursor:pointer" data-chat-action="jump-chan" data-chan="${esc(m.channel_id)}" data-thread="${m.reply_to ? esc(rootId) : ''}">#${esc(m.channel_id)}</span>` : ''}
+          ${m.edited ? '<span class="muted" style="font-size:11px">(edited)</span>' : ''}
+          ${m.pinned ? '<span class="pill warn">📌 Pinned</span>' : ''}
+        </div>`}
+      <div class="msg-actions">
+        ${QUICK_EMOJIS.map(em => `<button type="button" class="sm" style="padding:1px 5px" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(em)}" data-added="true">${em}</button>`).join('')}
+        <button type="button" class="sm" style="padding:1px 6px" title="Any emoji reaction" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">😊+</button>
+        ${!isInThreadPanel ? `<button type="button" class="sm" style="padding:1px 6px" data-chat-action="open-thread" data-msg="${esc(rootId)}">💬 Reply</button>` : ''}
+        <button type="button" class="sm" style="padding:1px 6px" data-chat-action="pin" data-msg="${esc(m.message_id)}" data-pinned="${!m.pinned}">${m.pinned ? 'Unpin' : 'Pin'}</button>
+        ${isMine ? `<button type="button" class="sm" style="padding:1px 6px" data-chat-action="edit" data-msg="${esc(m.message_id)}">Edit</button>` : ''}
+        ${isMine ? `<button type="button" class="sm danger" style="padding:1px 6px" data-chat-action="del" data-msg="${esc(m.message_id)}" data-chan="${esc(m.channel_id)}">Del</button>` : ''}
+      </div>
+    </div>
+    ${!isInThreadPanel && m.reply_to ? `
+      <div class="reply-quote" style="cursor:pointer" data-chat-action="open-thread" data-msg="${esc(rootId)}">
+        💬 Replied in thread${parent ? ` to <b>${esc(resolveName(parent.author_id))}</b>: ${esc(parent.body_md.slice(0, 75))}` : ''}
+      </div>` : ''}
+    ${state.editingMsgId === m.message_id ? `
+      <div style="margin-top:6px">
+        <textarea id="editMsgBox-${esc(m.message_id)}" rows="2">${esc(m.body_md)}</textarea>
+        <div class="row" style="margin-top:4px">
+          <button type="button" class="sm primary" data-chat-action="save-edit" data-msg="${esc(m.message_id)}" data-chan="${esc(m.channel_id)}">Save</button>
+          <button type="button" class="sm" data-chat-action="cancel-edit">Cancel</button>
+        </div>
+      </div>` : `
+      <div style="margin-top:4px">${renderMarkdown(m.body_md, '')}</div>`}
+    ${m.calendar_invite ? `
+      <div class="invite-card">
+        <b>Calendar Invite: ${esc(m.calendar_invite.title)}</b><br/>
+        <span class="mono">${new Date(m.calendar_invite.start_ms).toLocaleString()} → ${new Date(m.calendar_invite.end_ms).toLocaleString()}</span><br/>
+        <span class="muted">${esc(m.calendar_invite.location)}</span>
+        <div class="row" style="margin-top:6px">
+          <button type="button" class="sm primary" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="accepted">Accept</button>
+          <button type="button" class="sm" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="tentative">Tentative</button>
+          <button type="button" class="sm danger" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="declined">Decline</button>
+        </div>
+      </div>` : ''}
+    ${(reactionsHtml || !isInThreadPanel) ? `
+      <div class="react-row">
+        ${reactionsHtml}
+        ${reactionsHtml ? `<button type="button" class="react-pill" title="Add any emoji" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">+</button>` : ''}
+      </div>` : ''}
+    ${(!isInThreadPanel && threadReplies.length) ? `
+      <div>
+        <button type="button" class="sm thread-pill" data-chat-action="open-thread" data-msg="${esc(m.message_id)}">
+          💬 ${threadReplies.length} ${threadReplies.length === 1 ? 'reply' : 'replies'} · View thread
+        </button>
+      </div>` : ''}
+  </div>`;
+}
+
+async function renderChat(el) {
+  const channels = await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`);
+  if (!channels.some(c => c.channel_id === state.channel)) channels.unshift({ channel_id: 'general', name: 'general', topic: '' });
+  const curChan = channels.find(c => c.channel_id === state.channel) || { channel_id: state.channel, name: state.channel, topic: '' };
+  window._curChan = curChan;
+  markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
+  const q = state.chatQuery.trim();
+  const msgs = q
+    ? await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/search?q=${encodeURIComponent(q)}`)
+    : await api(`/api/spaces/${encodeURIComponent(state.space)}/messages?channel=${encodeURIComponent(state.channel)}`);
+  const isTeam = state.space.startsWith('t1');
+  const eph = isTeam ? await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral?room=${encodeURIComponent(state.channel)}`) : [];
+
+  window._chatMsgsMap = new Map(msgs.map(m => [m.message_id, m]));
+  const threadRepliesMap = new Map();
+  for (const m of msgs) {
+    if (m.reply_to && window._chatMsgsMap.has(m.reply_to)) {
+      const rootId = getRootThreadId(m, window._chatMsgsMap);
+      if (rootId && rootId !== m.message_id) {
+        if (!threadRepliesMap.has(rootId)) threadRepliesMap.set(rootId, []);
+        threadRepliesMap.get(rootId).push(m);
+      }
+    }
+  }
+
+  // Replies stay off the main channel unless `also_in_channel` was checked (or during search)
+  const mainMsgs = q
+    ? msgs
+    : msgs.filter(m => !m.reply_to || m.also_in_channel || !window._chatMsgsMap.has(m.reply_to));
+
+  const pinnedCount = msgs.filter(m => m.pinned).length;
+  const threadParent = state.activeThreadId ? window._chatMsgsMap.get(state.activeThreadId) : null;
+  if (state.activeThreadId && !threadParent) state.activeThreadId = null;
+  const activeThreadReplies = threadParent ? (threadRepliesMap.get(threadParent.message_id) || []) : [];
+
+  el.innerHTML = `
+    <div class="chat-layout ${threadParent ? 'has-thread' : ''}">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <b>Channels</b>
+          <button class="sm" onclick="openCreateChannelModal()">+</button>
+        </div>
+        ${channels.map(c => `
+          <button class="nav-btn ${c.channel_id === state.channel ? 'active' : ''}" style="margin-bottom:4px"
+            title="${esc(c.topic || '')}"
+            onclick="state.channel='${esc(c.channel_id)}';state.chatQuery='';state.activeThreadId=null;state.threadDraft='';state.threadAttachments=[];state.editingMsgId=null;render()"># ${esc(c.name)}</button>
+        `).join('')}
+      </div>
+      <div>
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+            <div>
+              <div class="row">
+                <h4 style="margin:0">#${esc(curChan.name)}</h4>
+                <span class="pill ok">Encrypted</span>
+                ${pinnedCount ? `<button class="sm" onclick="openPinnedMessagesModal()">📌 Pinned (${pinnedCount})</button>` : ''}
+                <button class="sm" onclick="openEditTopicModal()" title="Edit channel topic">✎ Topic</button>
+              </div>
+              ${curChan.topic ? `<div class="muted" style="font-size:12px;margin-top:3px">${esc(curChan.topic)}</div>` : ''}
+            </div>
+            <div class="row" style="width:310px">
+              <input id="chatSearchIn" placeholder="Search chat..." value="${esc(state.chatQuery)}" />
+              <button class="sm" onclick="state.chatQuery=document.getElementById('chatSearchIn').value;render()">Search</button>
+              ${q ? `<button class="sm" onclick="state.chatQuery='';render()">Clear</button>` : ''}
+            </div>
+          </div>
+
+          <div class="msg-list" id="chatMsgList">
+            ${mainMsgs.map((m, idx) => {
+              const prev = idx > 0 ? mainMsgs[idx - 1] : null;
+              const grouped = !q && prev && prev.author_id === m.author_id && (m.timestamp_ms - prev.timestamp_ms) < 300_000 && !m.reply_to && !prev.pinned && !(threadRepliesMap.get(prev.message_id)?.length);
+              return renderChatMsgCard(m, { grouped, q, threadRepliesMap, isInThreadPanel: false });
+            }).join('') || '<div class="muted">No messages yet. Drop files, paste screenshots (Ctrl+V), or type # to link Issues/PRs.</div>'}
+          </div>
+
+          <div class="chat-composer" id="chatComposer"
+            ondragover="event.preventDefault();this.classList.add('drag-over')"
+            ondragleave="this.classList.remove('drag-over')"
+            ondrop="handleChatFileDrop(event,this,false)">
+            ${state.chatAttachments.length ? `
+              <div class="attach-chips">
+                ${state.chatAttachments.map((a, idx) => `
+                  <span class="attach-chip">
+                    <span>${a.is_image ? '🖼️' : '📄'} ${esc(a.name)}</span>
+                    <button class="sm" style="padding:0 5px" onclick="preserveDraftAndRender(()=>{state.chatAttachments.splice(${idx},1);})">×</button>
+                  </span>`).join('')}
+              </div>` : ''}
+            <textarea id="chatIn" rows="2" placeholder="Message #${esc(curChan.name)} · Enter to send, Shift+Enter newline, Ctrl+V paste image, # link Issue/PR...">${esc(state.chatDraft)}</textarea>
+            <div class="row-wrap" style="justify-content:space-between;margin-top:6px">
+              <div class="row">
+                <label style="cursor:pointer">
+                  <input type="file" multiple style="display:none" onchange="uploadChatFiles(this.files,false)" />
+                  <span class="btn-like-sm">📎 Attach File / Image</span>
+                </label>
+                <button class="sm" onclick="openChatInviteModal()" title="Share Calendar Invite">📅 Invite</button>
+              </div>
+              <button class="sm primary" onclick="sendChat()">Send Message</button>
+            </div>
+          </div>
+        </div>
+
+        ${isTeam ? `
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
+            <h4 style="margin:0">Ephemeral Chat &amp; Call: #${esc(state.channel)} <span class="pill warn">Ephemeral</span></h4>
+            <div class="row">
+              ${state.call.active ? `
+                <span class="pill ok mono">SFrame: ${esc(state.call.sframeFp)}</span>
+                <button class="sm" onclick="toggleMic()">${state.call.micMuted ? 'Unmute' : 'Mute'}</button>
+                <button class="sm" onclick="toggleCam()">${state.call.camOff ? 'Cam On' : 'Cam Off'}</button>
+                <button class="sm" onclick="shareScreen()">Screen</button>
+                <button class="sm danger" onclick="hangupCall()">Leave Call</button>
+              ` : `
+                <button class="sm primary" onclick="startEphemeralCall(false)">Audio Call</button>
+                <button class="sm primary" onclick="startEphemeralCall(true)">Video Call</button>
+              `}
+              <button class="sm danger" onclick="wipeEph()">Wipe Buffer</button>
+            </div>
+          </div>
+          ${state.call.active ? `<div id="callGrid" class="call-grid"></div>` : ''}
+          <div class="msg-list" style="max-height:150px;margin-top:8px">
+            ${eph.map(m => `<div class="msg-item"><b style="color:var(--warn);font-size:12px">${esc(resolveName(m.sender_user_id))}</b>: ${renderMarkdown(m.body, '')}</div>`).join('') || '<div class="muted">No messages yet. Ephemeral messages are never stored on disk.</div>'}
+          </div>
+          <div class="row">
+            <input id="ephIn" placeholder="Send ephemeral message (supports Markdown & #links)..." />
+            <button onclick="sendEph()">Send Ephemeral</button>
+          </div>
+        </div>` : ''}
+      </div>
+
+      ${threadParent ? `
+        <div class="card thread-panel">
+          <div class="row" style="justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border)">
+            <div>
+              <b>Thread</b>
+              <span class="muted" style="font-size:12px;margin-left:6px">#${esc(curChan.name)}</span>
+            </div>
+            <button class="sm" onclick="closeThreadPanel()">✕</button>
+          </div>
+          <div class="thread-list" id="threadMsgList">
+            ${renderChatMsgCard(threadParent, { grouped: false, q: '', threadRepliesMap, isInThreadPanel: true })}
+            <div class="muted" style="font-size:11.5px;margin:4px 0 2px">${activeThreadReplies.length} ${activeThreadReplies.length === 1 ? 'reply' : 'replies'}</div>
+            ${activeThreadReplies.map(r => renderChatMsgCard(r, { grouped: false, q: '', threadRepliesMap, isInThreadPanel: true })).join('')}
+          </div>
+          <div class="chat-composer" id="threadComposer"
+            ondragover="event.preventDefault();this.classList.add('drag-over')"
+            ondragleave="this.classList.remove('drag-over')"
+            ondrop="handleChatFileDrop(event,this,true)">
+            ${state.threadAttachments.length ? `
+              <div class="attach-chips">
+                ${state.threadAttachments.map((a, idx) => `
+                  <span class="attach-chip">
+                    <span>${a.is_image ? '🖼️' : '📄'} ${esc(a.name)}</span>
+                    <button class="sm" style="padding:0 5px" onclick="preserveDraftAndRender(()=>{state.threadAttachments.splice(${idx},1);})">×</button>
+                  </span>`).join('')}
+              </div>` : ''}
+            <textarea id="threadIn" rows="2" placeholder="Reply in thread...">${esc(state.threadDraft)}</textarea>
+            <label class="row muted" style="font-size:12px;margin:4px 0;cursor:pointer">
+              <input type="checkbox" id="threadAlsoChk" style="width:auto" ${state.threadAlsoChannel ? 'checked' : ''} onchange="state.threadAlsoChannel=this.checked" />
+              <span>Also send to #${esc(curChan.name)}</span>
+            </label>
+            <div class="row-wrap" style="justify-content:space-between;margin-top:4px">
+              <label style="cursor:pointer">
+                <input type="file" multiple style="display:none" onchange="uploadChatFiles(this.files,true)" />
+                <span class="btn-like-sm">📎 Attach</span>
+              </label>
+              <button class="sm primary" onclick="sendThreadReply()">Reply</button>
+            </div>
+          </div>
+        </div>` : ''}
+    </div>`;
+
+  const chatIn = document.getElementById('chatIn');
+  chatIn?.addEventListener('input', () => { state.chatDraft = chatIn.value; });
+  chatIn?.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); }
+  });
+  chatIn?.addEventListener('paste', async (e) => {
+    const files = Array.from(e.clipboardData?.files || []);
+    if (files.length) { e.preventDefault(); await uploadChatFiles(files, false); }
+  });
+
+  const threadIn = document.getElementById('threadIn');
+  threadIn?.addEventListener('input', () => { state.threadDraft = threadIn.value; });
+  threadIn?.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendThreadReply(); }
+  });
+  threadIn?.addEventListener('paste', async (e) => {
+    const files = Array.from(e.clipboardData?.files || []);
+    if (files.length) { e.preventDefault(); await uploadChatFiles(files, true); }
+  });
+
+  document.getElementById('chatSearchIn')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { state.chatQuery = e.target.value; render(); }
+  });
+  document.getElementById('ephIn')?.addEventListener('keydown', e => { if (e.key === 'Enter') sendEph(); });
+  const msgList = document.getElementById('chatMsgList');
+  if (msgList && !state.editingMsgId) msgList.scrollTop = msgList.scrollHeight;
+  const tList = document.getElementById('threadMsgList');
+  if (tList && !state.editingMsgId) tList.scrollTop = tList.scrollHeight;
+  if (state.call.active) renderCallStreams();
+}
+
+// Delegated handler for all chat message actions (avoids JSON-in-HTML-attribute quoting issues)
+document.addEventListener('click', (ev) => {
+  const pop = document.getElementById('emojiPickerPopup');
+  if (pop && pop.style.display === 'block' && !pop.contains(ev.target) && !ev.target.closest('[data-chat-action="emoji-picker"]')) {
+    pop.style.display = 'none';
+  }
+  const btn = ev.target.closest('[data-chat-action]');
+  if (!btn) return;
+  const act = btn.dataset.chatAction;
+  const msgId = btn.dataset.msg;
+  if (act === 'react') {
+    toggleChatReaction(msgId, btn.dataset.emoji, btn.dataset.added === 'true');
+  } else if (act === 'emoji-picker') {
+    ev.stopPropagation();
+    openEmojiPicker(msgId, btn);
+  } else if (act === 'open-thread') {
+    openThreadPanel(msgId);
+  } else if (act === 'pin') {
+    toggleChatPin(msgId, btn.dataset.pinned === 'true');
+  } else if (act === 'edit') {
+    preserveDraftAndRender(() => { state.editingMsgId = msgId; });
+  } else if (act === 'cancel-edit') {
+    preserveDraftAndRender(() => { state.editingMsgId = null; });
+  } else if (act === 'save-edit') {
+    saveChatEdit(msgId, btn.dataset.chan);
+  } else if (act === 'del') {
+    const ch = btn.dataset.chan;
+    openConfirmModal('Delete Message', `Delete this message for everyone in #${ch}?`, 'Delete', () => deleteChatMsg(msgId, ch));
+  } else if (act === 'rsvp') {
+    const m = window._chatMsgsMap?.get(msgId);
+    if (m?.calendar_invite) rsvpInvite(m.calendar_invite, btn.dataset.status);
+  } else if (act === 'jump-chan') {
+    state.channel = btn.dataset.chan;
+    state.chatQuery = '';
+    state.activeThreadId = btn.dataset.thread || null;
+    render();
+  }
+});
+
+function openEmojiPicker(msgId, anchorEl) {
+  let pop = document.getElementById('emojiPickerPopup');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'emojiPickerPopup';
+    pop.className = 'emoji-picker-popup';
+    document.body.appendChild(pop);
+  }
+  pop.innerHTML = `
+    <div class="emoji-grid">
+      ${PICKER_EMOJIS.map(em => `<button type="button" class="emoji-btn" data-pick-emoji="${esc(em)}">${em}</button>`).join('')}
+    </div>
+    <div class="row">
+      <input id="customEmojiIn" placeholder="Type/paste any emoji..." maxlength="16" style="font-size:13px" />
+      <button type="button" class="sm primary" id="customEmojiGo">React</button>
+    </div>`;
+  const rect = anchorEl.getBoundingClientRect();
+  const top = rect.bottom + 6 + 240 > window.innerHeight ? Math.max(8, rect.top - 235) : rect.bottom + 6;
+  pop.style.left = `${Math.max(8, Math.min(rect.left - 120, window.innerWidth - 280))}px`;
+  pop.style.top = `${top}px`;
+  pop.style.display = 'block';
+
+  pop.querySelectorAll('[data-pick-emoji]').forEach(b => {
+    b.onclick = () => {
+      pop.style.display = 'none';
+      toggleChatReaction(msgId, b.dataset.pickEmoji, true);
+    };
+  });
+  const submitCustom = () => {
+    const val = document.getElementById('customEmojiIn').value.trim();
+    if (!val) return;
+    pop.style.display = 'none';
+    toggleChatReaction(msgId, val, true);
+  };
+  document.getElementById('customEmojiGo').onclick = submitCustom;
+  const inp = document.getElementById('customEmojiIn');
+  inp.onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); submitCustom(); }
+    if (e.key === 'Escape') pop.style.display = 'none';
+  };
+  setTimeout(() => inp.focus(), 0);
+}
+
+function preserveDraftAndRender(fn) {
+  const inp = document.getElementById('chatIn');
+  if (inp) state.chatDraft = inp.value;
+  const tinp = document.getElementById('threadIn');
+  if (tinp) state.threadDraft = tinp.value;
+  fn();
+  return render();
+}
+
+function openThreadPanel(msgId) {
+  markChannelNotifsRead(state.space, state.channel, msgId);
+  preserveDraftAndRender(() => {
+    state.activeThreadId = msgId;
+  }).then(() => document.getElementById('threadIn')?.focus());
+}
+
+function closeThreadPanel() {
+  preserveDraftAndRender(() => {
+    state.activeThreadId = null;
+    state.threadDraft = '';
+    state.threadAttachments = [];
+    state.threadAlsoChannel = false;
+  });
+}
+
+async function handleChatFileDrop(ev, compEl, isThread = false) {
+  ev.preventDefault();
+  compEl.classList.remove('drag-over');
+  const files = Array.from(ev.dataTransfer?.files || []);
+  if (files.length) await uploadChatFiles(files, isThread);
+}
+
+async function uploadChatFiles(fileList, isThread = false) {
+  const inp = document.getElementById('chatIn');
+  if (inp) state.chatDraft = inp.value;
+  const tinp = document.getElementById('threadIn');
+  if (tinp) state.threadDraft = tinp.value;
+  const files = Array.from(fileList || []);
+  const targetArr = isThread ? state.threadAttachments : state.chatAttachments;
+  for (const f of files) {
+    const safeName = (f.name || `paste-${Date.now()}.png`).replace(/[/\\]/g, '_');
+    const path = `chat-uploads/${state.channel}/${Date.now()}-${safeName}`;
+    try {
+      await uploadBytesToPath(path, f.type || 'application/octet-stream', await f.arrayBuffer(), null);
+      const is_image = (f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(safeName);
+      targetArr.push({ path, name: safeName, is_image, size: f.size });
+      toast(`Encrypted & attached ${safeName}`);
+    } catch (e) { toast(`Upload failed: ${e.message}`, true); }
+  }
+  await render();
+  document.getElementById(isThread ? 'threadIn' : 'chatIn')?.focus();
+}
+
+async function saveChatEdit(msgId, channelId) {
+  const box = document.getElementById(`editMsgBox-${msgId}`);
+  if (!box) return;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/edit`, {
+      method: 'POST', body: JSON.stringify({ channel_id: channelId, body_md: box.value })
+    });
+    state.editingMsgId = null;
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function deleteChatMsg(msgId, channelId) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}?channel=${encodeURIComponent(channelId)}`, { method: 'DELETE' });
+    if (state.activeThreadId === msgId) state.activeThreadId = null;
+    render(); toast('Message deleted');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleChatReaction(msgId, emoji, added) {
+  const m = window._chatMsgsMap?.get(msgId);
+  const existing = (m?.reactions || []).find(([em]) => em === emoji);
+  const alreadyMine = existing ? existing[1].includes(state.me.user_id) : false;
+  const finalAdded = added && !alreadyMine;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/react`, {
+      method: 'POST', body: JSON.stringify({ channel_id: m?.channel_id || state.channel, emoji, added: finalAdded })
+    });
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function toggleChatPin(msgId, pinned) {
+  const m = window._chatMsgsMap?.get(msgId);
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/pin`, {
+      method: 'POST', body: JSON.stringify({ channel_id: m?.channel_id || state.channel, pinned })
+    });
+    render(); toast(pinned ? 'Message pinned' : 'Unpinned');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function openPinnedMessagesModal() {
+  const pinned = await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/pinned?channel=${encodeURIComponent(state.channel)}`);
+  openModal(`
+    <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <h3 style="margin:0">📌 Pinned Messages — #${esc(state.channel)}</h3>
+      <button class="sm" onclick="closeModal()">✕</button>
+    </div>
+    ${pinned.map(m => `
+      <div class="msg-item" style="margin-bottom:8px">
+        <div class="row" style="justify-content:space-between">
+          <b>${esc(resolveName(m.author_id))}</b>
+          <span class="mono muted">${new Date(m.timestamp_ms).toLocaleString()}</span>
+        </div>
+        <div style="margin-top:4px">${renderMarkdown(m.body_md, '')}</div>
+      </div>`).join('') || '<div class="muted">No pinned messages.</div>'}`);
+}
+
+function openEditTopicModal() {
+  const cur = window._curChan || { name: state.channel, topic: '' };
+  window._editTopicChanName = cur.name;
+  openModal(`
+    <h3>Edit Topic — #${esc(cur.name)}</h3>
+    <label class="field-label">Topic</label>
+    <input id="etTopic" value="${esc(cur.topic || '')}" placeholder="Channel topic..." autofocus />
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitEditTopic()">Save Topic</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+async function submitEditTopic() {
+  const chanName = window._editTopicChanName || state.channel;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`, {
+      method: 'POST', body: JSON.stringify({ channel_id: state.channel, name: chanName, topic: document.getElementById('etTopic').value.trim() })
+    });
+    closeModal(); render(); toast('Topic updated');
+  } catch (e) { toast(e.message, true); }
+}
+
+function openCreateChannelModal() {
+  openModal(`
+    <h3>Create Channel</h3>
+    <label class="field-label">Channel Name</label>
+    <input id="ncName" placeholder="design-review" autofocus />
+    <label class="field-label">Topic</label>
+    <input id="ncTopic" placeholder="Optional channel topic" />
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitCreateChannel()">Create Channel</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+  document.getElementById('ncName').addEventListener('keydown', e => { if (e.key === 'Enter') submitCreateChannel(); });
+}
+async function submitCreateChannel() {
+  const name = document.getElementById('ncName').value.trim();
+  if (!name) return;
+  const id = name.toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`, {
+      method: 'POST', body: JSON.stringify({ channel_id: id, name, topic: document.getElementById('ncTopic').value.trim() })
+    });
+    state.channel = id;
+    state.activeThreadId = null;
+    closeModal(); render(); toast(`Created #${name}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+function formatMessageWithAttachments(text, atts) {
+  const spHref = state.space === state.me.user_id ? 'me' : state.space;
+  const attLines = atts.map(a =>
+    a.is_image
+      ? `![${a.name}](${encodeURI(a.path)})`
+      : `[📎 ${a.name} (${a.size} B)](#/${spHref}/folder/${encodeURIComponent(a.path)})`
+  );
+  return [text, ...attLines].filter(Boolean).join('\n');
+}
+
+async function sendChat() {
+  const inp = document.getElementById('chatIn');
+  const text = (inp?.value || state.chatDraft || '').trim();
+  if (!text && !state.chatAttachments.length) return;
+  const body_md = formatMessageWithAttachments(text, state.chatAttachments);
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages`, {
+      method: 'POST', body: JSON.stringify({ channel_id: state.channel, body_md })
+    });
+    if (inp) inp.value = '';
+    state.chatDraft = '';
+    state.chatAttachments = [];
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function sendThreadReply() {
+  if (!state.activeThreadId) return;
+  const inp = document.getElementById('threadIn');
+  const text = (inp?.value || state.threadDraft || '').trim();
+  if (!text && !state.threadAttachments.length) return;
+  const body_md = formatMessageWithAttachments(text, state.threadAttachments);
+  const also = !!document.getElementById('threadAlsoChk')?.checked;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        channel_id: state.channel,
+        body_md,
+        reply_to: state.activeThreadId,
+        also_send_to_channel: also,
+      })
+    });
+    if (inp) inp.value = '';
+    state.threadDraft = '';
+    state.threadAttachments = [];
+    state.threadAlsoChannel = false;
+    await render();
+    document.getElementById('threadIn')?.focus();
+  } catch (e) { toast(e.message, true); }
+}
+async function sendEph() {
+  const inp = document.getElementById('ephIn');
+  if (!inp?.value.trim()) return;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral`, {
+      method: 'POST', body: JSON.stringify({ room: state.channel, body: inp.value })
+    });
+    inp.value = ''; render();
+  } catch (e) { toast(e.message, true); }
+}
+async function wipeEph() {
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral?room=${encodeURIComponent(state.channel)}`, { method: 'DELETE' });
+  render();
+}
+
+function openChatInviteModal() {
+  const start = toLocalDatetimeInput(new Date(Date.now() + 3600000));
+  const end = toLocalDatetimeInput(new Date(Date.now() + 7200000));
+  openModal(`
+    <h3>Send E2EE Calendar Invite in #${esc(state.channel)}</h3>
+    <label class="field-label">Title</label><input id="ciTitle" placeholder="Design Review" autofocus />
+    <div class="split">
+      <div><label class="field-label">Start</label><input id="ciStart" type="datetime-local" value="${start}" /></div>
+      <div><label class="field-label">End</label><input id="ciEnd" type="datetime-local" value="${end}" /></div>
+    </div>
+    <label class="field-label">Location</label><input id="ciLoc" placeholder="Encrypted Call" />
+    <label class="field-label">Description</label><textarea id="ciDesc" rows="3"></textarea>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitChatInvite()">Send Invite</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+async function submitChatInvite() {
+  const title = document.getElementById('ciTitle').value.trim();
+  if (!title) return;
+  const start_ms = new Date(document.getElementById('ciStart').value).getTime();
+  const end_ms = new Date(document.getElementById('ciEnd').value).getTime();
+  const location = document.getElementById('ciLoc').value;
+  const description = document.getElementById('ciDesc').value;
+  const invite_uid = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const spaceObj = state.space.startsWith('t1') ? { kind: 'team', id: state.space } : { kind: 'personal', id: state.space };
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/calendar`, {
+      method: 'POST',
+      body: JSON.stringify({ event_id: invite_uid, invite_uid, title, start_ms, end_ms, timezone: tz, location, description })
+    });
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify({
+        channel_id: state.channel,
+        body_md: `Shared calendar invite: **${title}**`,
+        calendar_invite: { invite_uid, title, start_ms, end_ms, timezone: tz, rrule: null, location, description, organizer_user_id: state.me.user_id, source_space_id: spaceObj }
+      })
+    });
+    closeModal(); render(); toast('Calendar invite sent');
+  } catch (e) { toast(e.message, true); }
+}
+async function rsvpInvite(invite, status) {
+  try {
+    await api('/api/calendar/rsvp', { method: 'POST', body: JSON.stringify({ invite, status, notify_source: true }) });
+    toast(`RSVP "${status}" saved${status !== 'declined' ? ' & added to Personal Calendar' : ''}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// WebRTC calls
+async function startEphemeralCall(withVideo) {
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) return toast('WebRTC requires https:// or http://localhost', true);
+    const keyInfo = await api(`/api/spaces/${encodeURIComponent(state.space)}/call/key?room=${encodeURIComponent(state.channel)}`);
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: withVideo });
+    state.call = {
+      active: true, teamId: state.space, room: state.channel,
+      sframeFp: `ep${keyInfo.epoch}:${keyInfo.sframe_key_b64.slice(0, 8)}`,
+      localStream: stream, peers: new Map(), micMuted: false, camOff: !withVideo,
+    };
+    await sendCallSignal({ type: 'join' });
+    render(); toast('Joined E2EE ephemeral WebRTC call');
+  } catch (e) { toast('Call failed: ' + e.message, true); }
+}
+async function sendCallSignal(signal) {
+  if (!state.call.active) return;
+  await api(`/api/spaces/${encodeURIComponent(state.call.teamId)}/call/signal`, { method: 'POST', body: JSON.stringify({ room: state.call.room, signal }) });
+}
+function getOrCreatePeer(peerUid) {
+  let entry = state.call.peers.get(peerUid);
+  if (entry) return entry;
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const remoteStream = new MediaStream();
+  state.call.localStream?.getTracks().forEach(t => pc.addTrack(t, state.call.localStream));
+  pc.ontrack = (ev) => { ev.streams[0]?.getTracks().forEach(t => remoteStream.addTrack(t)); renderCallStreams(); };
+  pc.onicecandidate = (ev) => { if (ev.candidate) sendCallSignal({ type: 'ice', to: peerUid, candidate: ev.candidate }); };
+  entry = { pc, stream: remoteStream };
+  state.call.peers.set(peerUid, entry);
+  return entry;
+}
+async function handleInboundWebRtcSignal(teamId, msg) {
+  if (!state.call.active || state.call.teamId !== teamId || state.call.room !== msg.room || msg.from === state.me.user_id) return;
+  const sig = msg.signal;
+  if (!sig || (sig.to && sig.to !== state.me.user_id)) return;
+  if (sig.type === 'join') {
+    const { pc } = getOrCreatePeer(msg.from);
+    const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+    await sendCallSignal({ type: 'offer', to: msg.from, sdp: offer });
+  } else if (sig.type === 'offer') {
+    const { pc } = getOrCreatePeer(msg.from);
+    await pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+    const answer = await pc.createAnswer(); await pc.setLocalDescription(answer);
+    await sendCallSignal({ type: 'answer', to: msg.from, sdp: answer });
+  } else if (sig.type === 'answer') {
+    await getOrCreatePeer(msg.from).pc.setRemoteDescription(new RTCSessionDescription(sig.sdp));
+  } else if (sig.type === 'ice' && sig.candidate) {
+    try { await getOrCreatePeer(msg.from).pc.addIceCandidate(new RTCIceCandidate(sig.candidate)); } catch (_) {}
+  } else if (sig.type === 'leave') {
+    const entry = state.call.peers.get(msg.from);
+    if (entry) { entry.pc.close(); state.call.peers.delete(msg.from); renderCallStreams(); }
+  }
+}
+function renderCallStreams() {
+  const grid = document.getElementById('callGrid');
+  if (!grid || !state.call.active) return;
+  grid.innerHTML = '';
+  const addTile = (label, stream, muted) => {
+    const tile = document.createElement('div'); tile.className = 'call-tile';
+    const v = document.createElement('video'); v.autoplay = true; v.playsInline = true; v.muted = muted; v.srcObject = stream;
+    const lbl = document.createElement('div'); lbl.className = 'call-label'; lbl.textContent = label;
+    tile.appendChild(v); tile.appendChild(lbl); grid.appendChild(tile);
+  };
+  if (state.call.localStream) addTile(`${state.me.display_name} (You)`, state.call.localStream, true);
+  for (const [uid, entry] of state.call.peers.entries()) addTile(resolveName(uid), entry.stream, false);
+}
+function toggleMic() { state.call.micMuted = !state.call.micMuted; state.call.localStream?.getAudioTracks().forEach(t => { t.enabled = !state.call.micMuted; }); render(); }
+function toggleCam() { state.call.camOff = !state.call.camOff; state.call.localStream?.getVideoTracks().forEach(t => { t.enabled = !state.call.camOff; }); render(); }
+async function shareScreen() {
+  try {
+    const scr = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    const track = scr.getVideoTracks()[0];
+    for (const { pc } of state.call.peers.values()) {
+      const sender = pc.getSenders().find(s => s.track?.kind === 'video');
+      if (sender) await sender.replaceTrack(track); else pc.addTrack(track, scr);
+    }
+    toast('Sharing screen E2EE over WebRTC');
+  } catch (e) { toast('Screen share cancelled: ' + e.message, true); }
+}
+async function hangupCall() {
+  await sendCallSignal({ type: 'leave' }).catch(() => {});
+  state.call.localStream?.getTracks().forEach(t => t.stop());
+  for (const { pc } of state.call.peers.values()) pc.close();
+  state.call = { active: false, teamId: null, room: null, sframeFp: '', localStream: null, peers: new Map(), micMuted: false, camOff: false };
+  render();
+}
+
+// ============================================================================
+// 2. TASK TRACKER (KANBAN + ADVANCED SEARCH & BULK ACTIONS + ASSIGNEES + DELETE)
+// ============================================================================
+
+function memberOptionsHtml(selectedUid, includeAnyAndUnassigned = false) {
+  let html = '';
+  if (includeAnyAndUnassigned) {
+    html += `<option value="" ${!selectedUid ? 'selected' : ''}>Any assignee</option>`;
+    html += `<option value="unassigned" ${selectedUid === 'unassigned' ? 'selected' : ''}>Unassigned</option>`;
+  } else {
+    html += `<option value="" ${!selectedUid ? 'selected' : ''}>Unassigned</option>`;
+  }
+  for (const m of state.spaceMembers) {
+    html += `<option value="${esc(m.user_id)}" ${selectedUid === m.user_id ? 'selected' : ''}>${esc(m.display_name)}</option>`;
+  }
+  return html;
+}
+
+function buildIssueSearchQueryString() {
+  const f = state.issueFilter;
+  const p = new URLSearchParams();
+  if (f.q?.trim()) p.set('q', f.q.trim());
+  if (f.status) p.set('status', f.status);
+  if (f.priority) p.set('priority', f.priority);
+  if (f.assignee_id) p.set('assignee_id', f.assignee_id);
+  if (f.tag?.trim()) p.set('tag', f.tag.trim());
+  if (f.date_field) p.set('date_field', f.date_field);
+  if (f.from) {
+    const ms = new Date(f.from + 'T00:00:00').getTime();
+    if (!isNaN(ms)) p.set('from_ms', String(ms));
+  }
+  if (f.to) {
+    const ms = new Date(f.to + 'T23:59:59.999').getTime();
+    if (!isNaN(ms)) p.set('to_ms', String(ms));
+  }
+  const qs = p.toString();
+  return qs ? `?${qs}` : '';
+}
+
+async function renderIssues(el) {
+  const [members, wsMeta] = await Promise.all([
+    api(`/api/spaces/${encodeURIComponent(state.space)}/members`).catch(() => []),
+    api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`).catch(() => null),
+  ]);
+  state.spaceMembers = members;
+  const cols = (wsMeta?.kanban_columns?.length ? wsMeta.kanban_columns : ['Backlog', 'In Progress', 'Review', 'Done']);
+  window._activeKanbanCols = cols;
+
+  if (state.activeIssueId) {
+    await renderIssuePage(el, state.activeIssueId, cols);
+    return;
+  }
+
+  const qs = state.issueView === 'search'
+    ? buildIssueSearchQueryString()
+    : (state.issueFilter.q?.trim() ? `?q=${encodeURIComponent(state.issueFilter.q.trim())}` : '');
+  const issues = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues${qs}`);
+
+  const headerBar = `
+    <div class="card row-wrap" style="justify-content:space-between">
+      <div class="row">
+        <button class="sm ${state.issueView === 'kanban' ? 'primary' : ''}" onclick="state.issueView='kanban';saveIssuePrefs();render()">Kanban Board</button>
+        <button class="sm ${state.issueView === 'search' ? 'primary' : ''}" onclick="state.issueView='search';saveIssuePrefs();render()">List view</button>
+      </div>
+      <div class="row" style="flex:1;max-width:480px">
+        <input id="iq" placeholder="Quick FTS5 search..." value="${esc(state.issueFilter.q)}" />
+        <button class="sm" onclick="state.issueFilter.q=document.getElementById('iq').value;saveIssuePrefs();render()">Search</button>
+        ${state.issueFilter.q ? `<button class="sm" onclick="state.issueFilter.q='';saveIssuePrefs();render()">Clear</button>` : ''}
+        <button class="sm primary" onclick="openNewIssueModal()">+ New Issue</button>
+      </div>
+    </div>`;
+
+  if (state.issueView === 'kanban') {
+    el.innerHTML = headerBar + `
+      <div class="kanban">
+        ${cols.map((c, ci) => `
+          <div class="col" data-status="${c}"
+            ondragover="event.preventDefault();this.classList.add('drag-over')"
+            ondragleave="this.classList.remove('drag-over')"
+            ondrop="handleKanbanDrop(event,'${c}',this)">
+            <div class="row" style="justify-content:space-between;margin-bottom:8px">
+              <b>${c}</b><span class="pill">${issues.filter(i => i.status === c).length}</span>
+            </div>
+            ${issues.filter(i => i.status === c).map(i => `
+              <div class="card issue-card" style="margin-bottom:8px" draggable="true"
+                ondragstart="handleKanbanDragStart(event,'${esc(i.issue_id)}',this)"
+                ondragend="this.classList.remove('dragging')"
+                onclick="openIssueDetail('${esc(i.issue_id)}')">
+                <div class="row" style="justify-content:space-between">
+                  <span class="mono" style="color:var(--accent-hi)">${esc(i.issue_key)}</span>
+                  <span class="pill ${i.priority === 'High' ? 'danger' : 'warn'}">${esc(i.priority)}</span>
+                </div>
+                <div style="margin:4px 0"><b>${esc(i.title)}</b></div>
+                <div class="muted" style="font-size:12px">${esc((i.description_md || '').slice(0, 90))}</div>
+                <div style="margin-top:4px">${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</div>
+                <div class="row" style="justify-content:space-between;margin-top:8px" onclick="event.stopPropagation()">
+                  <span class="muted" style="font-size:11.5px">${i.assignee_id ? '👤 ' + esc(resolveName(i.assignee_id)) : 'Unassigned'}</span>
+                  <div class="row">
+                    ${ci > 0 ? `<button class="sm" onclick="moveIssue('${esc(i.issue_id)}','${cols[ci - 1]}')">←</button>` : ''}
+                    ${ci < cols.length - 1 ? `<button class="sm" onclick="moveIssue('${esc(i.issue_id)}','${cols[ci + 1]}')">→</button>` : ''}
+                  </div>
+                </div>
+              </div>`).join('')}
+          </div>`).join('')}
+      </div>`;
+  } else {
+    // ADVANCED SEARCH & BULK ACTIONS VIEW
+    const f = state.issueFilter;
+    const allIds = issues.map(i => i.issue_id);
+    const allChecked = allIds.length > 0 && allIds.every(id => state.selectedIssues.has(id));
+    const selCount = allIds.filter(id => state.selectedIssues.has(id)).length;
+
+    el.innerHTML = headerBar + `
+      <div class="card">
+        <h4>Advanced Filters</h4>
+        <div class="filter-grid">
+          <div><label class="field-label">Status</label>
+            <select id="afStatus">
+              <option value="">Any status</option>
+              ${cols.map(c => `<option ${f.status === c ? 'selected' : ''}>${c}</option>`).join('')}
+            </select>
+          </div>
+          <div><label class="field-label">Priority</label>
+            <select id="afPrio">
+              <option value="">Any priority</option>
+              ${['Low', 'Medium', 'High'].map(p => `<option ${f.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
+            </select>
+          </div>
+          <div><label class="field-label">Assignee</label>
+            <select id="afAssignee">${memberOptionsHtml(f.assignee_id, true)}</select>
+          </div>
+          <div><label class="field-label">Tag</label>
+            <input id="afTag" value="${esc(f.tag)}" placeholder="e.g. urgent" />
+          </div>
+          <div><label class="field-label">Date Field</label>
+            <select id="afDateField">
+              <option value="updated" ${f.date_field === 'updated' ? 'selected' : ''}>Updated Date</option>
+              <option value="created" ${f.date_field === 'created' ? 'selected' : ''}>Created Date</option>
+            </select>
+          </div>
+          <div><label class="field-label">From Date</label>
+            <input id="afFrom" type="date" value="${esc(f.from)}" />
+          </div>
+          <div><label class="field-label">To Date</label>
+            <input id="afTo" type="date" value="${esc(f.to)}" />
+          </div>
+          <div style="display:flex;align-items:flex-end;gap:6px">
+            <button class="primary" onclick="applyAdvancedFilters()">Apply Filters</button>
+            <button onclick="resetAdvancedFilters()">Reset</button>
+          </div>
+        </div>
+      </div>
+      ${selCount > 0 ? `
+      <div class="card bulk-bar">
+        <b>${selCount} selected</b>
+        <select id="bulkStatus" style="width:140px">
+          <option value="">Set status...</option>
+          ${cols.map(c => `<option value="${c}">${c}</option>`).join('')}
+        </select>
+        <button class="sm" onclick="runBulkStatus()">Apply Status</button>
+        <select id="bulkPrio" style="width:140px">
+          <option value="">Set priority...</option>
+          ${['Low', 'Medium', 'High'].map(p => `<option value="${p}">${p}</option>`).join('')}
+        </select>
+        <button class="sm" onclick="runBulkPriority()">Apply Priority</button>
+        <select id="bulkAssignee" style="width:180px">${memberOptionsHtml('', false)}</select>
+        <button class="sm" onclick="runBulkAssignee()">Assign</button>
+        <input id="bulkTag" placeholder="Add tag..." style="width:120px" />
+        <button class="sm" onclick="runBulkTag()">+ Tag</button>
+        <button class="sm danger" style="margin-left:auto" onclick="confirmBulkDelete(${selCount})">Delete Selected</button>
+      </div>` : ''}
+      <div class="card">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:32px"><input type="checkbox" style="width:auto" ${allChecked ? 'checked' : ''} onchange="toggleSelectAllIssues(this.checked)" /></th>
+              <th>Key</th><th>Title</th><th>Status</th><th>Priority</th><th>Assignee</th><th>Tags</th><th>Updated</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${issues.map(i => `
+              <tr>
+                <td><input type="checkbox" style="width:auto" ${state.selectedIssues.has(i.issue_id) ? 'checked' : ''} onchange="toggleSelectIssue('${esc(i.issue_id)}',this.checked)" /></td>
+                <td class="mono" style="color:var(--accent-hi);cursor:pointer" onclick="openIssueDetail('${esc(i.issue_id)}')">${esc(i.issue_key)}</td>
+                <td style="cursor:pointer" onclick="openIssueDetail('${esc(i.issue_id)}')"><b>${esc(i.title)}</b></td>
+                <td><span class="pill">${esc(i.status)}</span></td>
+                <td><span class="pill ${i.priority === 'High' ? 'danger' : 'warn'}">${esc(i.priority)}</span></td>
+                <td>${esc(resolveName(i.assignee_id))}</td>
+                <td>${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</td>
+                <td class="mono muted">${new Date(i.updated_at_ms).toLocaleDateString()}</td>
+                <td><button class="sm danger" onclick="openConfirmModal('Delete Issue','Delete ${esc(i.issue_key)} (${esc(i.title)})?','Delete Issue',()=>deleteSingleIssue('${esc(i.issue_id)}'))">Delete</button></td>
+              </tr>`).join('') || '<tr><td colspan="9" class="muted">No issues match the current filters.</td></tr>'}
+          </tbody>
+        </table>
+      </div>`;
+    window._bulkVisibleIds = allIds;
+  }
+  document.getElementById('iq')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { state.issueFilter.q = e.target.value; saveIssuePrefs(); render(); }
+  });
+  ['afTag', 'afFrom', 'afTo'].forEach(id => {
+    document.getElementById(id)?.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); applyAdvancedFilters(); }
+    });
+  });
+  document.getElementById('bulkTag')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); runBulkTag(); }
+  });
+}
+
+function applyAdvancedFilters() {
+  state.issueFilter = {
+    q: document.getElementById('iq')?.value ?? state.issueFilter.q,
+    status: document.getElementById('afStatus').value,
+    priority: document.getElementById('afPrio').value,
+    assignee_id: document.getElementById('afAssignee').value,
+    tag: document.getElementById('afTag').value,
+    date_field: document.getElementById('afDateField').value,
+    from: document.getElementById('afFrom').value,
+    to: document.getElementById('afTo').value,
+  };
+  saveIssuePrefs();
+  render();
+}
+function resetAdvancedFilters() {
+  state.issueFilter = DEFAULT_ISSUE_FILTER();
+  state.selectedIssues.clear();
+  saveIssuePrefs();
+  render();
+}
+function toggleSelectIssue(id, checked) {
+  if (checked) state.selectedIssues.add(id); else state.selectedIssues.delete(id);
+  render();
+}
+function toggleSelectAllIssues(checked) {
+  for (const id of (window._bulkVisibleIds || [])) { if (checked) state.selectedIssues.add(id); else state.selectedIssues.delete(id); }
+  render();
+}
+function selectedIssueIdsList() {
+  const vis = new Set(window._bulkVisibleIds || []);
+  return Array.from(state.selectedIssues).filter(id => vis.has(id));
+}
+async function executeBulkOp(bodyObj, label) {
+  const issue_ids = selectedIssueIdsList();
+  if (!issue_ids.length) return;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/bulk`, {
+      method: 'POST', body: JSON.stringify({ issue_ids, ...bodyObj })
+    });
+    if (bodyObj.action === 'delete') state.selectedIssues.clear();
+    render();
+    toast(`${label} (${issue_ids.length} issue(s))`);
+  } catch (e) { toast(e.message, true); }
+}
+function runBulkStatus() { const v = document.getElementById('bulkStatus').value; if (v) executeBulkOp({ action: 'set_status', status: v }, `Set status to ${v}`); }
+function runBulkPriority() { const v = document.getElementById('bulkPrio').value; if (v) executeBulkOp({ action: 'set_priority', priority: v }, `Set priority to ${v}`); }
+function runBulkAssignee() { const v = document.getElementById('bulkAssignee').value; executeBulkOp({ action: 'set_assignee', assignee_id: v || null }, 'Updated assignee'); }
+function runBulkTag() { const v = document.getElementById('bulkTag').value.trim(); if (v) executeBulkOp({ action: 'add_tag', tag: v }, `Added #${v}`); }
+function confirmBulkDelete(count) {
+  openConfirmModal('Delete Selected Issues', `Delete ${count} selected issue(s)? This emits signed E2EE delete events.`, 'Delete Issues',
+    () => executeBulkOp({ action: 'delete' }, 'Deleted issues'));
+}
+async function deleteSingleIssue(issueId) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}`, { method: 'DELETE' });
+    state.selectedIssues.delete(issueId);
+    if (state.activeIssueId === issueId) {
+      state.activeIssueId = null;
+      state.activeIssueKey = null;
+    }
+    render();
+    toast('Issue deleted');
+  } catch (e) { toast(e.message, true); }
+}
+
+function handleKanbanDragStart(ev, issueId, cardEl) {
+  state.dragIssueId = issueId;
+  ev.dataTransfer.setData('text/plain', issueId);
+  ev.dataTransfer.effectAllowed = 'move';
+  setTimeout(() => cardEl.classList.add('dragging'), 0);
+}
+async function handleKanbanDrop(ev, newStatus, colEl) {
+  ev.preventDefault();
+  colEl.classList.remove('drag-over');
+  const issueId = ev.dataTransfer.getData('text/plain') || state.dragIssueId;
+  state.dragIssueId = null;
+  if (issueId) await moveIssue(issueId, newStatus);
+}
+function openNewIssueModal() {
+  openModal(`
+    <h3>New Issue (${esc(spaceLabel(state.space))})</h3>
+    <label class="field-label">Title</label><input id="niTitle" placeholder="Implement feature X" autofocus />
+    <div class="split">
+      <div><label class="field-label">Status</label>
+        <select id="niStatus"><option>Backlog</option><option>In Progress</option><option>Review</option><option>Done</option></select>
+      </div>
+      <div><label class="field-label">Priority</label>
+        <select id="niPrio"><option>Low</option><option selected>Medium</option><option>High</option></select>
+      </div>
+    </div>
+    <label class="field-label">Assignee</label>
+    <select id="niAssignee">${memberOptionsHtml('', false)}</select>
+    <label class="field-label">Tags (comma-separated)</label><input id="niTags" placeholder="backend, security" />
+    <label class="field-label">Description (Markdown)</label><textarea id="niDesc" rows="5" placeholder="Details, links (#/me/folder/...), checklists..."></textarea>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitNewIssue()">Create Issue</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+async function submitNewIssue() {
+  const title = document.getElementById('niTitle').value.trim();
+  if (!title) return;
+  const assignee = document.getElementById('niAssignee').value || null;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/issues`, {
+      method: 'POST',
+      body: JSON.stringify({
+        title, status: document.getElementById('niStatus').value, priority: document.getElementById('niPrio').value,
+        assignee_id: assignee, description_md: document.getElementById('niDesc').value,
+        tags: document.getElementById('niTags').value.split(',').map(s => s.trim()).filter(Boolean), custom_fields: [],
+      })
+    });
+    closeModal(); render(); toast('Issue created');
+  } catch (e) { toast(e.message, true); }
+}
+async function moveIssue(issueId, newStatus) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/field`, { method: 'POST', body: JSON.stringify({ field: 'status', value: newStatus }) });
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+function openIssueDetail(issueId) {
+  state.activeIssueId = issueId;
+  state.issueEditingDesc = false;
+  state.issueEditingTitle = false;
+  render();
+}
+
+const LINK_REL_LABELS = {
+  parent_of: { label: 'Parent of', cls: 'ok' },
+  child_of: { label: 'Child of', cls: 'warn' },
+  blocks: { label: 'Blocks', cls: 'danger' },
+  blocked_by: { label: 'Blocked by', cls: 'danger' },
+  references: { label: 'References', cls: '' },
+};
+
+function issueLinkHref(kind, targetId, metaJson) {
+  const spHref = state.space === state.me.user_id ? 'me' : state.space;
+  if (kind === 'issue') return `#/${spHref}/issue/${encodeURIComponent(targetId)}`;
+  if (kind === 'git_commit') {
+    let meta = {};
+    try { meta = JSON.parse(metaJson || '{}'); } catch (_) {}
+    return `#/${spHref}/git/${encodeURIComponent(meta.repo_name || '')}/commit/${encodeURIComponent(targetId)}`;
+  }
+  if (kind === 'file') return `#/${spHref}/folder/${encodeURIComponent(targetId)}`;
+  if (kind === 'calendar_event') return `#/${spHref}/calendar/${encodeURIComponent(targetId)}`;
+  return '#/';
+}
+
+function navigateToIssueLink(kind, targetId, metaJson) {
+  if (kind === 'issue') {
+    openIssueDetail(targetId);
+  } else if (kind === 'git_commit') {
+    let meta = {};
+    try { meta = JSON.parse(metaJson || '{}'); } catch (_) {}
+    state.tab = 'git';
+    state.activeRepo = meta.repo_name || '';
+    state.activeRepoView = 'commits';
+    state.activeCommitOid = targetId;
+    state.activePrId = null;
+    state.activeBlobPath = null;
+    render();
+  } else if (kind === 'file') {
+    state.tab = 'files';
+    state.activeFolder = dirOf(targetId);
+    state.activeFile = { path: targetId, mime_type: 'application/octet-stream', total_size: 0, is_live_doc: false };
+    state.mdViewMode = 'read';
+    state.textFileEditing = false;
+    render();
+  } else if (kind === 'calendar_event') {
+    api('/api/calendar/merged').then(evs => {
+      const ev = evs.find(x => x.event_id === targetId);
+      if (ev) state.calDate = new Date(ev.start_ms);
+      state.tab = 'calendar';
+      render().then(() => { if (ev) openCalEventDetail(`${ev.space_id}:${ev.event_id}`); });
+    }).catch(e => toast(e.message, true));
+  }
+}
+
+async function renderIssuePage(el, issueId, cols) {
+  let d;
+  try {
+    d = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}`);
+  } catch (e) {
+    state.activeIssueId = null;
+    state.activeIssueKey = null;
+    el.innerHTML = `<div class="card"><div class="alert-banner">${esc(e.message)}</div><button class="sm" onclick="render()">← Back to Issues</button></div>`;
+    return;
+  }
+  const i = d.issue;
+  state.activeIssueId = i.issue_id;
+  state.activeIssueKey = i.issue_key;
+  syncHashFromState();
+
+  const spHref = state.space === state.me.user_id ? 'me' : state.space;
+  const issueHref = `#/${spHref}/issue/${i.issue_key}`;
+
+  const manualLinksHtml = (d.links || []).map(l => {
+    const rel = LINK_REL_LABELS[l.relation] || { label: l.relation, cls: '' };
+    const icon = l.target_kind === 'issue' ? '🎫' : l.target_kind === 'git_commit' ? '🔀' : l.target_kind === 'file' ? '📄' : '📅';
+    const targetForHref = l.target_kind === 'issue' ? l.target_label : l.target_id;
+    const href = issueLinkHref(l.target_kind, targetForHref, l.target_meta_json);
+    return `
+      <div class="link-row">
+        <a class="link-row-main" href="${esc(href)}" data-nav="${esc(href)}">
+          <span class="pill ${rel.cls}">${esc(rel.label)}</span>
+          <span>${icon}</span>
+          <b class="mono" style="color:var(--accent-hi)">${esc(l.target_label)}</b>
+          <span class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(l.target_sublabel)}</span>
+        </a>
+        <button class="sm danger" title="Remove link" onclick="removeIssueLink('${esc(i.issue_id)}','${esc(l.link_id)}')">×</button>
+      </div>`;
+  }).join('');
+
+  const refPrs = d.referencing_prs || [];
+  const prRepos = new Set(refPrs.map(p => p.repo_name));
+
+  const referencingPrsHtml = refPrs.map(pr => {
+    const href = `#/${spHref}/pr/${encodeURIComponent(pr.pr_key)}`;
+    const stCls = pr.state === 'merged' ? 'ok' : (pr.state === 'open' ? 'warn' : 'danger');
+    return `
+      <a class="link-row" href="${esc(href)}" data-nav="${esc(href)}">
+        <div class="row" style="min-width:0;flex:1">
+          <span class="pill ${stCls}">PR · ${esc(pr.state.toUpperCase())}</span>
+          <span>🔀</span>
+          <b class="mono" style="color:var(--accent-hi)">#${esc(pr.pr_key)}</b>
+          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(pr.title)}</span>
+          <span class="mono muted">(${esc(pr.repo_name)})</span>
+        </div>
+        <span class="muted" style="font-size:11.5px">Pull Request</span>
+      </a>`;
+  }).join('');
+
+  // If a PR in that repo already references this issue directly, link straight to the PR;
+  // otherwise link to the commit(s) mentioning the issue.
+  const autoGitHtml = (d.git_links || [])
+    .filter(([repo]) => !prRepos.has(repo))
+    .map(([repo, ref, oid]) => {
+      const href = `#/${spHref}/git/${encodeURIComponent(repo)}/commit/${encodeURIComponent(oid)}`;
+      return `
+        <a class="link-row" href="${esc(href)}" data-nav="${esc(href)}">
+          <div class="row" style="min-width:0">
+            <span class="pill">Commit</span>
+            <span>🔀</span>
+            <b class="mono" style="color:var(--accent-hi)">${esc(repo)} @ ${esc(oid.slice(0, 10))}</b>
+            <span class="mono muted">${esc(ref)}</span>
+          </div>
+          <span class="muted" style="font-size:11.5px">auto-linked</span>
+        </a>`;
+    }).join('');
+
+  el.innerHTML = `
+    <div class="card file-topbar">
+      <div class="row-wrap" style="flex:1;min-width:0">
+        <button class="sm" onclick="state.activeIssueId=null;state.activeIssueKey=null;state.issueEditingDesc=false;state.issueEditingTitle=false;render()">← Back to Issues</button>
+        <span class="pill ok mono" style="font-size:12.5px">${esc(i.issue_key)}</span>
+        ${state.issueEditingTitle ? `
+          <input id="idTitle" value="${esc(i.title)}" style="max-width:460px;font-weight:600;font-size:15px" autofocus />
+          <button class="sm primary" onclick="saveIssueField('${esc(i.issue_id)}','title',document.getElementById('idTitle').value.trim())">Save</button>
+          <button class="sm" onclick="state.issueEditingTitle=false;render()">Cancel</button>
+        ` : `
+          <h3 style="margin:0;font-size:17px">${esc(i.title)}</h3>
+          <button class="sm" onclick="state.issueEditingTitle=true;render()" title="Edit title">✎</button>
+        `}
+      </div>
+      <div class="row-wrap">
+        <button class="sm" onclick="navigator.clipboard?.writeText('${esc(issueHref)}');toast('Copied #${esc(i.issue_key)} link')">Copy Link</button>
+        <button class="sm danger" onclick="openConfirmModal('Delete Issue','Delete ${esc(i.issue_key)}?','Delete Issue',()=>deleteSingleIssue('${esc(i.issue_id)}'))">Delete</button>
+      </div>
+    </div>
+
+    <div class="issue-page-grid">
+      <div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px">
+            <h4 style="margin:0">Description</h4>
+            ${state.issueEditingDesc
+              ? `<div class="row">
+                  <button class="sm primary" onclick="saveIssueDesc('${esc(i.issue_id)}')">Save</button>
+                  <button class="sm" onclick="state.issueEditingDesc=false;render()">Cancel</button>
+                </div>`
+              : `<button class="sm" onclick="state.issueEditingDesc=true;render()">✎ Edit</button>`}
+          </div>
+          ${state.issueEditingDesc ? `
+            <textarea id="idDesc" rows="9" placeholder="Write Markdown description (supports #ENG-1, #PR-1, checklists, code blocks)...">${esc(i.description_md)}</textarea>
+          ` : `
+            <div class="md-preview" style="min-height:110px;max-height:none">
+              ${i.description_md?.trim() ? renderMarkdown(i.description_md, '') : '<span class="muted">No description yet. Click Edit to add Markdown details.</span>'}
+            </div>
+          `}
+        </div>
+
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px">
+            <h4 style="margin:0">Links &amp; Relationships</h4>
+            <button class="sm primary" onclick="openAddIssueLinkModal('${esc(i.issue_id)}')">+ Add Link</button>
+          </div>
+          ${manualLinksHtml}
+          ${referencingPrsHtml}
+          ${autoGitHtml}
+          ${(!manualLinksHtml && !referencingPrsHtml && !autoGitHtml) ? '<div class="muted">No links yet. Link parent/child issues, references, commits, files, or calendar events.</div>' : ''}
+        </div>
+
+        <div class="card">
+          <h4>Comments (${d.comments.length})</h4>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">
+            ${d.comments.map(c => `
+              <div class="msg-item">
+                <div class="row" style="justify-content:space-between;margin-bottom:4px">
+                  <b style="color:var(--accent-hi);font-size:12.5px">${esc(resolveName(c.author_id))}</b>
+                  <span class="mono muted" style="font-size:11px">${new Date(c.timestamp_ms).toLocaleString()}</span>
+                </div>
+                <div>${renderMarkdown(c.body_md, '')}</div>
+              </div>`).join('') || '<div class="muted">No comments yet.</div>'}
+          </div>
+          <textarea id="idComment" rows="3" placeholder="Add a comment (Markdown & #ENG-1 / #PR-1 supported · Ctrl+Enter to post)..."></textarea>
+          <div class="row" style="justify-content:flex-end;margin-top:6px">
+            <button class="sm primary" onclick="addIssueComment('${esc(i.issue_id)}')">Post Comment</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <h4>Details</h4>
+          <label class="field-label" style="margin-top:0">Status</label>
+          <select onchange="saveIssueField('${esc(i.issue_id)}','status',this.value)">${cols.map(c => `<option ${c === i.status ? 'selected' : ''}>${c}</option>`).join('')}</select>
+          <label class="field-label">Priority</label>
+          <select onchange="saveIssueField('${esc(i.issue_id)}','priority',this.value)">${['Low', 'Medium', 'High'].map(p => `<option ${p === i.priority ? 'selected' : ''}>${p}</option>`).join('')}</select>
+          <label class="field-label">Assignee</label>
+          <select onchange="saveIssueField('${esc(i.issue_id)}','assignee',this.value || null)">
+            ${memberOptionsHtml(i.assignee_id || '', false)}
+          </select>
+          <div class="muted" style="font-size:12px;margin-top:10px">
+            <div>Reporter: <b>${esc(resolveName(i.reporter_id))}</b></div>
+            <div>Created: <span class="mono">${new Date(i.created_at_ms).toLocaleString()}</span></div>
+            <div>Updated: <span class="mono">${new Date(i.updated_at_ms).toLocaleString()}</span></div>
+          </div>
+
+          <label class="field-label">Tags</label>
+          <div>${i.tags.map(t => `<span class="tag">#${esc(t)} <a href="#" onclick="toggleIssueTag('${esc(i.issue_id)}','${esc(t)}',false);return false;">×</a></span>`).join('') || '<span class="muted" style="font-size:12px">None</span>'}</div>
+          <div class="row" style="margin-top:6px">
+            <input id="idNewTag" placeholder="Add tag..." />
+            <button class="sm" onclick="toggleIssueTag('${esc(i.issue_id)}',document.getElementById('idNewTag').value.trim(),true)">+ Tag</button>
+          </div>
+
+          <label class="field-label">Custom Fields</label>
+          ${i.custom_fields.map(([k, v]) => `<div class="row" style="justify-content:space-between;margin:3px 0"><span class="mono"><b>${esc(k)}</b> = ${esc(v)}</span><button class="sm danger" onclick="setCustomField('${esc(i.issue_id)}','${esc(k)}',null)">×</button></div>`).join('')}
+          <div class="row" style="margin-top:6px">
+            <input id="cfKey" placeholder="Field" /><input id="cfVal" placeholder="Value" />
+            <button class="sm" onclick="setCustomField('${esc(i.issue_id)}',document.getElementById('cfKey').value.trim(),document.getElementById('cfVal').value.trim())">Set</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h4>Activity (${d.activity.length})</h4>
+          <div class="muted" style="font-size:12px;max-height:220px;overflow:auto">
+            ${d.activity.map(a => `<div style="margin-bottom:4px">${new Date(a.timestamp_ms).toLocaleTimeString()} · <b>${esc(resolveName(a.author_id))}</b>: ${esc(a.summary)}</div>`).join('') || 'No activity yet.'}
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  el.querySelectorAll('[data-link-nav]').forEach(row => {
+    row.onclick = () => navigateToIssueLink(row.dataset.kind, row.dataset.tid, row.dataset.meta);
+  });
+  document.getElementById('idTitle')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !refAcState?.matches?.length) { e.preventDefault(); saveIssueField(i.issue_id, 'title', e.target.value.trim()); }
+    if (e.key === 'Escape') { state.issueEditingTitle = false; render(); }
+  });
+  document.getElementById('idNewTag')?.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !refAcState?.matches?.length) { e.preventDefault(); toggleIssueTag(i.issue_id, e.target.value.trim(), true); }
+  });
+  ['cfKey', 'cfVal'].forEach(id => {
+    document.getElementById(id)?.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !refAcState?.matches?.length) {
+        e.preventDefault();
+        setCustomField(i.issue_id, document.getElementById('cfKey').value.trim(), document.getElementById('cfVal').value.trim());
+      }
+    });
+  });
+  document.getElementById('idComment')?.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); addIssueComment(i.issue_id); }
+  });
+}
+
+async function openAddIssueLinkModal(issueId) {
+  const [issues, files, repos, calEvents] = await Promise.all([
+    api(`/api/spaces/${encodeURIComponent(state.space)}/issues`).catch(() => []),
+    api(`/api/spaces/${encodeURIComponent(state.space)}/files`).catch(() => []),
+    state.space.startsWith('t1') ? api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`).catch(() => []) : Promise.resolve([]),
+    api('/api/calendar/merged').catch(() => []),
+  ]);
+  const otherIssues = issues.filter(x => x.issue_id !== issueId);
+  const spaceCalEvents = calEvents.filter(e => e.space_id === state.space);
+  window._linkModalData = { issueId, otherIssues, files, repos, spaceCalEvents };
+
+  openModal(`
+    <h3>Link Item to Issue</h3>
+    <label class="field-label">Target Type</label>
+    <select id="alKind" onchange="updateAddLinkModalKind()">
+      <option value="issue">Issue</option>
+      <option value="git_commit" ${repos.length ? '' : 'disabled'}>Git Commit</option>
+      <option value="file">File</option>
+      <option value="calendar_event">Calendar Entry</option>
+    </select>
+    <label class="field-label">Relationship</label>
+    <select id="alRel">
+      <option value="parent_of">Parent of (directional: this issue → target)</option>
+      <option value="child_of">Child of (directional: target → this issue)</option>
+      <option value="references">References (undirectional)</option>
+      <option value="blocks">Blocks (directional)</option>
+      <option value="blocked_by">Blocked by (directional)</option>
+    </select>
+    <div id="alTargetWrap" style="margin-top:8px"></div>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitAddIssueLink()">Add Link</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+  updateAddLinkModalKind();
+}
+
+async function updateAddLinkModalKind() {
+  const kind = document.getElementById('alKind')?.value;
+  const relSel = document.getElementById('alRel');
+  const wrap = document.getElementById('alTargetWrap');
+  const data = window._linkModalData;
+  if (!wrap || !relSel || !data) return;
+
+  if (kind === 'issue') {
+    relSel.innerHTML = `
+      <option value="parent_of">Parent of (directional: this issue → target)</option>
+      <option value="child_of">Child of (directional: target → this issue)</option>
+      <option value="references">References (undirectional)</option>
+      <option value="blocks">Blocks (directional)</option>
+      <option value="blocked_by">Blocked by (directional)</option>`;
+    wrap.innerHTML = `
+      <label class="field-label">Target Issue</label>
+      <select id="alTargetId">
+        ${data.otherIssues.map(x => `<option value="${esc(x.issue_id)}">${esc(x.issue_key)} — ${esc(x.title)} [${esc(x.status)}]</option>`).join('') || '<option value="">No other issues in workspace</option>'}
+      </select>`;
+  } else if (kind === 'git_commit') {
+    relSel.innerHTML = `<option value="references">References (undirectional)</option>`;
+    wrap.innerHTML = `
+      <label class="field-label">Repository</label>
+      <select id="alRepo" onchange="loadCommitsForLinkModal(this.value)">
+        ${data.repos.map(r => `<option value="${esc(r.repo_name)}">${esc(r.repo_name)}</option>`).join('')}
+      </select>
+      <label class="field-label">Recent Commit</label>
+      <select id="alCommitPick" onchange="if(this.value) document.getElementById('alTargetId').value=this.value">
+        <option value="">Loading commits...</option>
+      </select>
+      <label class="field-label">Or Commit Hash (OID)</label>
+      <input id="alTargetId" class="mono" placeholder="40-char commit OID" />`;
+    if (data.repos[0]) await loadCommitsForLinkModal(data.repos[0].repo_name);
+  } else if (kind === 'file') {
+    relSel.innerHTML = `<option value="references">References (undirectional)</option>`;
+    wrap.innerHTML = `
+      <label class="field-label">File</label>
+      <select id="alTargetId">
+        ${data.files.map(f => `<option value="${esc(f.path)}">${esc(f.path)}</option>`).join('') || '<option value="">No files in workspace</option>'}
+      </select>`;
+  } else if (kind === 'calendar_event') {
+    relSel.innerHTML = `<option value="references">References (undirectional)</option>`;
+    wrap.innerHTML = `
+      <label class="field-label">Calendar Event</label>
+      <select id="alTargetId">
+        ${data.spaceCalEvents.map(ev => `<option value="${esc(ev.event_id)}">${esc(ev.title)} (${new Date(ev.start_ms).toLocaleString()})</option>`).join('') || '<option value="">No events in this workspace</option>'}
+      </select>`;
+  }
+}
+
+async function loadCommitsForLinkModal(repoName) {
+  const sel = document.getElementById('alCommitPick');
+  const inp = document.getElementById('alTargetId');
+  if (!sel) return;
+  try {
+    const page = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(repoName)}/commits?offset=0&limit=20`);
+    const commits = page.commits || [];
+    sel.innerHTML = commits.map(c => `<option value="${esc(c.oid)}">${esc(c.oid.slice(0, 10))} — ${esc(c.subject)}</option>`).join('') || '<option value="">No commits</option>';
+    if (inp && commits[0]) inp.value = commits[0].oid;
+  } catch (e) {
+    sel.innerHTML = '<option value="">Failed to load commits</option>';
+  }
+}
+
+async function submitAddIssueLink() {
+  const data = window._linkModalData;
+  if (!data) return;
+  const target_kind = document.getElementById('alKind').value;
+  const relation = document.getElementById('alRel').value;
+  const target_id = document.getElementById('alTargetId')?.value?.trim();
+  if (!target_id) return toast('Select or enter a target to link', true);
+  const body = { relation, target_kind, target_id };
+  if (target_kind === 'git_commit') {
+    body.repo_name = document.getElementById('alRepo')?.value || '';
+    body.ref_name = 'HEAD';
+  }
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(data.issueId)}/links`, {
+      method: 'POST', body: JSON.stringify(body)
+    });
+    closeModal();
+    render();
+    toast('Link added');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function removeIssueLink(issueId, linkId) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/links/${encodeURIComponent(linkId)}`, { method: 'DELETE' });
+    render();
+    toast('Link removed');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveIssueField(issueId, field, value) {
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/field`, { method: 'POST', body: JSON.stringify({ field, value }) });
+  if (field === 'title') state.issueEditingTitle = false;
+  render();
+}
+async function saveIssueDesc(issueId) {
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/description`, { method: 'POST', body: JSON.stringify({ content: document.getElementById('idDesc').value }) });
+  state.issueEditingDesc = false;
+  toast('Description saved');
+  render();
+}
+async function toggleIssueTag(issueId, tag, added) {
+  if (!tag) return;
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/tag`, { method: 'POST', body: JSON.stringify({ tag, added }) });
+  render();
+}
+async function setCustomField(issueId, key, value) {
+  if (!key) return;
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/custom_field`, { method: 'POST', body: JSON.stringify({ key, value }) });
+  render();
+}
+async function addIssueComment(issueId) {
+  const box = document.getElementById('idComment');
+  const body_md = box?.value.trim();
+  if (!body_md) return;
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}/comment`, { method: 'POST', body: JSON.stringify({ body_md }) });
+  render();
+}
+
+// ============================================================================
+// 3. INTERACTIVE MERGED CALENDAR (MONTH GRID + PROPORTIONAL 24H WEEK TIMELINE)
+// ============================================================================
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function toLocalDatetimeInput(d) {
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+function isSameDay(a, b) {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+}
+
+function layoutDayEvents(events, dayDate) {
+  const dayStart = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), 0, 0, 0, 0).getTime();
+  const dayEnd = dayStart + 86_400_000;
+  const items = [];
+  for (const e of events) {
+    if (e.end_ms <= dayStart || e.start_ms >= dayEnd) continue;
+    const s = Math.max(e.start_ms, dayStart);
+    const end = Math.min(Math.max(e.end_ms, s + 900_000), dayEnd); // min 15m visible block
+    const startMin = (s - dayStart) / 60_000;
+    const endMin = (end - dayStart) / 60_000;
+    items.push({ event: e, startMin, endMin, lane: 0, totalLanes: 1 });
+  }
+  items.sort((a, b) => a.startMin - b.startMin || b.endMin - a.endMin);
+  // Interval lane assignment so concurrent events sit side-by-side cleanly
+  const laneEnds = [];
+  for (const it of items) {
+    let placed = -1;
+    for (let i = 0; i < laneEnds.length; i++) {
+      if (laneEnds[i] <= it.startMin) { placed = i; laneEnds[i] = it.endMin; break; }
+    }
+    if (placed === -1) { placed = laneEnds.length; laneEnds.push(it.endMin); }
+    it.lane = placed;
+  }
+  for (const it of items) {
+    let maxLane = it.lane;
+    for (const other of items) {
+      if (other.startMin < it.endMin && other.endMin > it.startMin) {
+        maxLane = Math.max(maxLane, other.lane);
+      }
+    }
+    it.totalLanes = maxLane + 1;
+  }
+  return items;
+}
+
+function expandRecurringEvents(events, rangeStartMs, rangeEndMs) {
+  const expanded = [];
+  for (const e of events) {
+    if (!e.rrule) {
+      expanded.push(e);
+      continue;
+    }
+    const dur = Math.max(0, e.end_ms - e.start_ms);
+    let curStart = e.start_ms;
+    let safety = 0;
+    while (curStart <= rangeEndMs && safety++ < 400) {
+      if (curStart + dur >= rangeStartMs) {
+        expanded.push({ ...e, start_ms: curStart, end_ms: curStart + dur });
+      }
+      const d = new Date(curStart);
+      if (e.rrule === 'FREQ=DAILY') d.setDate(d.getDate() + 1);
+      else if (e.rrule === 'FREQ=WEEKLY') d.setDate(d.getDate() + 7);
+      else if (e.rrule === 'FREQ=MONTHLY') d.setMonth(d.getMonth() + 1);
+      else break;
+      curStart = d.getTime();
+    }
+  }
+  return expanded;
+}
+
+async function renderCalendar(el) {
+  const allSpaces = [state.me.user_id, ...state.teams.map(t => t.team_id)];
+  const evs = await api('/api/calendar/merged');
+  const baseVisible = evs.filter(e => !state.disabledCalendars.has(e.space_id));
+  window._calEventsMap = new Map(baseVisible.map(e => [e.space_id + ':' + e.event_id, e]));
+
+  const cur = new Date(state.calDate);
+  const rangeStartMs = new Date(cur.getFullYear(), cur.getMonth() - 1, 1).getTime();
+  const rangeEndMs = new Date(cur.getFullYear(), cur.getMonth() + 2, 7).getTime();
+  const visible = expandRecurringEvents(baseVisible, rangeStartMs, rangeEndMs);
+  const titleLabel = state.calView === 'month'
+    ? cur.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+    : (() => {
+        const ws = new Date(cur); ws.setDate(ws.getDate() - ws.getDay());
+        const we = new Date(ws); we.setDate(we.getDate() + 6);
+        return `${ws.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} – ${we.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}`;
+      })();
+
+  let gridHtml = '';
+  const today = new Date();
+  const dows = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+  if (state.calView === 'month') {
+    const firstOfMonth = new Date(cur.getFullYear(), cur.getMonth(), 1);
+    const startCell = new Date(firstOfMonth);
+    startCell.setDate(startCell.getDate() - firstOfMonth.getDay());
+    const cells = [];
+    for (let i = 0; i < 42; i++) {
+      const d = new Date(startCell);
+      d.setDate(startCell.getDate() + i);
+      const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const dayEnd = dayStart + 86_400_000;
+      const dayEvs = visible.filter(e => e.end_ms > dayStart && e.start_ms < dayEnd);
+      const isoDay = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      cells.push(`
+        <div class="cal-cell ${d.getMonth() !== cur.getMonth() ? 'other-month' : ''} ${isSameDay(d, today) ? 'today' : ''}"
+          onclick="openCalEventModal('${isoDay}', 10)">
+          <span class="cal-day-num">${d.getDate()}</span>
+          ${dayEvs.map(e => {
+            const t = new Date(e.start_ms);
+            const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
+            return `<div class="cal-chip" style="background:${spaceColor(e.space_id)}"
+              onclick="event.stopPropagation();openCalEventDetail('${esc(e.space_id + ':' + e.event_id)}')">${hm} ${esc(e.title)}</div>`;
+          }).join('')}
+        </div>`);
+    }
+    gridHtml = `<div class="cal-month-grid">${dows.map(d => `<div class="cal-dow">${d}</div>`).join('')}${cells.join('')}</div>`;
+  } else {
+    const weekStart = new Date(cur);
+    weekStart.setDate(weekStart.getDate() - weekStart.getDay());
+    const days = Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(weekStart); d.setDate(weekStart.getDate() + i); return d;
+    });
+    const hoursTicks = Array.from({ length: 24 }, (_, h) => `<div class="cal-hour-tick">${pad2(h)}:00</div>`).join('');
+    const dayColumnsHtml = days.map(d => {
+      const isoDay = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+      const slots = Array.from({ length: 24 }, (_, h) =>
+        `<div class="cal-hour-bg-slot" onclick="openCalEventModal('${isoDay}', ${h})"></div>`
+      ).join('');
+      const laidOut = layoutDayEvents(visible, d);
+      const evBlocks = laidOut.map(it => {
+        const e = it.event;
+        const topPx = (it.startMin / 60) * HOUR_PX;
+        const heightPx = Math.max(20, ((it.endMin - it.startMin) / 60) * HOUR_PX - 2);
+        const widthPct = 100 / it.totalLanes;
+        const leftPct = it.lane * widthPct;
+        const st = new Date(e.start_ms), en = new Date(e.end_ms);
+        const timeRange = `${pad2(st.getHours())}:${pad2(st.getMinutes())}–${pad2(en.getHours())}:${pad2(en.getMinutes())}`;
+        return `
+          <div class="cal-week-event"
+            style="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(e.space_id)}"
+            title="${esc(e.title)} (${timeRange})"
+            onclick="event.stopPropagation();openCalEventDetail('${esc(e.space_id + ':' + e.event_id)}')">
+            <div class="cal-week-event-time">${timeRange}</div>
+            <div class="cal-week-event-title">${esc(e.title)}</div>
+          </div>`;
+      }).join('');
+      return `<div class="cal-day-col ${isSameDay(d, today) ? 'today-col' : ''}">${slots}${evBlocks}</div>`;
+    }).join('');
+
+    gridHtml = `
+      <div class="cal-week-wrap">
+        <div class="cal-week-header">
+          <div class="cal-dow">Time</div>
+          ${days.map(d => `<div class="cal-dow" style="${isSameDay(d, today) ? 'color:var(--accent-hi)' : ''}">${dows[d.getDay()]} ${d.getMonth() + 1}/${d.getDate()}</div>`).join('')}
+        </div>
+        <div class="cal-week-scroll" id="calWeekScroll">
+          <div class="cal-week-body">
+            <div class="cal-hours-col">${hoursTicks}</div>
+            ${dayColumnsHtml}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="cal-toolbar">
+        <div class="row">
+          <button class="sm" onclick="shiftCal(-1)">‹ Prev</button>
+          <button class="sm" onclick="state.calDate=new Date();render()">Today</button>
+          <button class="sm" onclick="shiftCal(1)">Next ›</button>
+          <b style="margin-left:6px;font-size:16px">${esc(titleLabel)}</b>
+        </div>
+        <div class="row">
+          <button class="sm ${state.calView === 'month' ? 'primary' : ''}" onclick="state.calView='month';render()">Month</button>
+          <button class="sm ${state.calView === 'week' ? 'primary' : ''}" onclick="state.calView='week';render()">Week</button>
+          <button class="sm primary" onclick="openCalEventModal()">+ New Event</button>
+        </div>
+      </div>
+      <div class="row-wrap" style="margin-top:10px">
+        <span class="muted" style="font-size:12px">Calendars:</span>
+        ${allSpaces.map(sid => `
+          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px">
+            <input type="checkbox" style="width:auto" ${state.disabledCalendars.has(sid) ? '' : 'checked'}
+              onchange="toggleCalSpace('${esc(sid)}', this.checked)" />
+            <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${spaceColor(sid)}"></span>
+            ${esc(spaceLabel(sid))}
+          </label>`).join('')}
+      </div>
+    </div>
+    ${gridHtml}`;
+
+  const scroller = document.getElementById('calWeekScroll');
+  if (scroller) scroller.scrollTop = 7 * HOUR_PX;
+}
+
+function shiftCal(delta) {
+  const d = new Date(state.calDate);
+  if (state.calView === 'month') d.setMonth(d.getMonth() + delta);
+  else d.setDate(d.getDate() + delta * 7);
+  state.calDate = d;
+  render();
+}
+function toggleCalSpace(sid, enabled) {
+  if (enabled) state.disabledCalendars.delete(sid); else state.disabledCalendars.add(sid);
+  render();
+}
+function openCalEventModal(isoDay = null, hour = 10, existing = null) {
+  let startDate, endDate;
+  if (existing) {
+    startDate = new Date(existing.start_ms); endDate = new Date(existing.end_ms);
+  } else if (isoDay) {
+    const [y, m, d] = isoDay.split('-').map(Number);
+    startDate = new Date(y, m - 1, d, hour, 0); endDate = new Date(y, m - 1, d, hour + 1, 0);
+  } else {
+    startDate = new Date(Date.now() + 3600000); endDate = new Date(Date.now() + 7200000);
+  }
+  const calOptions = writableSpaces();
+  const defaultSpace = existing ? existing.space_id : (calOptions.some(c => c.id === state.space) ? state.space : state.me.user_id);
+  openModal(`
+    <h3>${existing ? 'Edit Event' : 'New Calendar Event'}</h3>
+    <input type="hidden" id="ceId" value="${esc(existing?.event_id || '')}" />
+    <label class="field-label">Calendar</label>
+    <select id="ceSpace" ${existing ? 'disabled' : ''}>
+      ${calOptions.map(c => `<option value="${esc(c.id)}" ${c.id === defaultSpace ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
+    </select>
+    <label class="field-label">Title</label>
+    <input id="ceTitle" value="${esc(existing?.title || '')}" placeholder="Weekly Sync" autofocus />
+    <div class="split">
+      <div><label class="field-label">Start</label><input id="ceStart" type="datetime-local" value="${toLocalDatetimeInput(startDate)}" /></div>
+      <div><label class="field-label">End</label><input id="ceEnd" type="datetime-local" value="${toLocalDatetimeInput(endDate)}" /></div>
+    </div>
+    <div class="split">
+      <div><label class="field-label">Location</label><input id="ceLoc" value="${esc(existing?.location || '')}" /></div>
+      <div><label class="field-label">Repeat</label>
+        <select id="ceRrule">
+          <option value="" ${!existing?.rrule ? 'selected' : ''}>Does not repeat</option>
+          <option value="FREQ=DAILY" ${existing?.rrule === 'FREQ=DAILY' ? 'selected' : ''}>Daily</option>
+          <option value="FREQ=WEEKLY" ${existing?.rrule === 'FREQ=WEEKLY' ? 'selected' : ''}>Weekly</option>
+          <option value="FREQ=MONTHLY" ${existing?.rrule === 'FREQ=MONTHLY' ? 'selected' : ''}>Monthly</option>
+        </select>
+      </div>
+    </div>
+    <label class="field-label">Description (type # for Issues/PRs)</label><textarea id="ceDesc" rows="3">${esc(existing?.description || '')}</textarea>
+    ${existing?.description ? `<div class="msg-item" style="margin-top:6px;font-size:12.5px"><span class="muted">Links:</span> ${renderMarkdown(existing.description, '')}</div>` : ''}
+    ${existing?.rsvps?.length ? `<div style="margin-top:8px"><span class="muted" style="font-size:12px">RSVPs:</span> ${existing.rsvps.map(([u, st]) => `<span class="pill ${st === 'accepted' ? 'ok' : (st === 'declined' ? 'danger' : 'warn')}">${esc(resolveName(u))}: ${esc(st)}</span>`).join(' ')}</div>` : ''}
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitCalEvent()">Save Event</button>
+      ${existing ? `<button class="danger" onclick="openConfirmModal('Delete Event','Delete ${esc(existing.title)}?','Delete Event',()=>deleteCalEvent('${esc(existing.space_id)}','${esc(existing.event_id)}'))">Delete</button>` : ''}
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+function openCalEventDetail(key) {
+  const e = window._calEventsMap?.get(key);
+  if (e) openCalEventModal(null, 10, e);
+}
+async function submitCalEvent() {
+  const title = document.getElementById('ceTitle').value.trim();
+  if (!title) return;
+  const event_id = document.getElementById('ceId').value || null;
+  const space = document.getElementById('ceSpace').value || state.me.user_id;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(space)}/calendar`, {
+      method: 'POST',
+      body: JSON.stringify({
+        event_id, title,
+        start_ms: new Date(document.getElementById('ceStart').value).getTime(),
+        end_ms: new Date(document.getElementById('ceEnd').value).getTime(),
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+        rrule: document.getElementById('ceRrule')?.value || null,
+        location: document.getElementById('ceLoc').value,
+        description: document.getElementById('ceDesc').value,
+      })
+    });
+    closeModal(); render(); toast(`Saved to ${spaceLabel(space)}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteCalEvent(spaceId, eventId) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(spaceId)}/calendar/${encodeURIComponent(eventId)}`, { method: 'DELETE' });
+    render(); toast('Calendar event deleted');
+  } catch (e) { toast(e.message, true); }
+}
+
+// ============================================================================
+// 4. FILES (FOCUSED SINGLE-FILE VIEW + FOLDER BROWSER + DOCS/SHEETS/DECKS)
+// ============================================================================
+
+function docKind(path) {
+  const l = path.toLowerCase();
+  if (l.endsWith('.sheet')) return 'sheet';
+  if (l.endsWith('.deck')) return 'deck';
+  if (l.endsWith('.rdoc')) return 'rdoc';
+  if (l.endsWith('.md')) return 'md';
+  if (l.endsWith('.pdf')) return 'pdf';
+  if (/\.(png|jpe?g|webp|gif)$/.test(l)) return 'image';
+  if (/\.(txt|json|csv|rs|ts|tsx|js|css|html|toml|yaml|yml|sh|py|sql|log|xml)$/.test(l)) return 'text';
+  return 'binary';
+}
+
+// RFC 4180 CSV parser & exporter (sheet formulas & evaluator live in /assets/sheet.js)
+function parseCsv(text) {
+  const rows = [];
+  let row = [], cur = '', inQuotes = false;
+  const s = String(text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"' && s[i + 1] === '"') { cur += '"'; i++; }
+      else if (ch === '"') inQuotes = false;
+      else cur += ch;
+    } else {
+      if (ch === '"') inQuotes = true;
+      else if (ch === ',') { row.push(cur); cur = ''; }
+      else if (ch === '\n') { row.push(cur); rows.push(row); row = []; cur = ''; }
+      else cur += ch;
+    }
+  }
+  if (cur.length > 0 || row.length > 0) { row.push(cur); rows.push(row); }
+  while (rows.length && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === '') rows.pop();
+  const maxCols = Math.max(8, ...rows.map(r => r.length));
+  const padded = rows.map(r => { const copy = r.slice(); while (copy.length < maxCols) copy.push(''); return copy; });
+  while (padded.length < 16) padded.push(Array(maxCols).fill(''));
+  return padded;
+}
+
+function exportSheetCsv(useValues) {
+  if (!state.sheetData) return;
+  const grid = state.sheetData;
+  const csvLines = grid.map((row, r) => row.map((raw, c) => {
+    const v = useValues ? evalSheetCellDisplay(r, c, grid, state.sheetMeta?.styles) : String(raw ?? '');
+    return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  }).join(','));
+  const blob = new Blob([csvLines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const baseName = (state.activeFile?.path || 'sheet').split('/').pop().replace(/\.sheet$/i, '');
+  a.href = url;
+  a.download = `${baseName}${useValues ? '' : '-formulas'}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function importCsvIntoSheet(inputEl) {
+  const f = inputEl.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    pushSheetUndo();
+    state.sheetData = parseCsv(String(reader.result || ''));
+    await saveLiveDocText(serializeSheetPayload());
+    render();
+    toast(`Imported ${f.name} into spreadsheet`);
+  };
+  reader.readAsText(f);
+}
+
+function markDocDirty() {
+  state.docDirty = true;
+  const b = document.getElementById('docDirtyBadge');
+  if (b) { b.textContent = 'Unsaved'; b.className = 'pill warn'; }
+  clearTimeout(window._docAutoSaveTimer);
+  window._docAutoSaveTimer = setTimeout(() => {
+    if (state.docDirty && state.docSavePending && state.tab === 'files' && state.activeFile) {
+      performPendingDocSave(true);
+    }
+  }, 4500);
+}
+
+function clearDocDirty() {
+  state.docDirty = false;
+  clearTimeout(window._docAutoSaveTimer);
+  const b = document.getElementById('docDirtyBadge');
+  if (b) { b.textContent = 'Saved'; b.className = 'pill ok'; }
+}
+
+function getActiveDocContentForSave(pend) {
+  if (!pend) return null;
+  if (pend.kind === 'md') {
+    const ed = document.getElementById('liveMdEditor');
+    return ed ? ed.value : null;
+  }
+  if (pend.kind === 'rdoc') {
+    const ed = document.getElementById('richEd');
+    return ed ? sanitizeRichHtml(ed.innerHTML) : null;
+  }
+  if (pend.kind === 'sheet') {
+    const focused = document.activeElement;
+    if (focused && (focused.classList?.contains('sheet-cell-input') || focused.id === 'sheetFormulaBar')) {
+      focused.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return state.sheetData ? serializeSheetPayload() : null;
+  }
+  if (pend.kind === 'deck') {
+    return state.deckData ? JSON.stringify(state.deckData) : null;
+  }
+  if (pend.kind === 'text') {
+    const ed = document.getElementById('plainTextEd');
+    return ed ? ed.value : null;
+  }
+  return null;
+}
+
+async function performPendingDocSave(silent = false) {
+  const pend = state.docSavePending;
+  if (!state.docDirty || !pend) return true;
+  const content = getActiveDocContentForSave(pend);
+  if (content === null) {
+    state.docDirty = false;
+    return true;
+  }
+  if (pend.kind === 'text') {
+    await uploadBytesToPathInSpace(pend.space, pend.path, pend.mimeType || 'text/plain', new TextEncoder().encode(content).buffer, pend.versionId);
+  } else {
+    await api(`/api/spaces/${encodeURIComponent(pend.space)}/live_doc/save`, {
+      method: 'POST', body: JSON.stringify({ path: pend.path, content })
+    });
+  }
+  clearDocDirty();
+  if (!silent) toast(`Saved ${pend.path}`);
+  return true;
+}
+
+function flushPendingDocSave() {
+  clearTimeout(window._docAutoSaveTimer);
+  const pend = state.docSavePending;
+  if (!state.docDirty || !pend) return Promise.resolve(true);
+
+  return new Promise((resolve) => {
+    const attempt = async () => {
+      openModal(`
+        <h3>Saving...</h3>
+        <p class="muted" style="margin:6px 0">Encrypting &amp; syncing changes to <code class="mono">${esc(pend.path)}</code>...</p>`);
+      try {
+        await performPendingDocSave(true);
+        closeModal();
+        toast(`Saved ${pend.path}`);
+        resolve(true);
+      } catch (err) {
+        openModal(`
+          <h3 style="color:#ffa198">Save Failed</h3>
+          <div class="alert-banner">${esc(err?.message || String(err))}</div>
+          <p class="muted">Your edits to <code class="mono">${esc(pend.path)}</code> have not been synced yet.</p>
+          <div class="row-wrap" style="margin-top:12px">
+            <button class="primary" id="saveRetryBtn">Retry Save</button>
+            <button id="saveStayBtn">Stay &amp; Keep Editing</button>
+            <button class="danger" id="saveDiscardBtn">Discard Changes</button>
+          </div>`);
+        document.getElementById('saveRetryBtn').onclick = () => attempt();
+        document.getElementById('saveStayBtn').onclick = () => { closeModal(); resolve(false); };
+        document.getElementById('saveDiscardBtn').onclick = () => { clearDocDirty(); closeModal(); resolve(true); };
+      }
+    };
+    attempt();
+  });
+}
+
+window.addEventListener('beforeunload', (e) => {
+  if (state.docDirty) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+});
+
+async function backToFiles() {
+  if (!(await flushPendingDocSave())) return;
+  state.activeFile = null;
+  state.docSavePending = null;
+  state.docDirty = false;
+  state.sheetMeta = null;
+  state.textFileEditing = false;
+  render();
+}
+
+async function toggleMdViewMode(nextMode) {
+  if (state.mdViewMode === 'edit' && nextMode === 'read') {
+    if (!(await flushPendingDocSave())) return;
+  }
+  state.mdViewMode = nextMode;
+  render();
+}
+
+async function renderFiles(el) {
+  const files = await api(`/api/spaces/${encodeURIComponent(state.space)}/files`);
+
+  // FOCUSED SINGLE-FILE MODE: render ONLY the selected file
+  if (state.activeFile) {
+    const f = files.find(x => x.path === state.activeFile.path) || state.activeFile;
+    state.activeFile = f;
+    const kind = docKind(f.path);
+    const spacePrefix = state.space === state.me.user_id ? 'me' : state.space;
+    const universalHref = `#/${spacePrefix}/folder/${encodeURIComponent(f.path)}`;
+
+    const topBar = `
+      <div class="card file-topbar">
+        <div class="row">
+          <button class="sm" onclick="backToFiles()">← Back to Files</button>
+          <span class="mono"><b>${esc(f.path)}</b></span>
+          <span class="pill ok">${kind.toUpperCase()}</span>
+          ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || ((kind === 'text' || f.mime_type.startsWith('text/')) && state.textFileEditing))
+            ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
+            : ''}
+          <span class="mono muted">${f.total_size} B</span>
+        </div>
+        <div class="row-wrap">
+          <button class="sm" onclick="navigator.clipboard?.writeText('${esc(universalHref)}');toast('Copied link')">Copy Link</button>
+          <button class="sm" onclick="openRenameFileModal('${esc(f.path)}')">Move / Rename</button>
+          <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
+          <button class="sm danger" onclick="openConfirmModal('Delete File','Delete ${esc(f.path)}?','Delete File',()=>deleteFile('${esc(f.path)}'))">Delete</button>
+        </div>
+      </div>`;
+
+    let bodyHtml = '';
+    state.docSavePending = null;
+    if (kind === 'md') {
+      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      if (state.mdViewMode === 'edit') {
+        state.docSavePending = { space: state.space, path: f.path, kind: 'md' };
+        bodyHtml = `
+          <div class="card">
+            <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
+              <span class="muted" style="font-size:12px">Relative images like <code>![alt](diagram.png)</code> resolve in <code>${esc(dirOf(f.path) || '/')}</code></span>
+              <div class="row">
+                <label style="cursor:pointer">
+                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none" onchange="uploadImageIntoMd(this)" />
+                  <span style="display:inline-block;padding:4px 8px;background:#1b2430;border:1px solid var(--border);border-radius:6px;font-size:12px">📎 Insert Image</span>
+                </label>
+                <button class="sm" onclick="toggleMdViewMode('read')">👁 Read View</button>
+                <button class="sm primary" onclick="saveLiveDocText(document.getElementById('liveMdEditor').value)">Save</button>
+              </div>
+            </div>
+            <div class="split">
+              <textarea id="liveMdEditor" rows="18" oninput="markDocDirty();document.getElementById('liveMdPreview').innerHTML=renderMarkdown(this.value,'${esc(f.path)}')">${esc(docData.content)}</textarea>
+              <div id="liveMdPreview" class="md-preview">${renderMarkdown(docData.content, f.path)}</div>
+            </div>
+          </div>`;
+      } else {
+        bodyHtml = `
+          <div class="card">
+            <div class="row" style="justify-content:flex-end;margin-bottom:8px">
+              <button class="sm primary" onclick="toggleMdViewMode('edit')">✎ Edit</button>
+            </div>
+            <div id="liveMdPreview" class="md-preview" style="max-height:none">${renderMarkdown(docData.content, f.path)}</div>
+          </div>`;
+      }
+    } else if (kind === 'rdoc') {
+      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      state.docSavePending = { space: state.space, path: f.path, kind: 'rdoc' };
+      bodyHtml = `
+        <div class="card">
+          <div class="row" style="justify-content:flex-end;margin-bottom:8px">
+            <button class="sm primary" onclick="saveLiveDocText(sanitizeRichHtml(document.getElementById('richEd').innerHTML))">Save</button>
+          </div>
+          <div class="editor-toolbar">
+            <button class="sm" onclick="document.execCommand('bold');markDocDirty()"><b>B</b></button>
+            <button class="sm" onclick="document.execCommand('italic');markDocDirty()"><i>I</i></button>
+            <button class="sm" onclick="document.execCommand('underline');markDocDirty()"><u>U</u></button>
+            <button class="sm" onclick="document.execCommand('formatBlock',false,'h2');markDocDirty()">H2</button>
+            <button class="sm" onclick="document.execCommand('formatBlock',false,'p');markDocDirty()">P</button>
+            <button class="sm" onclick="document.execCommand('insertUnorderedList');markDocDirty()">• List</button>
+            <button class="sm" onclick="document.execCommand('insertOrderedList');markDocDirty()">1. List</button>
+            <button class="sm" onclick="document.execCommand('formatBlock',false,'blockquote');markDocDirty()">Quote</button>
+          </div>
+          <div id="richEd" class="rich-editor" contenteditable="true" oninput="markDocDirty()">${sanitizeRichHtml(docData.content)}</div>
+        </div>`;
+    } else if (kind === 'sheet') {
+      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      state.docSavePending = { space: state.space, path: f.path, kind: 'sheet' };
+      bodyHtml = renderSheetEditorHtml(f.path, docData.content);
+    } else if (kind === 'deck') {
+      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      state.docSavePending = { space: state.space, path: f.path, kind: 'deck' };
+      let slides;
+      try { slides = JSON.parse(docData.content); } catch (_) { slides = [{ title: 'Title Slide', body: '' }]; }
+      if (!Array.isArray(slides) || !slides.length) slides = [{ title: 'Slide 1', body: '' }];
+      state.deckData = slides;
+      if (state.activeSlideIdx >= slides.length) state.activeSlideIdx = 0;
+      const curSlide = slides[state.activeSlideIdx];
+      bodyHtml = `
+        <div class="card">
+          <div class="row" style="justify-content:flex-end;margin-bottom:10px">
+            <button class="sm" onclick="addSlide()">+ Slide</button>
+            <button class="sm primary" onclick="openPresenter()">▶ Present</button>
+            <button class="sm primary" onclick="saveLiveDocText(JSON.stringify(state.deckData))">Save</button>
+          </div>
+          <div class="deck-layout">
+            <div>
+              ${slides.map((s, idx) => `<div class="slide-thumb ${idx === state.activeSlideIdx ? 'active' : ''}" onclick="state.activeSlideIdx=${idx};render()"><b>${idx + 1}. ${esc(s.title || 'Untitled')}</b></div>`).join('')}
+            </div>
+            <div>
+              <div class="slide-stage" id="slideStage">
+                <h1 style="margin:0 0 12px">${esc(curSlide.title)}</h1>
+                <div style="font-size:16px">${renderMarkdown(curSlide.body, f.path)}</div>
+              </div>
+              <input id="slTitle" style="margin-top:10px" value="${esc(curSlide.title)}" placeholder="Slide title"
+                oninput="state.deckData[state.activeSlideIdx].title=this.value;markDocDirty();updateSlideStage()" />
+              <textarea id="slBody" rows="4" style="margin-top:6px" placeholder="Slide Markdown bullets..."
+                oninput="state.deckData[state.activeSlideIdx].body=this.value;markDocDirty();updateSlideStage()">${esc(curSlide.body)}</textarea>
+            </div>
+          </div>
+        </div>`;
+    } else if (kind === 'image' || f.mime_type.startsWith('image/')) {
+      const imgSrc = `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
+      bodyHtml = `<div class="focused-image-stage"><img src="${imgSrc}" alt="${esc(f.path)}" /></div>`;
+    } else if (kind === 'pdf' || f.mime_type === 'application/pdf') {
+      const pdfSrc = `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
+      bodyHtml = `
+        <div class="card" style="padding:8px">
+          <iframe src="${pdfSrc}" title="${esc(f.path)}" style="width:100%;height:76vh;border:0;border-radius:6px;background:#fff"></iframe>
+        </div>`;
+    } else if (kind === 'text' || f.mime_type.startsWith('text/')) {
+      const txtRes = await fetch(`/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}`, { credentials: 'same-origin' });
+      const textBody = txtRes.ok ? await txtRes.text() : 'Failed to load file contents.';
+      if (state.textFileEditing) {
+        state.docSavePending = { space: state.space, path: f.path, kind: 'text', versionId: f.version_id, mimeType: f.mime_type };
+      }
+      bodyHtml = state.textFileEditing ? `
+        <div class="card">
+          <div class="row" style="justify-content:flex-end;margin-bottom:8px">
+            <button class="sm primary" onclick="savePlainTextFile('${esc(f.path)}','${esc(f.version_id)}','${esc(f.mime_type)}')">Save New Version</button>
+            <button class="sm" onclick="clearDocDirty();state.textFileEditing=false;render()">Cancel</button>
+          </div>
+          <textarea id="plainTextEd" rows="20" oninput="markDocDirty()">${esc(textBody)}</textarea>
+        </div>` : `
+        <div class="card">
+          <div class="row" style="justify-content:flex-end;margin-bottom:8px">
+            <button class="sm primary" onclick="state.textFileEditing=true;render()">Edit File</button>
+          </div>
+          <div class="code-view" style="max-height:66vh">${esc(textBody)}</div>
+        </div>`;
+    } else {
+      bodyHtml = `
+        <div class="card">
+          <h4 style="margin-top:0">Encrypted Binary File</h4>
+          <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
+          <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="primary">Download Decrypted File</button></a>
+        </div>`;
+    }
+
+    el.innerHTML = topBar + bodyHtml;
+    if (kind === 'sheet') attachSheetHandlers();
+    return;
+  }
+  state.docSavePending = null;
+  state.docDirty = false;
+
+  // FOLDER BROWSER MODE
+  const prefix = state.activeFolder ? state.activeFolder + '/' : '';
+  const subfolders = new Set();
+  const folderFiles = [];
+  for (const f of files) {
+    if (!f.path.startsWith(prefix)) continue;
+    const rest = f.path.slice(prefix.length);
+    const slash = rest.indexOf('/');
+    if (slash >= 0) subfolders.add(rest.slice(0, slash));
+    else folderFiles.push(f);
+  }
+  const crumbs = state.activeFolder ? state.activeFolder.split('/') : [];
+
+  el.innerHTML = `
+    <div class="card row-wrap" style="justify-content:space-between">
+      <div class="breadcrumbs">
+        <span class="crumb" onclick="state.activeFolder='';render()"><b>Root</b></span>
+        ${crumbs.map((c, idx) => {
+          const pathTo = crumbs.slice(0, idx + 1).join('/');
+          return `/ <span class="crumb" onclick="state.activeFolder='${esc(pathTo)}';render()">${esc(c)}</span>`;
+        }).join(' ')}
+      </div>
+      <div class="row-wrap">
+        <button class="primary" onclick="openNewDocModal()">+ New Document</button>
+        <button onclick="openUploadFileModal()">↑ Upload File</button>
+      </div>
+    </div>
+    ${Array.from(subfolders).sort().map(dir => {
+      const next = prefix + dir;
+      return `<div class="file-row" onclick="state.activeFolder='${esc(next)}';render()">
+        <div>📁 <b>${esc(dir)}/</b></div>
+        <span class="muted">Folder</span>
+      </div>`;
+    }).join('')}
+    ${folderFiles.map(f => {
+      const k = docKind(f.path);
+      const shortName = f.path.slice(prefix.length);
+      return `
+      <div class="file-row" onclick="openFileEntry('${esc(f.path)}')">
+        <div class="row">
+          <span>${k === 'image' ? '🖼️' : k === 'pdf' ? '📕' : k === 'sheet' ? '📊' : k === 'deck' ? '📽️' : k === 'md' || k === 'rdoc' ? '📝' : '📄'}</span>
+          <b>${esc(shortName)}</b>
+          ${f.is_live_doc ? `<span class="pill ok">${k.toUpperCase()}</span>` : ''}
+          <span class="mono muted">${f.total_size} B</span>
+        </div>
+        <div class="row" onclick="event.stopPropagation()">
+          <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
+          <button class="sm danger" onclick="openConfirmModal('Delete File','Delete ${esc(f.path)}?','Delete File',()=>deleteFile('${esc(f.path)}'))">Delete</button>
+        </div>
+      </div>`;
+    }).join('')}
+    ${(!subfolders.size && !folderFiles.length) ? '<div class="card muted">This folder is empty. Create a collaborative doc or drop files here to upload.</div>' : ''}
+    <div id="fileDropZone" class="drop-zone"
+      ondragover="event.preventDefault();this.classList.add('drag-over')"
+      ondragleave="this.classList.remove('drag-over')"
+      ondrop="handleFileDropUpload(event,this)">
+      Drop files here to encrypt &amp; upload into <code>${esc(state.activeFolder || '/')}</code>
+    </div>`;
+  window._currentSpaceFiles = files;
+}
+
+async function handleFileDropUpload(ev, zoneEl) {
+  ev.preventDefault();
+  zoneEl.classList.remove('drag-over');
+  const dropped = Array.from(ev.dataTransfer?.files || []);
+  if (!dropped.length) return;
+  for (const f of dropped) {
+    const fullPath = state.activeFolder ? `${state.activeFolder}/${f.name}` : f.name;
+    await uploadBytesToPath(fullPath, f.type || 'application/octet-stream', await f.arrayBuffer(), null);
+  }
+  render();
+  toast(`Uploaded ${dropped.length} encrypted file(s)`);
+}
+
+function openRenameFileModal(oldPath) {
+  openModal(`
+    <h3>Move / Rename File</h3>
+    <label class="field-label">New Path</label>
+    <input id="rfNewPath" value="${esc(oldPath)}" autofocus />
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitRenameFile('${esc(oldPath)}')">Move / Rename</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+async function submitRenameFile(oldPath) {
+  const newPath = document.getElementById('rfNewPath').value.trim().replace(/^\/+/, '');
+  if (!newPath || newPath === oldPath) return closeModal();
+  try {
+    const f = state.activeFile;
+    if (f?.is_live_doc) {
+      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(oldPath)}`);
+      await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc`, {
+        method: 'POST', body: JSON.stringify({ path: newPath, content: docData.content })
+      });
+    } else {
+      const res = await fetch(`/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(oldPath)}`, { credentials: 'same-origin' });
+      const buf = await res.arrayBuffer();
+      await uploadBytesToPath(newPath, f?.mime_type || 'application/octet-stream', buf, null);
+    }
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/files?path=${encodeURIComponent(oldPath)}`, { method: 'DELETE' });
+    closeModal();
+    state.activeFolder = dirOf(newPath);
+    state.activeFile = { ...(f || {}), path: newPath };
+    state.sheetMeta = null;
+    render();
+    toast(`Moved to ${newPath}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function openFileEntry(path) {
+  if (!(await flushPendingDocSave())) return;
+  const found = (window._currentSpaceFiles || []).find(f => f.path === path);
+  state.activeFile = found || { path, mime_type: 'application/octet-stream', total_size: 0, is_live_doc: false };
+  state.mdViewMode = 'read';
+  state.docDirty = false;
+  state.docSavePending = null;
+  state.sheetMeta = null;
+  state.textFileEditing = false;
+  state.activeSlideIdx = 0;
+  render();
+}
+
+function openNewDocModal() {
+  const folderPrefix = state.activeFolder ? state.activeFolder + '/' : '';
+  openModal(`
+    <h3>Create Collaborative Document</h3>
+    <label class="field-label">Document Type</label>
+    <select id="ndKind">
+      <option value="md">Markdown Document (.md) — supports relative images</option>
+      <option value="rdoc">Rich Document (.rdoc) — WYSIWYG formatting</option>
+      <option value="sheet">Spreadsheet (.sheet) — formulas &amp; CSV</option>
+      <option value="deck">Presentation Deck (.deck) — slides &amp; presenter</option>
+    </select>
+    <label class="field-label">Path (relative to workspace root)</label>
+    <input id="ndPath" value="${esc(folderPrefix)}notes.md" autofocus />
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitNewDoc()">Create &amp; Open</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+  document.getElementById('ndKind').onchange = (e) => {
+    const inp = document.getElementById('ndPath');
+    const cur = inp.value.replace(/\.(md|rdoc|sheet|deck)$/i, '');
+    inp.value = `${cur}.${e.target.value}`;
+  };
+}
+
+async function submitNewDoc() {
+  const kind = document.getElementById('ndKind').value;
+  let path = document.getElementById('ndPath').value.trim().replace(/^\/+/, '');
+  if (!path) return;
+  if (!path.endsWith('.' + kind)) path += '.' + kind;
+  const initMap = {
+    md: `# ${path.split('/').pop()}\n\nWrite collaboratively here.\n`,
+    rdoc: '<h2>Untitled Document</h2><p>Start writing rich formatted text here...</p>',
+    sheet: JSON.stringify([['Item', 'Qty', 'Price', 'Total', '', '', '', ''], ['Servers', '2', '45', '=B2*C2', '', '', '', ''], ['Storage', '4', '12', '=B3*C3', '', '', '', ''], ['Grand Total', '', '', '=SUM(D2:D3)', '', '', '', ''], ...Array.from({ length: 11 }, () => Array(8).fill(''))]),
+    deck: JSON.stringify([{ title: 'Project Kickoff', body: '**End-to-End Encrypted** presentation\n- Collaborative encrypted slides' }, { title: 'Next Steps', body: '1. Review milestones\n2. Ship' }]),
+  };
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc`, {
+      method: 'POST', body: JSON.stringify({ path, content: initMap[kind] })
+    });
+    closeModal();
+    state.activeFolder = dirOf(path);
+    state.activeFile = { path, mime_type: 'text/markdown', total_size: initMap[kind].length, is_live_doc: true };
+    state.mdViewMode = kind === 'md' ? 'edit' : 'read';
+    state.docDirty = false;
+    state.sheetMeta = null;
+    state.activeSlideIdx = 0;
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+
+function openUploadFileModal() {
+  openModal(`
+    <h3>Upload Encrypted File</h3>
+    <label class="field-label">Destination Folder (optional, e.g. docs/images)</label>
+    <input id="ufFolder" value="${esc(state.activeFolder)}" placeholder="(root)" />
+    <label class="field-label">Select File</label>
+    <input type="file" id="ufFile" />
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitUploadFile()">Encrypt &amp; Upload</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+
+async function submitUploadFile() {
+  const f = document.getElementById('ufFile').files[0];
+  if (!f) return toast('Choose a file first', true);
+  const folder = document.getElementById('ufFolder').value.trim().replace(/^\/+|\/+$/g, '');
+  const fullPath = folder ? `${folder}/${f.name}` : f.name;
+  try {
+    await uploadBytesToPath(fullPath, f.type || 'application/octet-stream', await f.arrayBuffer(), null);
+    closeModal();
+    state.activeFolder = folder;
+    render();
+    toast(`Uploaded ${fullPath}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function uploadBytesToPathInSpace(spaceId, path, mimeType, arrayBuf, parentVer) {
+  const bytes = new Uint8Array(arrayBuf);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return api(`/api/spaces/${encodeURIComponent(spaceId)}/files`, {
+    method: 'POST',
+    body: JSON.stringify({ path, mime_type: mimeType, content_base64: btoa(bin), parent_version_id: parentVer })
+  });
+}
+
+async function uploadBytesToPath(path, mimeType, arrayBuf, parentVer) {
+  return uploadBytesToPathInSpace(state.space, path, mimeType, arrayBuf, parentVer);
+}
+
+async function uploadImageIntoMd(inputEl) {
+  const f = inputEl.files[0];
+  if (!f || !state.activeFile) return;
+  const folder = dirOf(state.activeFile.path);
+  const fullPath = folder ? `${folder}/${f.name}` : f.name;
+  try {
+    await uploadBytesToPath(fullPath, f.type || 'image/png', await f.arrayBuffer(), null);
+    const ed = document.getElementById('liveMdEditor');
+    const snippet = `\n![${f.name}](${f.name})\n`;
+    const pos = ed.selectionStart ?? ed.value.length;
+    ed.value = ed.value.slice(0, pos) + snippet + ed.value.slice(pos);
+    markDocDirty();
+    document.getElementById('liveMdPreview').innerHTML = renderMarkdown(ed.value, state.activeFile.path);
+    toast(`Uploaded ${fullPath} & inserted image`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function savePlainTextFile(path, parentVer, mimeType) {
+  const text = document.getElementById('plainTextEd').value;
+  try {
+    await uploadBytesToPath(path, mimeType || 'text/plain', new TextEncoder().encode(text).buffer, parentVer);
+    clearDocDirty();
+    state.textFileEditing = false;
+    render();
+    toast('Saved new encrypted version');
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveLiveDocText(content) {
+  if (!state.activeFile) return;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc/save`, {
+      method: 'POST', body: JSON.stringify({ path: state.activeFile.path, content })
+    });
+    clearDocDirty();
+    toast('Document saved');
+  } catch (e) { toast(e.message, true); }
+}
+function addSlide() {
+  state.deckData.push({ title: `Slide ${state.deckData.length + 1}`, body: '' });
+  state.activeSlideIdx = state.deckData.length - 1;
+  saveLiveDocText(JSON.stringify(state.deckData)).then(render);
+}
+function updateSlideStage() {
+  const s = state.deckData[state.activeSlideIdx];
+  const stage = document.getElementById('slideStage');
+  if (stage && s) stage.innerHTML = `<h1 style="margin:0 0 12px">${esc(s.title)}</h1><div style="font-size:16px">${renderMarkdown(s.body, state.activeFile?.path || '')}</div>`;
+}
+function openPresenter() {
+  const ov = document.getElementById('presenterOverlay');
+  ov.style.display = 'flex';
+  const draw = () => {
+    const s = state.deckData[state.activeSlideIdx];
+    ov.innerHTML = `
+      <div class="row" style="justify-content:space-between;margin-bottom:24px">
+        <span class="mono muted">Slide ${state.activeSlideIdx + 1} / ${state.deckData.length}</span>
+        <div class="row">
+          <button onclick="state.activeSlideIdx=Math.max(0,state.activeSlideIdx-1);window._drawPresenter()">← Prev</button>
+          <button onclick="state.activeSlideIdx=Math.min(state.deckData.length-1,state.activeSlideIdx+1);window._drawPresenter()">Next →</button>
+          <button class="danger" onclick="document.getElementById('presenterOverlay').style.display='none'">Exit (Esc)</button>
+        </div>
+      </div>
+      <div style="flex:1;display:flex;flex-direction:column;justify-content:center;max-width:960px;margin:0 auto;width:100%">
+        <h1 style="font-size:48px;margin:0 0 20px">${esc(s.title)}</h1>
+        <div style="font-size:24px;line-height:1.6">${renderMarkdown(s.body, state.activeFile?.path || '')}</div>
+      </div>`;
+  };
+  window._drawPresenter = draw;
+  draw();
+}
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && state.tab === 'files' && state.activeFile) {
+    e.preventDefault();
+    const k = docKind(state.activeFile.path);
+    if (k === 'md') saveLiveDocText(document.getElementById('liveMdEditor').value);
+    else if (k === 'rdoc') saveLiveDocText(sanitizeRichHtml(document.getElementById('richEd').innerHTML));
+    else if (k === 'sheet') saveLiveDocText(serializeSheetPayload());
+    else if (k === 'deck') saveLiveDocText(JSON.stringify(state.deckData));
+    return;
+  }
+  const ov = document.getElementById('presenterOverlay');
+  if (ov && ov.style.display === 'flex') {
+    if (e.key === 'Escape') ov.style.display = 'none';
+    else if (e.key === 'ArrowRight') { state.activeSlideIdx = Math.min(state.deckData.length - 1, state.activeSlideIdx + 1); window._drawPresenter?.(); }
+    else if (e.key === 'ArrowLeft') { state.activeSlideIdx = Math.max(0, state.activeSlideIdx - 1); window._drawPresenter?.(); }
+  } else if (e.key === 'Escape' && document.getElementById('modalBackdrop').style.display === 'flex') {
+    closeModal();
+  }
+});
+async function deleteFile(path) {
+  await api(`/api/spaces/${encodeURIComponent(state.space)}/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+  if (state.activeFile?.path === path) state.activeFile = null;
+  render(); toast(`Deleted ${path}`);
+}
+
+function renderDiffHtml(diffText) {
+  return String(diffText || '').split('\n').map(line => {
+    if (line.startsWith('+') && !line.startsWith('+++')) return `<span class="diff-add">${esc(line)}</span>`;
+    if (line.startsWith('-') && !line.startsWith('---')) return `<span class="diff-del">${esc(line)}</span>`;
+    if (line.startsWith('@@')) return `<span class="diff-hunk">${esc(line)}</span>`;
+    return esc(line);
+  }).join('\n');
+}
+
+function gitCloneUrlFor(repoName) {
+  const proto = window.location.protocol, host = window.location.host, tok = state.me?.git_token || '';
+  return `${proto}//encollab:${tok}@${host}/git/${state.space}/${repoName}.git`;
+}
+
+function openCloneRepoModal(repoName) {
+  const url = gitCloneUrlFor(repoName);
+  const cmd = `git clone ${url}`;
+  openModal(`
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <h3 style="margin:0">Clone ${esc(repoName)}</h3>
+      <button class="sm" onclick="closeModal()">✕</button>
+    </div>
+    <label class="field-label">Clone URL</label>
+    <div class="row">
+      <input id="cloneUrlIn" class="mono" value="${esc(url)}" readonly onclick="this.select()" />
+      <button class="sm primary" onclick="navigator.clipboard?.writeText(document.getElementById('cloneUrlIn').value);toast('Copied clone URL')">Copy</button>
+    </div>
+    <label class="field-label">Clone Command</label>
+    <div class="row">
+      <input id="cloneCmdIn" class="mono" value="${esc(cmd)}" readonly onclick="this.select()" />
+      <button class="sm" onclick="navigator.clipboard?.writeText(document.getElementById('cloneCmdIn').value);toast('Copied git clone command')">Copy</button>
+    </div>
+    <div class="pii-banner" style="margin-top:12px;margin-bottom:0">
+      <b>Recommended repo config:</b><br/>
+      <code class="mono">git config user.name "anon" &amp;&amp; git config user.email "${esc(state.me.user_id.slice(0, 14))}@encollab.invalid"</code>
+    </div>`);
+}
+
+function renderCommitRowHtml(c) {
+  const spHref = state.space === state.me.user_id ? 'me' : state.space;
+  const href = `#/${spHref}/git/${encodeURIComponent(state.activeRepo || '')}/commit/${encodeURIComponent(c.oid)}`;
+  return `
+    <div class="msg-item" style="margin-bottom:6px;cursor:pointer" onclick="if(!event.target.closest('a')){state.activeCommitOid='${esc(c.oid)}';state.activePrId=null;state.activeBlobPath=null;render();}">
+      <div class="row" style="justify-content:space-between">
+        <a href="${esc(href)}" data-nav="${esc(href)}" style="color:inherit;text-decoration:none;flex:1;min-width:0"><b>${esc(c.subject)}</b></a>
+        <a class="mono" style="color:var(--accent-hi)" href="${esc(href)}" data-nav="${esc(href)}">${esc(c.oid.slice(0, 10))}</a>
+      </div>
+      <div class="mono muted">${esc(c.author)} · ${esc(c.date)}</div>
+    </div>`;
+}
+
+function formatCommitDetailHtml(oid, rawShowText) {
+  const txt = String(rawShowText || '');
+  const diffIdx = txt.indexOf('\ndiff --git ');
+  const headerPart = diffIdx >= 0 ? txt.slice(0, diffIdx) : txt;
+  const patchPart = diffIdx >= 0 ? txt.slice(diffIdx + 1) : '';
+  return `
+    <div class="card">
+      <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+        <div class="row">
+          <button class="sm" onclick="state.activeCommitOid=null;state.activePrId=null;render()">← Back to Commits</button>
+          <b>Commit</b>
+          <span class="pill ok mono">${esc(oid.slice(0, 12))}</span>
+        </div>
+        <button class="sm" onclick="navigator.clipboard?.writeText('${esc(oid)}');toast('Copied commit OID')">Copy Full Hash</button>
+      </div>
+      <div id="commitPrsBox" style="margin-bottom:8px"></div>
+      <div class="code-view" style="max-height:240px;margin-bottom:10px;white-space:pre-wrap">${esc(headerPart.trim())}</div>
+      ${patchPart ? `<div class="code-view" style="max-height:65vh">${renderDiffHtml(patchPart)}</div>` : '<div class="muted">No file diff in this commit.</div>'}
+    </div>`;
+}
+
+async function loadCommitPrBadges(spaceId, repoName, oid) {
+  const box = document.getElementById('commitPrsBox');
+  if (!box) return;
+  try {
+    const prs = await api(`/api/spaces/${encodeURIComponent(spaceId)}/git/${encodeURIComponent(repoName)}/commit_prs?oid=${encodeURIComponent(oid)}`);
+    const curBox = document.getElementById('commitPrsBox');
+    if (!curBox || state.activeCommitOid !== oid || state.activeRepo !== repoName) return;
+    if (!prs || !prs.length) {
+      curBox.innerHTML = '';
+      return;
+    }
+    const spHref = spaceId === state.me.user_id ? 'me' : spaceId;
+    curBox.innerHTML = `
+      <div class="row-wrap" style="padding:6px 8px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px">
+        <span class="muted" style="font-size:12px">Pull Request(s):</span>
+        ${prs.map(pr => {
+          const href = `#/${spHref}/pr/${encodeURIComponent(pr.pr_key)}`;
+          const cls = pr.state === 'merged' ? 'ok' : (pr.state === 'open' ? 'warn' : 'danger');
+          return `<a class="ref-pill" href="${esc(href)}" data-nav="${esc(href)}">#${esc(pr.pr_key)} · ${esc(pr.title)} <span class="pill ${cls}" style="margin-left:4px">${esc(pr.state.toUpperCase())}</span></a>`;
+        }).join('')}
+      </div>`;
+  } catch (_) {}
+}
+
+async function loadMoreGitCommits(repoName, branch) {
+  const gc = state.gitCommits;
+  if (!gc || gc.loading || !gc.hasMore) return;
+  gc.loading = true;
+  const statusEl = document.getElementById('commitLoadStatus');
+  if (statusEl) statusEl.textContent = 'Loading older commits...';
+  try {
+    const refParam = branch && branch !== 'HEAD' ? `ref=${encodeURIComponent(branch)}&` : '';
+    const page = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(repoName)}/commits?${refParam}offset=${gc.items.length}&limit=20`);
+    gc.items.push(...page.commits);
+    gc.total = page.total;
+    gc.hasMore = page.has_more;
+    const rowsEl = document.getElementById('commitListRows');
+    if (rowsEl) rowsEl.insertAdjacentHTML('beforeend', page.commits.map(renderCommitRowHtml).join(''));
+    if (statusEl) {
+      statusEl.innerHTML = gc.hasMore
+        ? `Showing ${gc.items.length} of ${gc.total} commits · <button class="sm" onclick="loadMoreGitCommits('${esc(repoName)}','${esc(branch)}')">Load 20 more</button>`
+        : `Showing all ${gc.items.length} commit(s)`;
+    }
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    gc.loading = false;
+  }
+}
+
+async function renderGit(el) {
+  if (!state.space.startsWith('t1')) {
+    el.innerHTML = `<div class="card">Select or create a <b>Team</b> in the sidebar (under <b>Contacts &amp; Teams</b>) to host encrypted Git repositories.</div>`;
+    return;
+  }
+  const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
+
+  // FOCUSED REPOSITORY BROWSER (completely separate from the repository list)
+  if (state.activeRepo) {
+    const repoEnc = encodeURIComponent(state.activeRepo);
+    const [branches, prs] = await Promise.all([
+      api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/branches`),
+      api(`/api/spaces/${encodeURIComponent(state.space)}/prs?repo=${repoEnc}`),
+    ]);
+    if (!state.activeGitBranch || (branches.length && !branches.some(b => b.name === state.activeGitBranch))) {
+      state.activeGitBranch = (branches.find(b => b.is_head) || branches[0])?.name || 'HEAD';
+    }
+    const refParam = state.activeGitBranch && state.activeGitBranch !== 'HEAD'
+      ? `ref=${encodeURIComponent(state.activeGitBranch)}`
+      : '';
+    const treePath = state.activeRepoPath || '';
+    const openPrCount = prs.filter(p => p.state === 'open').length;
+
+    let mainHtml = '';
+    if (state.activeRepoView === 'prs') {
+      if (state.activePrId) {
+        const detail = await api(`/api/spaces/${encodeURIComponent(state.space)}/prs/${encodeURIComponent(state.activePrId)}`);
+        const pr = detail.pr;
+        const revHtml = detail.reviews.map(r => {
+          const pillCls = r.verdict === 'approved' ? 'ok' : (r.verdict === 'changes_requested' ? 'danger' : '');
+          const vLabel = r.verdict === 'approved' ? 'Approved' : (r.verdict === 'changes_requested' ? 'Changes requested' : 'Commented');
+          return `
+            <div class="msg-item" style="margin-bottom:6px">
+              <div class="row" style="justify-content:space-between">
+                <span><b>${esc(resolveName(r.reviewer_id))}</b> <span class="pill ${pillCls}">${vLabel}</span></span>
+                <span class="mono muted">${new Date(r.timestamp_ms).toLocaleString()}</span>
+              </div>
+              ${r.body_md ? `<div style="margin-top:4px">${renderMarkdown(r.body_md, '')}</div>` : ''}
+            </div>`;
+        }).join('');
+        const stateCls = pr.state === 'merged' ? 'ok' : (pr.state === 'open' ? 'warn' : 'danger');
+        mainHtml = `
+          <div class="card">
+            <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
+              <div class="row">
+                <button class="sm" onclick="state.activePrId=null;render()">← All Pull Requests</button>
+                <span class="mono" style="color:var(--accent-hi)">#${esc(pr.pr_key)}</span>
+                <b style="font-size:15px">${esc(pr.title)}</b>
+                <span class="pill ${stateCls}">${esc(pr.state.toUpperCase())}</span>
+              </div>
+              <div class="row">
+                ${pr.state === 'open' ? `
+                  <button class="sm primary" onclick="mergePr('${esc(pr.pr_id)}')">Merge Pull Request</button>
+                  <button class="sm danger" onclick="closePr('${esc(pr.pr_id)}')">Close PR</button>
+                ` : ''}
+              </div>
+            </div>
+            <div class="muted mono" style="margin-bottom:8px">
+              Author: ${esc(resolveName(pr.author_id))} · <code>${esc(pr.source_branch)}</code> → <code>${esc(pr.target_branch)}</code> · Approvals: <b>${pr.approvals_count}</b>
+              ${pr.merged_commit_oid ? ` · Merged commit: <code>${esc(pr.merged_commit_oid.slice(0, 12))}</code>` : ''}
+            </div>
+            ${pr.description_md ? `<div class="msg-item" style="margin-bottom:10px">${renderMarkdown(pr.description_md, '')}</div>` : ''}
+            <h4>Reviews &amp; Approvals (${detail.reviews.length})</h4>
+            ${revHtml || '<div class="muted" style="margin-bottom:8px">No reviews yet.</div>'}
+            <div style="margin-top:10px">
+              <textarea id="prRevBody" rows="2" placeholder="Leave a review comment (supports #ENG-1 / #PR-1)..."></textarea>
+              <div class="row-wrap" style="margin-top:6px">
+                <button class="sm primary" onclick="submitPrReview('${esc(pr.pr_id)}','approved')">✓ Approve</button>
+                <button class="sm danger" onclick="submitPrReview('${esc(pr.pr_id)}','changes_requested')">✕ Request Changes</button>
+                <button class="sm" onclick="submitPrReview('${esc(pr.pr_id)}','commented')">Comment</button>
+              </div>
+            </div>
+            ${detail.compare ? `
+              <h4 style="margin-top:14px">Commits Ahead (${detail.compare.commits_ahead.length}) &amp; Diff</h4>
+              ${detail.compare.commits_ahead.map(c => `<div class="mono muted" style="margin-bottom:3px">${esc(c.oid.slice(0, 10))} — ${renderMarkdown(c.subject, '')}</div>`).join('')}
+              <div class="code-view" style="margin-top:8px">${renderDiffHtml(detail.compare.diff || '(No diff between branches)')}</div>
+            ` : ''}
+          </div>`;
+      } else {
+        mainHtml = `
+          <div class="card row" style="justify-content:space-between">
+            <b>Pull Requests — ${esc(state.activeRepo)}</b>
+            <button class="sm primary" onclick="openCreatePrModal()">+ New Pull Request</button>
+          </div>
+          ${prs.map(p => {
+            const stCls = p.state === 'merged' ? 'ok' : (p.state === 'open' ? 'warn' : 'danger');
+            return `
+              <div class="file-row" onclick="state.activePrId='${esc(p.pr_key)}';render()">
+                <div>
+                  <span class="mono" style="color:var(--accent-hi)">#${esc(p.pr_key)}</span>
+                  <b>${esc(p.title)}</b>
+                  <span class="pill ${stCls}">${esc(p.state.toUpperCase())}</span>
+                  <span class="pill ok">✓ ${p.approvals_count}</span>
+                  <div class="mono muted" style="margin-top:3px">${esc(p.source_branch)} → ${esc(p.target_branch)} · by ${esc(resolveName(p.author_id))}</div>
+                </div>
+                <button class="sm">Open</button>
+              </div>`;
+          }).join('') || '<div class="card muted">No pull requests yet. Create one between two branches!</div>'}`;
+      }
+    } else if (state.activeRepoView === 'branches') {
+      mainHtml = `
+        <div class="card row" style="justify-content:space-between">
+          <b>Branches (${branches.length})</b>
+          <button class="sm primary" onclick="openCreateBranchModal()">+ New Branch</button>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th>Branch</th><th>Last Commit</th><th>OID</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${branches.map(b => `
+                <tr>
+                  <td><b>${esc(b.name)}</b> ${b.is_head ? '<span class="pill ok">HEAD</span>' : ''}</td>
+                  <td>${renderMarkdown(b.last_subject, '')}</td>
+                  <td class="mono muted">${esc(b.oid.slice(0, 10))}</td>
+                  <td>
+                    <button class="sm" onclick="state.activeGitBranch='${esc(b.name)}';state.activeRepoView='tree';state.activeRepoPath='';state.activeBlobPath=null;render()">Browse</button>
+                    <button class="sm primary" onclick="openCreatePrModal('${esc(b.name)}')">Open PR</button>
+                  </td>
+                </tr>`).join('') || '<tr><td colspan="4" class="muted">No branches pushed yet.</td></tr>'}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (state.activeRepoView === 'commits') {
+      if (state.activeCommitOid) {
+        const diff = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/diff?oid=${encodeURIComponent(state.activeCommitOid)}`);
+        mainHtml = formatCommitDetailHtml(state.activeCommitOid, diff);
+      } else {
+        const cQs = [refParam, 'offset=0', 'limit=20'].filter(Boolean).join('&');
+        const page = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/commits?${cQs}`);
+        state.gitCommits = {
+          key: `${state.space}:${state.activeRepo}:${state.activeGitBranch}`,
+          items: page.commits || [],
+          total: page.total || 0,
+          hasMore: !!page.has_more,
+          loading: false,
+        };
+        mainHtml = `
+          <div class="card">
+            <div id="commitListRows">
+              ${state.gitCommits.items.map(renderCommitRowHtml).join('') || '<div class="muted">No commits on this branch yet.</div>'}
+            </div>
+            <div id="commitLoadStatus" class="muted" style="font-size:12px;text-align:center;margin-top:8px">
+              ${state.gitCommits.hasMore
+                ? `Showing ${state.gitCommits.items.length} of ${state.gitCommits.total} commits · <button class="sm" onclick="loadMoreGitCommits('${esc(state.activeRepo)}','${esc(state.activeGitBranch)}')">Load 20 more</button>`
+                : (state.gitCommits.items.length ? `Showing all ${state.gitCommits.items.length} commit(s)` : '')}
+            </div>
+            <div id="commitScrollSentinel" style="height:4px"></div>
+          </div>`;
+      }
+    } else if (state.activeBlobPath) {
+      const bQs = [refParam, `path=${encodeURIComponent(state.activeBlobPath)}`].filter(Boolean).join('&');
+      const blob = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/blob?${bQs}`);
+      const isMd = /\.(md|markdown)$/i.test(state.activeBlobPath);
+      mainHtml = `
+        <div class="card">
+          <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+            <div class="row">
+              <button class="sm" onclick="state.activeBlobPath=null;state.gitBlobRaw=false;render()">← Back to ${esc(treePath || 'root')}</button>
+              <span class="mono"><b>${esc(state.activeBlobPath)}</b></span>
+            </div>
+            ${isMd ? `<button class="sm" onclick="state.gitBlobRaw=!state.gitBlobRaw;render()">${state.gitBlobRaw ? 'Rendered Markdown' : 'View Raw'}</button>` : ''}
+          </div>
+          ${(isMd && !state.gitBlobRaw)
+            ? `<div class="md-preview" style="max-height:none">${renderMarkdown(blob, '')}</div>`
+            : `<div class="code-view" style="max-height:70vh">${esc(blob)}</div>`}
+        </div>`;
+    } else {
+      const treeQs = [refParam, treePath ? `path=${encodeURIComponent(treePath)}` : ''].filter(Boolean).join('&');
+      const tree = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/tree` + (treeQs ? `?${treeQs}` : ''));
+      let readmeHtml = '';
+      if (!treePath) {
+        const readmeEntry =
+          tree.find(t => t.kind === 'blob' && /^readme\.md$/i.test(t.name)) ||
+          tree.find(t => t.kind === 'blob' && /^readme\.txt$/i.test(t.name));
+        if (readmeEntry) {
+          const rQs = [refParam, `path=${encodeURIComponent(readmeEntry.name)}`].filter(Boolean).join('&');
+          const readmeTxt = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/blob?${rQs}`).catch(() => '');
+          if (readmeTxt) {
+            const isMd = /\.md$/i.test(readmeEntry.name);
+            readmeHtml = `
+              <div class="card">
+                <div class="row" style="justify-content:space-between;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border)">
+                  <b>📖 ${esc(readmeEntry.name)}</b>
+                  <button class="sm" onclick="state.activeBlobPath='${esc(readmeEntry.name)}';state.gitBlobRaw=false;render()">Open File</button>
+                </div>
+                ${isMd
+                  ? `<div class="md-preview" style="min-height:auto;max-height:none">${renderMarkdown(readmeTxt, '')}</div>`
+                  : `<div class="code-view" style="white-space:pre-wrap;max-height:none">${esc(readmeTxt)}</div>`}
+              </div>`;
+          }
+        }
+      }
+      const parentPath = treePath.includes('/') ? treePath.slice(0, treePath.lastIndexOf('/')) : '';
+      mainHtml = `
+        <div class="card">
+          ${treePath ? `<div class="msg-item row" style="margin-bottom:4px;cursor:pointer" onclick="state.activeRepoPath='${esc(parentPath)}';state.activeBlobPath=null;render()"><span class="mono">⬆️ ..</span></div>` : ''}
+          ${tree.map(t => {
+            const fullPath = treePath ? `${treePath}/${t.name}` : t.name;
+            return t.kind === 'tree'
+              ? `<div class="msg-item row" style="justify-content:space-between;margin-bottom:4px;cursor:pointer" onclick="state.activeRepoPath='${esc(fullPath)}';state.activeBlobPath=null;render()"><span class="mono">📁 ${esc(t.name)}/</span><button class="sm">Open</button></div>`
+              : `<div class="msg-item row" style="justify-content:space-between;margin-bottom:4px;cursor:pointer" onclick="state.activeBlobPath='${esc(fullPath)}';state.gitBlobRaw=false;state.activeCommitOid=null;render()"><span class="mono">📄 ${esc(t.name)}</span><button class="sm">View</button></div>`;
+          }).join('') || '<div class="muted">Empty repository tree (push a commit to populate).</div>'}
+        </div>
+        ${readmeHtml}`;
+    }
+
+    window._activeRepoBranches = branches;
+    el.innerHTML = `
+      <div class="card file-topbar">
+        <div class="row-wrap">
+          <button class="sm" onclick="state.activeRepo=null;state.activeRepoPath='';state.activeCommitOid=null;state.activeBlobPath=null;state.activePrId=null;render()">← Back to Repositories</button>
+          <b>${esc(state.activeRepo)}</b>
+          ${branches.length ? `
+            <select style="width:auto;min-width:130px;padding:3px 8px;font-size:12px" onchange="state.activeGitBranch=this.value;state.activeBlobPath=null;state.activeCommitOid=null;render()">
+              ${branches.map(b => `<option value="${esc(b.name)}" ${b.name === state.activeGitBranch ? 'selected' : ''}>⎇ ${esc(b.name)}</option>`).join('')}
+            </select>` : ''}
+          ${treePath ? `<span class="mono muted">/ ${esc(treePath)}</span>` : ''}
+        </div>
+        <div class="row-wrap">
+          <button class="sm" onclick="openCloneRepoModal('${esc(state.activeRepo)}')">📋 Clone</button>
+          <button class="sm ${state.activeRepoView === 'tree' ? 'primary' : ''}" onclick="state.activeRepoView='tree';state.activeBlobPath=null;state.activeCommitOid=null;state.activePrId=null;render()">Files</button>
+          <button class="sm ${state.activeRepoView === 'commits' ? 'primary' : ''}" onclick="state.activeRepoView='commits';state.activeCommitOid=null;state.activeBlobPath=null;state.activePrId=null;render()">Commits</button>
+          <button class="sm ${state.activeRepoView === 'branches' ? 'primary' : ''}" onclick="state.activeRepoView='branches';state.activePrId=null;render()">Branches (${branches.length})</button>
+          <button class="sm ${state.activeRepoView === 'prs' ? 'primary' : ''}" onclick="state.activeRepoView='prs';state.activePrId=null;render()">Pull Requests (${openPrCount})</button>
+        </div>
+      </div>
+      ${mainHtml}`;
+
+    if (state.activeRepoView === 'commits' && state.activeCommitOid) {
+      loadCommitPrBadges(state.space, state.activeRepo, state.activeCommitOid);
+    }
+    if (state.activeRepoView === 'commits' && !state.activeCommitOid && state.gitCommits?.hasMore) {
+      const sentinel = document.getElementById('commitScrollSentinel');
+      const rootEl = document.getElementById('content');
+      if (sentinel && rootEl) {
+        const repoSnap = state.activeRepo, branchSnap = state.activeGitBranch;
+        if (window._commitIo) window._commitIo.disconnect();
+        window._commitIo = new IntersectionObserver((entries) => {
+          if (entries.some(e => e.isIntersecting)) loadMoreGitCommits(repoSnap, branchSnap);
+        }, { root: rootEl, rootMargin: '160px' });
+        window._commitIo.observe(sentinel);
+        rootEl.onscroll = () => {
+          if (state.tab === 'git' && state.activeRepo === repoSnap && state.activeRepoView === 'commits' && !state.activeCommitOid && state.gitCommits?.hasMore) {
+            if (rootEl.scrollTop + rootEl.clientHeight >= rootEl.scrollHeight - 160) {
+              loadMoreGitCommits(repoSnap, branchSnap);
+            }
+          }
+        };
+      }
+    } else {
+      const rootEl = document.getElementById('content');
+      if (rootEl) rootEl.onscroll = null;
+    }
+    return;
+  }
+
+  // REPOSITORY LIST VIEW
+  el.innerHTML = `
+    <div class="pii-banner">
+      <b>Privacy Warning (Git PII):</b> Git embeds <code>user.name</code> and <code>user.email</code> in every commit object. Set pseudonymous repo-local config before committing:<br/>
+      <code class="mono">git config user.name "anon" &amp;&amp; git config user.email "${esc(state.me.user_id.slice(0, 14))}@encollab.invalid"</code>
+      <div style="margin-top:6px"><a href="/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a></div>
+    </div>
+    <div class="card row"><button class="primary" onclick="openCreateRepoModal()">+ Create Encrypted Git Repo</button></div>
+    ${repos.map(r => `
+      <div class="card row" style="justify-content:space-between">
+        <div>
+          <b>${esc(r.repo_name)}</b>${r.description ? ` — <span class="muted">${esc(r.description)}</span>` : ''}
+        </div>
+        <div class="row">
+          <button class="sm" onclick="openCloneRepoModal('${esc(r.repo_name)}')">Clone</button>
+          <button class="sm primary" onclick="state.activeRepo='${esc(r.repo_name)}';state.activeGitBranch='';state.activeRepoView='tree';state.activeRepoPath='';state.activeCommitOid=null;state.activeBlobPath=null;state.gitBlobRaw=false;state.activePrId=null;render()">Browse</button>
+        </div>
+      </div>`).join('') || '<div class="card muted">No repositories yet.</div>'}`;
+}
+
+function openCreateBranchModal() {
+  const branches = window._activeRepoBranches || [];
+  openModal(`
+    <h3>Create Branch in ${esc(state.activeRepo)}</h3>
+    <label class="field-label">New Branch Name</label><input id="nbName" placeholder="feature/auth" autofocus />
+    <label class="field-label">Branch From</label>
+    <select id="nbFrom">
+      ${branches.map(b => `<option value="${esc(b.name)}" ${b.name === state.activeGitBranch ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
+    </select>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitCreateBranch()">Create Branch</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+}
+async function submitCreateBranch() {
+  const name = document.getElementById('nbName').value.trim();
+  const from_ref = document.getElementById('nbFrom').value;
+  if (!name) return;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(state.activeRepo)}/branches`, {
+      method: 'POST', body: JSON.stringify({ name, from_ref })
+    });
+    closeModal(); state.activeGitBranch = name; render(); toast(`Created branch ${name}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function prefillPrFromLatestCommit(branch, force = false) {
+  const titleEl = document.getElementById('prTitle');
+  const descEl = document.getElementById('prDesc');
+  if (!titleEl || !descEl || !branch) return;
+  try {
+    const page = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(state.activeRepo)}/commits?ref=${encodeURIComponent(branch)}&offset=0&limit=1`);
+    const latest = page.commits?.[0];
+    if (!latest) return;
+    if (force || titleEl.dataset.autoFilled !== '0') {
+      titleEl.value = latest.subject || '';
+      titleEl.dataset.autoFilled = '1';
+    }
+    if (force || descEl.dataset.autoFilled !== '0') {
+      descEl.value = (latest.body || '').trim();
+      descEl.dataset.autoFilled = '1';
+    }
+  } catch (_) {}
+}
+
+function openCreatePrModal(defaultSource = '') {
+  const branches = window._activeRepoBranches || [];
+  const srcDef = defaultSource || state.activeGitBranch || branches[0]?.name || 'main';
+  const dstDef = (branches.find(b => b.is_head) || branches[0])?.name || 'main';
+  openModal(`
+    <h3>Open Pull Request — ${esc(state.activeRepo)}</h3>
+    <div class="split">
+      <div><label class="field-label">Source Branch</label>
+        <select id="prSrc" onchange="prefillPrFromLatestCommit(this.value, false)">${branches.map(b => `<option value="${esc(b.name)}" ${b.name === srcDef ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>
+      </div>
+      <div><label class="field-label">Target Branch</label>
+        <select id="prDst">${branches.map(b => `<option value="${esc(b.name)}" ${b.name === dstDef ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>
+      </div>
+    </div>
+    <label class="field-label">Title</label><input id="prTitle" placeholder="Implement feature X (#ENG-1)" autofocus />
+    <label class="field-label">Description (type # for Issues/PRs)</label><textarea id="prDesc" rows="4" placeholder="Fixes #..."></textarea>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitCreatePr()">Create Pull Request</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+  document.getElementById('prTitle')?.addEventListener('input', e => { e.target.dataset.autoFilled = '0'; });
+  document.getElementById('prDesc')?.addEventListener('input', e => { e.target.dataset.autoFilled = '0'; });
+  prefillPrFromLatestCommit(srcDef, true);
+}
+async function submitCreatePr() {
+  const title = document.getElementById('prTitle').value.trim();
+  if (!title) return;
+  try {
+    const res = await api(`/api/spaces/${encodeURIComponent(state.space)}/prs`, {
+      method: 'POST',
+      body: JSON.stringify({
+        repo_name: state.activeRepo,
+        title,
+        description_md: document.getElementById('prDesc').value,
+        source_branch: document.getElementById('prSrc').value,
+        target_branch: document.getElementById('prDst').value,
+      })
+    });
+    closeModal();
+    await refreshAllRefs();
+    state.activeRepoView = 'prs';
+    state.activePrId = res.pr_key;
+    render();
+    toast(`Opened #${res.pr_key}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function submitPrReview(prId, verdict) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/prs/${encodeURIComponent(prId)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ verdict, body_md: document.getElementById('prRevBody')?.value || '' })
+    });
+    render();
+    toast(`Submitted review (${verdict})`);
+  } catch (e) { toast(e.message, true); }
+}
+async function mergePr(prId) {
+  try {
+    const res = await api(`/api/spaces/${encodeURIComponent(state.space)}/prs/${encodeURIComponent(prId)}/merge`, { method: 'POST', body: '{}' });
+    await refreshAllRefs();
+    render();
+    toast(`Merged into target branch (${res.merged_commit_oid.slice(0, 10)})`);
+  } catch (e) { toast('Merge failed: ' + e.message, true); }
+}
+async function closePr(prId) {
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/prs/${encodeURIComponent(prId)}/close`, { method: 'POST', body: '{}' });
+    await refreshAllRefs();
+    render();
+    toast('Pull request closed');
+  } catch (e) { toast(e.message, true); }
+}
+function openCreateRepoModal() {
+  openModal(`
+    <h3>Create Encrypted Git Repository</h3>
+    <label class="field-label">Repository Name</label><input id="nrName" placeholder="backend" autofocus />
+    <label class="field-label">Description</label><input id="nrDesc" placeholder="Encrypted team repository" />
+    <div class="row" style="margin-top:14px">
+      <button class="primary" onclick="submitCreateRepo()">Create Repository</button>
+      <button onclick="closeModal()">Cancel</button>
+    </div>`);
+  document.getElementById('nrName').addEventListener('keydown', e => { if (e.key === 'Enter') submitCreateRepo(); });
+}
+async function submitCreateRepo() {
+  const name = document.getElementById('nrName').value.trim();
+  if (!name) return;
+  try {
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`, {
+      method: 'POST', body: JSON.stringify({ repo_name: name, description: document.getElementById('nrDesc').value.trim() })
+    });
+    closeModal(); render(); toast(`Created repo ${name}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// ============================================================================
+// 6. CONTACTS, TEAMS, SECURITY & OWNER ADMIN
+// ============================================================================
+
+async function renderContacts(el) {
+  let teamMembersHtml = '';
+  let teamSettingsHtml = '';
+  if (state.space.startsWith('t1')) {
+    const [tm, ws] = await Promise.all([
+      api(`/api/teams/${encodeURIComponent(state.space)}/members`),
+      api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`).catch(() => null),
+    ]);
+    const contactOpts = state.contacts
+      .filter(c => c.user_id !== state.me.user_id && !tm.members.some(m => m.user_id === c.user_id))
+      .map(c => `<option value="${esc(c.user_id)}">${esc(c.display_name)} (${esc(c.user_id.slice(0, 12))}...)</option>`)
+      .join('');
+    teamMembersHtml = `
+      <div class="card">
+        <h4>Team Members — ${esc(spaceLabel(state.space))} <span class="pill ok">PTK Epoch ${tm.current_epoch}</span></h4>
+        <table>
+          <thead><tr><th>Member</th><th>UserID</th><th>Role</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${tm.members.map(m => `
+              <tr>
+                <td>${esc(resolveName(m.user_id))}</td>
+                <td class="mono">${esc(m.user_id)}</td>
+                <td>
+                  ${m.user_id !== state.me.user_id ? `
+                    <select style="width:120px;padding:3px 6px;font-size:12px" onchange="changeMemberRole('${esc(m.user_id)}',this.value)">
+                      ${['view_only', 'write', 'admin'].map(r => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${r}</option>`).join('')}
+                    </select>` : `<span class="tag">${esc(m.role)}</span>`}
+                </td>
+                <td>${m.user_id !== state.me.user_id ? `<button class="sm danger" onclick="openConfirmModal('Remove Member','Remove ${esc(m.user_id)} and rotate team PTK?','Remove & Rotate Key',()=>removeMemberById('${esc(m.user_id)}'))">Remove &amp; Rotate Key</button>` : '<span class="muted">(you)</span>'}</td>
+              </tr>`).join('')}
+          </tbody>
+        </table>
+        <div class="row-wrap" style="margin-top:10px">
+          ${contactOpts ? `<select style="width:220px" onchange="if(this.value) document.getElementById('mUid').value=this.value"><option value="">Pick from contacts...</option>${contactOpts}</select>` : ''}
+          <input id="mUid" style="flex:1;min-width:220px" placeholder="Member UserID (u1...)" />
+          <select id="mRole" style="width:130px"><option value="write">write</option><option value="view_only">view_only</option><option value="admin">admin</option></select>
+          <button class="primary" onclick="addMember()">Add Member</button>
+        </div>
+      </div>`;
+    if (ws) {
+      teamSettingsHtml = `
+        <div class="card">
+          <h4>Team Settings (Encrypted Metadata)</h4>
+          <div class="split">
+            <div><label class="field-label">Team Name</label><input id="wsName" value="${esc(ws.name)}" /></div>
+            <div><label class="field-label">Issue Prefix</label><input id="wsPrefix" value="${esc(ws.issue_prefix)}" /></div>
+          </div>
+          <label class="field-label">Description</label><input id="wsDesc" value="${esc(ws.description)}" />
+          <label class="field-label">Kanban Columns (comma-separated)</label><input id="wsCols" value="${esc((ws.kanban_columns || []).join(', '))}" />
+          <button class="sm primary" style="margin-top:10px" onclick="saveWorkspaceMeta()">Save Team Settings</button>
+        </div>`;
+    }
+  }
+  el.innerHTML = `
+    <div class="card row" style="justify-content:space-between">
+      <div><b>Your Shareable UserID:</b> <span class="mono">${esc(state.me.user_id)}</span></div>
+      <button class="sm primary" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied your UserID')">Copy UserID</button>
+    </div>
+    <div class="card">
+      <h4>Create Team (super / owner)</h4>
+      <div class="row">
+        <input id="tName" placeholder="Team name (encrypted)" />
+        <input id="tPrefix" placeholder="Issue prefix (e.g. ENG)" style="width:160px" />
+        <button class="primary" onclick="createTeam()">Create Team</button>
+      </div>
+    </div>
+    ${teamMembersHtml}
+    ${teamSettingsHtml}
+    <div class="card">
+      <h4>Contacts &amp; Sealed Contact Requests</h4>
+      <div class="row" style="margin-bottom:10px">
+        <input id="cUid" placeholder="Target UserID (u1...)" />
+        <input id="cNote" placeholder="Short encrypted note" />
+        <button onclick="sendContactReq()">Send Sealed Request</button>
+        <button onclick="pullInbox()">Pull Inbox</button>
+      </div>
+      <table>
+        <thead><tr><th>Display Name</th><th>UserID</th><th>Status</th><th>Note</th><th>Actions</th></tr></thead>
+        <tbody>${state.contacts.map(c => `
+          <tr>
+            <td><b>${esc(c.display_name)}</b></td>
+            <td class="mono">${esc(c.user_id)}</td>
+            <td><span class="pill ${c.accepted ? 'ok' : 'warn'}">${c.accepted ? 'accepted' : 'pending'}</span></td>
+            <td>${esc(c.note)}</td>
+            <td>${(!c.accepted && c.user_id !== state.me.user_id) ? `<button class="sm primary" onclick="acceptContactReqById('${esc(c.user_id)}')">Accept</button>` : '—'}</td>
+          </tr>`).join('')}</tbody>
+      </table>
+    </div>`;
+  ['tName', 'tPrefix'].forEach(id => {
+    document.getElementById(id)?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); createTeam(); } });
+  });
+  document.getElementById('mUid')?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); addMember(); } });
+  ['wsName', 'wsPrefix', 'wsDesc', 'wsCols'].forEach(id => {
+    document.getElementById(id)?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); saveWorkspaceMeta(); } });
+  });
+  ['cUid', 'cNote'].forEach(id => {
+    document.getElementById(id)?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); sendContactReq(); } });
+  });
+}
+async function changeMemberRole(uid, role) {
+  try {
+    await api(`/api/teams/${encodeURIComponent(state.space)}/members/role`, { method: 'POST', body: JSON.stringify({ user_id: uid, role }) });
+    toast(`Updated member role to ${role}`); await refreshSpaces(); render();
+  } catch (e) { toast(e.message, true); }
+}
+async function saveWorkspaceMeta() {
+  try {
+    const cols = document.getElementById('wsCols').value.split(',').map(s => s.trim()).filter(Boolean);
+    await api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`, {
+      method: 'POST',
+      body: JSON.stringify({
+        name: document.getElementById('wsName').value.trim(),
+        description: document.getElementById('wsDesc').value.trim(),
+        issue_prefix: document.getElementById('wsPrefix').value.trim() || 'ENG',
+        kanban_columns: cols.length ? cols : ['Backlog', 'In Progress', 'Review', 'Done'],
+      })
+    });
+    await refreshSpaces(); render(); toast('Team settings saved');
+  } catch (e) { toast(e.message, true); }
+}
+async function acceptContactReqById(uid) {
+  const c = state.contacts.find(x => x.user_id === uid);
+  const displayName = c ? c.display_name : uid;
+  try {
+    await api('/api/contacts/accept', { method: 'POST', body: JSON.stringify({ target_user_id: uid, display_name: displayName }) });
+    await refreshSpaces(); render(); toast(`Accepted ${displayName}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function createTeam() {
+  const name = document.getElementById('tName').value.trim();
+  if (!name) return;
+  try {
+    const res = await api('/api/teams', { method: 'POST', body: JSON.stringify({ name, description: '', issue_prefix: document.getElementById('tPrefix').value.trim() || 'ENG' }) });
+    state.space = res.team_id; await refreshSpaces(); render(); toast(`Created team "${name}"`);
+  } catch (e) { toast(e.message, true); }
+}
+async function addMember() {
+  const uid = document.getElementById('mUid').value.trim();
+  if (!uid) return;
+  try {
+    await api(`/api/teams/${encodeURIComponent(state.space)}/members/add`, { method: 'POST', body: JSON.stringify({ user_id: uid, role: document.getElementById('mRole').value }) });
+    toast('Member added & PTK wrapped to their PQ key'); await refreshSpaces(); render();
+  } catch (e) { toast(e.message, true); }
+}
+async function removeMemberById(uid) {
+  try {
+    const res = await api(`/api/teams/${encodeURIComponent(state.space)}/members/remove`, { method: 'POST', body: JSON.stringify({ user_id: uid }) });
+    toast(`Member removed; PTK rotated to epoch ${res.new_epoch}`); await refreshSpaces(); render();
+  } catch (e) { toast(e.message, true); }
+}
+async function sendContactReq() {
+  try {
+    await api('/api/contacts/request', { method: 'POST', body: JSON.stringify({ target_user_id: document.getElementById('cUid').value.trim(), note: document.getElementById('cNote').value }) });
+    toast('Anonymous sealed contact request sent');
+  } catch (e) { toast(e.message, true); }
+}
+async function pullInbox() {
+  const n = await api('/api/inbox/pull', { method: 'POST' });
+  await refreshSpaces(); render(); toast(`Pulled ${n} sealed inbox message(s)`);
+}
+
+async function renderSecurity(el) {
+  const d = await api('/api/devices');
+  el.innerHTML = `
+    <div class="card">
+      <h4>Identity &amp; Transparency Log</h4>
+      <div class="mono"><b>UserID:</b> ${esc(state.me.user_id)}</div>
+      <div class="mono"><b>Current DeviceID:</b> ${esc(d.current_device_id)}</div>
+      <div class="mono"><b>PUK Generation:</b> ${d.current_puk_gen}</div>
+      <div class="mono"><b>Pinned Merkle Tree Size:</b> ${d.merkle_tree_size}</div>
+      <div class="mono"><b>Pinned Merkle Root:</b> ${esc(d.merkle_root_hex)}</div>
+    </div>
+    <div class="card">
+      <h4>Authorized Devices (User SigChain)</h4>
+      <table>
+        <thead><tr><th>DeviceID</th><th>Status</th><th>Action</th></tr></thead>
+        <tbody>
+          ${d.active_devices.map(did => `
+            <tr>
+              <td class="mono">${esc(did)}</td>
+              <td><span class="pill ok">active</span></td>
+              <td>${did === d.current_device_id ? '<span class="muted">(this device)</span>' : `<button class="sm danger" onclick="openConfirmModal('Revoke Device','Revoke ${esc(did)} and rotate PUK?','Revoke & Rotate PUK',()=>revokeDevice('${esc(did)}'))">Revoke &amp; Rotate PUK</button>`}</td>
+            </tr>`).join('')}
+          ${d.revoked_devices.map(did => `<tr><td class="mono muted">${esc(did)}</td><td><span class="pill danger">revoked</span></td><td class="muted">—</td></tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h4>Approve New Device Pairing</h4>
+      <p class="muted" style="margin-top:0">On your new device, choose <b>Pair Device</b> at setup, paste the Pairing Request below, confirm the 8-char SAS code matches, and send the sealed Approval Bundle back.</p>
+      <textarea id="pairReqIn" rows="3" placeholder="Paste Pairing Request from new device..."></textarea>
+      <button class="sm primary" style="margin-top:8px" onclick="approvePairing()">Verify &amp; Generate Sealed Approval</button>
+      <div id="pairApproveOut" style="display:none;margin-top:10px">
+        <div class="mono" style="font-size:15px;color:var(--accent-hi);margin-bottom:6px" id="pairApproveSas"></div>
+        <textarea id="pairApproveBundle" rows="3" readonly></textarea>
+        <button class="sm" style="margin-top:4px" onclick="navigator.clipboard?.writeText(document.getElementById('pairApproveBundle').value);toast('Copied sealed approval bundle')">Copy Approval Bundle</button>
+      </div>
+    </div>
+    <div class="card">
+      <h4>Endpoint Auto-Unlock (Trusted Devices Only)</h4>
+      <div class="row-wrap" style="justify-content:space-between">
+        <div>
+          Status: ${d.autounlock_enabled
+            ? '<span class="pill warn">Auto-Unlock Enabled (unattended restart)</span>'
+            : '<span class="pill ok">Passphrase Required (Argon2id Protected)</span>'}
+          <div class="muted" style="font-size:12px;margin-top:4px">
+            When enabled, restarts bypass the slow Argon2id passphrase check using a local <code>0600</code> keyfile. Only use on trusted, full-disk-encrypted machines.
+          </div>
+        </div>
+        ${d.autounlock_enabled
+          ? `<button class="sm primary" onclick="setAutoUnlock(false)">Disable Auto-Unlock</button>`
+          : `<button class="sm danger" onclick="openConfirmModal('Enable Auto-Unlock on Trusted Endpoint?','WARNING: This stores the local keystore unlock key in autounlock.key (mode 0600) in your client data directory. Anyone who can read that file or Docker volume can access your account and decrypt your data without a passphrase. Only enable on a trusted endpoint.','I Understand — Enable Auto-Unlock',()=>setAutoUnlock(true))">Enable Auto-Unlock</button>`}
+      </div>
+    </div>
+    <div class="card">
+      <h4>Encrypted Snapshot Compaction (${esc(spaceLabel(state.space))})</h4>
+      <p class="muted" style="margin-top:0">Upload a signed, epoch-encrypted state snapshot so new joiners fast-sync without replaying full history.</p>
+      <button class="primary" onclick="triggerSnapshot()">Create &amp; Upload Signed Snapshot</button>
+    </div>`;
+}
+async function setAutoUnlock(enabled) {
+  try {
+    await api('/api/security/autounlock', { method: 'POST', body: JSON.stringify({ enabled }) });
+    toast(enabled ? 'Auto-unlock enabled for trusted endpoint' : 'Auto-unlock disabled; passphrase required on restart');
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+async function approvePairing() {
+  const req = document.getElementById('pairReqIn').value.trim();
+  if (!req) return;
+  try {
+    const res = await api('/api/devices/pair/approve', { method: 'POST', body: JSON.stringify({ request_b64: req }) });
+    document.getElementById('pairApproveOut').style.display = 'block';
+    document.getElementById('pairApproveSas').textContent = `Confirm SAS matches new device: ${res.sas_code}`;
+    document.getElementById('pairApproveBundle').value = res.approval_b64;
+    toast('Device provisioned on SigChain');
+  } catch (e) { toast(e.message, true); }
+}
+async function revokeDevice(did) {
+  try {
+    const r = await api(`/api/devices/${encodeURIComponent(did)}/revoke`, { method: 'POST' });
+    toast(`Device revoked; PUK rotated to generation ${r.new_puk_gen}`); render();
+  } catch (e) { toast(e.message, true); }
+}
+async function triggerSnapshot() {
+  try {
+    const r = await api(`/api/spaces/${encodeURIComponent(state.space)}/snapshot`, { method: 'POST' });
+    toast(`Signed encrypted snapshot uploaded up to seq=${r.up_to_seq}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+async function renderAdmin(el) {
+  const [invites, users, teams] = await Promise.all([
+    api('/api/admin/invites'),
+    api('/api/admin/users'),
+    api('/api/admin/teams'),
+  ]);
+  const now = Date.now();
+  const newCode = window._lastCreatedInvite;
+  el.innerHTML = `
+    <div class="card">
+      <h4>Owner Admin — Invites (Non-Owner Only; Server Stores Verifiers Only)</h4>
+      <div class="row-wrap" style="margin-bottom:10px">
+        <select id="invRole" style="width:140px">
+          <option value="ordinary">ordinary</option>
+          <option value="super">super</option>
+        </select>
+        <input id="invUses" type="number" min="1" value="1" style="width:95px" title="Max uses" placeholder="Uses" />
+        <input id="invExp" type="number" min="1" value="24" style="width:130px" title="Expiry hours (blank = never)" placeholder="Hours (optional)" />
+        <button class="primary" onclick="adminCreateInvite()">Create Invite</button>
+      </div>
+      <div class="muted" style="font-size:12px;margin-bottom:8px">Owner invites can only be created via the server CLI for security.</div>
+      ${newCode ? `
+        <div class="invite-card" style="margin-bottom:10px">
+          <div class="row-wrap" style="justify-content:space-between">
+            <div>
+              <b>New Invite Code (shown ONCE — server never stores plaintext):</b><br/>
+              <code class="mono" style="font-size:15px;color:var(--accent-hi)">${esc(newCode.invite_code)}</code>
+              <span class="pill ok" style="margin-left:6px">${esc(newCode.target_role)}</span>
+              <span class="muted" style="font-size:12px;margin-left:6px">${newCode.remaining_uses} use(s)</span>
+            </div>
+            <div class="row">
+              <button class="sm primary" onclick="navigator.clipboard?.writeText('${esc(newCode.invite_code)}');toast('Copied invite code')">Copy Code</button>
+              <button class="sm" onclick="window._lastCreatedInvite=null;render()">Dismiss</button>
+            </div>
+          </div>
+        </div>` : ''}
+      <table>
+        <thead><tr><th>Invite ID</th><th>Role</th><th>Remaining Uses</th><th>Expires</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead>
+        <tbody>
+          ${invites.map(inv => {
+            const expired = inv.expires_at_ms && now > inv.expires_at_ms;
+            const exhausted = inv.remaining_uses <= 0;
+            const status = inv.disabled ? 'disabled' : (expired ? 'expired' : (exhausted ? 'exhausted' : 'active'));
+            const stCls = status === 'active' ? 'ok' : (status === 'disabled' ? 'danger' : 'warn');
+            return `
+              <tr>
+                <td class="mono">${esc(inv.invite_id.slice(0, 12))}...</td>
+                <td><span class="tag">${esc(inv.target_role)}</span></td>
+                <td class="mono">${inv.remaining_uses}</td>
+                <td class="mono">${inv.expires_at_ms ? new Date(inv.expires_at_ms).toLocaleString() : 'Never'}</td>
+                <td><span class="pill ${stCls}">${status}</span></td>
+                <td class="mono">${new Date(inv.created_at_ms).toISOString()}</td>
+                <td>${status === 'active' ? `<button class="sm danger" onclick="adminDisableInvite('${esc(inv.invite_id)}')">Disable</button>` : '—'}</td>
+              </tr>`;
+          }).join('') || '<tr><td colspan="7" class="muted">No invites created yet.</td></tr>'}
+        </tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h4>Owner Admin — Users (Zero-Knowledge Metadata Only)</h4>
+      <table>
+        <thead><tr><th>UserID</th><th>Role</th><th>Bytes Used</th><th>Created</th><th>Actions</th></tr></thead>
+        <tbody>
+          ${users.map(u => `
+            <tr>
+              <td class="mono">${esc(u.user_id)}</td>
+              <td><select style="width:120px" onchange="adminSetRole('${esc(u.user_id)}',this.value)">${['ordinary', 'super', 'owner'].map(r => `<option value="${r}" ${r === u.server_role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
+              <td class="mono">${u.bytes_used}</td>
+              <td class="mono">${new Date(u.created_at_ms).toISOString()}</td>
+              <td>${u.user_id !== state.me.user_id ? `<button class="sm danger" onclick="openConfirmModal('Delete User','Delete user ${esc(u.user_id)} on server?','Delete User',()=>adminDeleteUser('${esc(u.user_id)}'))">Delete</button>` : '<span class="muted">(you)</span>'}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h4>Owner Admin — Teams (Zero-Knowledge Metadata Only)</h4>
+      <table>
+        <thead><tr><th>TeamID</th><th>Epoch</th><th>Members</th><th>Bytes Used</th><th>Created</th><th>Actions</th></tr></thead>
+        <tbody>
+          ${teams.map(t => `
+            <tr>
+              <td class="mono">${esc(t.team_id)}</td><td>${t.current_epoch}</td><td>${t.member_count}</td>
+              <td class="mono">${t.bytes_used}</td><td class="mono">${new Date(t.created_at_ms).toISOString()}</td>
+              <td><button class="sm danger" onclick="openConfirmModal('Delete Team','Delete team ${esc(t.team_id)} on server?','Delete Team',()=>adminDeleteTeam('${esc(t.team_id)}'))">Delete</button></td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+async function adminCreateInvite() {
+  const target_role = document.getElementById('invRole').value;
+  const uses = Math.max(1, parseInt(document.getElementById('invUses').value, 10) || 1);
+  const expRaw = document.getElementById('invExp').value.trim();
+  const expires_hours = expRaw ? Math.max(1, parseInt(expRaw, 10) || 24) : null;
+  try {
+    const res = await api('/api/admin/invites', {
+      method: 'POST', body: JSON.stringify({ target_role, uses, expires_hours })
+    });
+    window._lastCreatedInvite = res;
+    render();
+    toast('Invite created');
+  } catch (e) { toast(e.message, true); }
+}
+async function adminDisableInvite(id) {
+  try {
+    await api(`/api/admin/invites/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('Invite disabled');
+    render();
+  } catch (e) { toast(e.message, true); }
+}
+async function adminSetRole(uid, new_role) { await api('/api/admin/role', { method: 'POST', body: JSON.stringify({ target_user_id: uid, new_role }) }); toast(`Updated role to ${new_role}`); render(); }
+async function adminDeleteUser(uid) { await api(`/api/admin/user/${encodeURIComponent(uid)}`, { method: 'DELETE' }); toast('User deleted'); render(); }
+async function adminDeleteTeam(tid) { await api(`/api/admin/team/${encodeURIComponent(tid)}`, { method: 'DELETE' }); toast('Team deleted'); await refreshSpaces(); render(); }
+
+init();

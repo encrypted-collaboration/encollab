@@ -1,0 +1,36 @@
+[package]
+name = "encollab-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "encollab-server"
+path = "src/main.rs"
+
+[dependencies]
+encollab-crypto.workspace = true
+encollab-proto.workspace = true
+tokio.workspace = true
+futures-util.workspace = true
+axum.workspace = true
+tower.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ciborium.workspace = true
+blake3.workspace = true
+hex.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rand_core.workspace = true
+uuid.workspace = true

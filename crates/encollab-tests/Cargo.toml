@@ -1,0 +1,18 @@
+[package]
+name = "encollab-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+encollab-crypto.workspace = true
+encollab-proto.workspace = true
+encollab-server.workspace = true
+encollab-client.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tempfile = "3"
+uuid.workspace = true
+chrono.workspace = true
+axum.workspace = true
+tower.workspace = true

@@ -1,0 +1,2434 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{FromRef, Path, Query, Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::net::TcpListener;
+
+use encollab_crypto::{DeviceId, ServerRole, TeamId, TeamRole, UserId};
+use encollab_proto::{
+    extract_closing_issue_keys, extract_issue_keys, CalendarInviteDetails, IssueLinkRelation,
+    IssueLinkTarget, IssueScalarField, PrReviewVerdict, PrState, RsvpStatus, SpaceId,
+};
+
+use crate::engine::{ClientEngine, EphemeralMessageView};
+use crate::git_http::{
+    browse_blob, browse_branches, browse_commits_paged, browse_diff, browse_tree,
+    compare_git_branches, create_git_branch, find_prs_for_commit, git_info_refs, git_receive_pack,
+    git_upload_pack, merge_git_branches,
+};
+use crate::realtime_client::RealtimeHandle;
+
+// Compile-time embedded fallback assets so release builds stay a single standalone binary.
+const EMBED_INDEX_HTML: &str = include_str!("../../../web/index.html");
+const EMBED_ONBOARDING_HTML: &str = include_str!("../../../web/onboarding.html");
+const EMBED_APP_CSS: &str = include_str!("../../../web/app.css");
+const EMBED_APP_JS: &str = include_str!("../../../web/app.js");
+const EMBED_SHEET_JS: &str = include_str!("../../../web/sheet.js");
+
+const PRE_COMMIT_HOOK: &str = r#"#!/bin/sh
+# encollab PII guard pre-commit hook — blocks commits using real email addresses
+email=$(git config user.email)
+case "$email" in
+  *@encollab.invalid|*@users.noreply.*)
+    exit 0
+    ;;
+  *)
+    echo "ERROR: Refusing commit with non-pseudonymous git user.email: '$email'"
+    echo "Run: git config user.name 'anon' && git config user.email '<your-id>@encollab.invalid'"
+    exit 1
+    ;;
+esac
+"#;
+
+/// Loads web assets live from `web_dir` during dev (zero Rust rebuilds!)
+/// or falls back to compile-time embedded strings for single-binary releases.
+#[derive(Clone, Default)]
+pub struct WebAssets {
+    pub web_dir: Option<PathBuf>,
+}
+
+impl WebAssets {
+    pub fn load(&self, filename: &str) -> String {
+        if let Some(dir) = &self.web_dir {
+            if let Ok(contents) = std::fs::read_to_string(dir.join(filename)) {
+                return contents;
+            }
+        }
+        match filename {
+            "index.html" => EMBED_INDEX_HTML.to_string(),
+            "onboarding.html" => EMBED_ONBOARDING_HTML.to_string(),
+            "app.css" => EMBED_APP_CSS.to_string(),
+            "app.js" => EMBED_APP_JS.to_string(),
+            "sheet.js" => EMBED_SHEET_JS.to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct WebUiState {
+    pub engine: ClientEngine,
+    pub realtime: std::sync::Arc<std::sync::RwLock<Option<RealtimeHandle>>>,
+    pub assets: WebAssets,
+    pub require_auth: bool,
+}
+
+impl WebUiState {
+    pub fn get_realtime(&self) -> Option<RealtimeHandle> {
+        self.realtime.read().unwrap().clone()
+    }
+}
+
+impl FromRef<WebUiState> for ClientEngine {
+    fn from_ref(st: &WebUiState) -> ClientEngine {
+        st.engine.clone()
+    }
+}
+
+pub fn build_web_ui_router(engine: ClientEngine) -> Router {
+    build_web_ui_router_with_state(WebUiState {
+        engine,
+        realtime: Default::default(),
+        assets: WebAssets::default(),
+        require_auth: false,
+    })
+}
+
+pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
+    let api_router = Router::new()
+        .route("/api/ws", get(api_local_ws))
+        .route("/api/me", get(api_me))
+        .route("/api/devices", get(api_devices))
+        .route("/api/devices/pair/approve", post(api_pair_approve))
+        .route("/api/devices/{device_id}/revoke", post(api_revoke_device))
+        .route("/api/security/autounlock", post(api_set_autounlock))
+        .route("/api/teams", get(api_list_teams).post(api_create_team))
+        .route("/api/teams/{team_id}/members", get(api_team_members))
+        .route("/api/spaces/{space_id}/members", get(api_space_members))
+        .route(
+            "/api/spaces/{space_id}/workspace",
+            get(api_get_workspace).post(api_update_workspace),
+        )
+        .route("/api/teams/{team_id}/members/add", post(api_add_team_member))
+        .route(
+            "/api/teams/{team_id}/members/role",
+            post(api_change_team_member_role),
+        )
+        .route(
+            "/api/teams/{team_id}/members/remove",
+            post(api_remove_team_member),
+        )
+        .route("/api/contacts", get(api_list_contacts))
+        .route("/api/contacts/request", post(api_send_contact_request))
+        .route("/api/contacts/accept", post(api_accept_contact_request))
+        .route("/api/inbox/pull", post(api_pull_inbox))
+        .route("/api/alerts", get(api_alerts))
+        .route("/api/sync/{space_id}", post(api_sync_space))
+        .route("/api/spaces/{space_id}/snapshot", post(api_create_snapshot))
+        // Chat, Channels & Ephemeral WebRTC Call Signaling
+        .route(
+            "/api/spaces/{space_id}/channels",
+            get(api_list_channels).post(api_create_channel),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages",
+            get(api_list_messages).post(api_send_message),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages/search",
+            get(api_search_messages),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages/pinned",
+            get(api_list_pinned_messages),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages/{message_id}",
+            delete(api_delete_message),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages/{message_id}/edit",
+            post(api_edit_message),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages/{message_id}/react",
+            post(api_react_message),
+        )
+        .route(
+            "/api/spaces/{space_id}/messages/{message_id}/pin",
+            post(api_pin_message),
+        )
+        .route(
+            "/api/spaces/{space_id}/ephemeral",
+            get(api_list_ephemeral)
+                .post(api_send_ephemeral)
+                .delete(api_wipe_ephemeral),
+        )
+        .route("/api/spaces/{space_id}/call/key", get(api_call_sframe_key))
+        .route("/api/spaces/{space_id}/call/signal", post(api_call_signal))
+        // Task Tracker
+        .route(
+            "/api/spaces/{space_id}/issues",
+            get(api_list_issues).post(api_create_issue),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/bulk",
+            post(api_bulk_issues),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}",
+            get(api_get_issue_detail).delete(api_delete_issue),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/field",
+            post(api_update_issue_field),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/tag",
+            post(api_toggle_issue_tag),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/custom_field",
+            post(api_set_issue_custom_field),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/comment",
+            post(api_add_issue_comment),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/description",
+            post(api_save_issue_description),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/links",
+            post(api_add_issue_link),
+        )
+        .route(
+            "/api/spaces/{space_id}/issues/{issue_id}/links/{link_id}",
+            delete(api_remove_issue_link),
+        )
+        // Calendar
+        .route("/api/calendar/merged", get(api_merged_calendar))
+        .route("/api/spaces/{space_id}/calendar", post(api_upsert_calendar))
+        .route(
+            "/api/spaces/{space_id}/calendar/{event_id}",
+            delete(api_delete_calendar),
+        )
+        .route("/api/calendar/rsvp", post(api_rsvp_invite))
+        // Files & Live Docs (Markdown, Rich Docs, Spreadsheets, Presentations)
+        .route(
+            "/api/spaces/{space_id}/files",
+            get(api_list_files)
+                .post(api_upload_file)
+                .delete(api_delete_file),
+        )
+        .route(
+            "/api/spaces/{space_id}/live_doc",
+            get(api_get_live_doc).post(api_create_live_doc),
+        )
+        .route(
+            "/api/spaces/{space_id}/live_doc/save",
+            post(api_save_live_doc),
+        )
+        .route(
+            "/api/spaces/{space_id}/file_download",
+            get(api_download_file),
+        )
+        .route("/api/spaces/{space_id}/file_raw", get(api_preview_image))
+        // Git Hosting & Repo Browser
+        .route("/api/git/pre-commit-hook", get(api_git_pre_commit_hook))
+        .route("/api/refs/all", get(api_refs_all))
+        .route(
+            "/api/spaces/{space_id}/git/repos",
+            get(api_list_git_repos).post(api_create_git_repo),
+        )
+        .route(
+            "/api/spaces/{space_id}/git/{repo}/branches",
+            get(api_git_branches).post(api_git_create_branch),
+        )
+        .route(
+            "/api/spaces/{space_id}/git/{repo}/compare",
+            get(api_git_compare),
+        )
+        .route(
+            "/api/spaces/{space_id}/git/{repo}/commits",
+            get(api_git_commits),
+        )
+        .route("/api/spaces/{space_id}/git/{repo}/tree", get(api_git_tree))
+        .route("/api/spaces/{space_id}/git/{repo}/blob", get(api_git_blob))
+        .route("/api/spaces/{space_id}/git/{repo}/diff", get(api_git_diff))
+        .route(
+            "/api/spaces/{space_id}/git/{repo}/commit_prs",
+            get(api_git_commit_prs),
+        )
+        // Pull Requests & Approvals
+        .route(
+            "/api/spaces/{space_id}/prs",
+            get(api_list_prs).post(api_create_pr),
+        )
+        .route("/api/spaces/{space_id}/prs/{pr_id}", get(api_get_pr_detail))
+        .route(
+            "/api/spaces/{space_id}/prs/{pr_id}/review",
+            post(api_review_pr),
+        )
+        .route(
+            "/api/spaces/{space_id}/prs/{pr_id}/merge",
+            post(api_merge_pr),
+        )
+        .route(
+            "/api/spaces/{space_id}/prs/{pr_id}/close",
+            post(api_close_pr),
+        )
+        // Owner Admin endpoints
+        .route("/api/admin/users", get(api_admin_users))
+        .route("/api/admin/teams", get(api_admin_teams))
+        .route("/api/admin/role", post(api_admin_set_role))
+        .route("/api/admin/user/{user_id}", delete(api_admin_delete_user))
+        .route("/api/admin/team/{team_id}", delete(api_admin_delete_team))
+        .route(
+            "/api/admin/invites",
+            get(api_admin_invites).post(api_admin_create_invite),
+        )
+        .route(
+            "/api/admin/invites/{invite_id}",
+            delete(api_admin_disable_invite),
+        )
+        // Local Git Smart HTTP Bridge (works with native host git CLI & IDEs!)
+        .route("/git/{team_id}/{repo}/info/refs", get(git_info_refs))
+        .route(
+            "/git/{team_id}/{repo}/git-upload-pack",
+            post(git_upload_pack),
+        )
+        .route(
+            "/git/{team_id}/{repo}/git-receive-pack",
+            post(git_receive_pack),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            local_auth_middleware,
+        ));
+
+    Router::new()
+        .route("/", get(serve_index))
+        .route("/assets/app.css", get(serve_css))
+        .route("/assets/app.js", get(serve_js))
+        .route("/assets/sheet.js", get(serve_sheet_js))
+        .merge(api_router)
+        .with_state(state)
+}
+
+async fn local_auth_middleware(
+    State(st): State<WebUiState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !st.require_auth {
+        return next.run(req).await;
+    }
+    let expected = st.engine.local_api_token();
+    let mut authorized = false;
+
+    // 1. Check HttpOnly SameSite=Strict session cookie
+    if let Some(cookie_hdr) = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            if let Some(val) = part.trim().strip_prefix("encollab_session=") {
+                if val.as_bytes().ct_eq(expected.as_bytes()).into() {
+                    authorized = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // 2. Check Authorization: Bearer <token> or Basic base64(user:<token>) for Git CLI
+    if !authorized {
+        if let Some(auth_hdr) = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(bearer) = auth_hdr.strip_prefix("Bearer ") {
+                if bearer.trim().as_bytes().ct_eq(expected.as_bytes()).into() {
+                    authorized = true;
+                }
+            } else if let Some(b64) = auth_hdr.strip_prefix("Basic ") {
+                use base64::Engine as _;
+                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    if let Ok(s) = String::from_utf8(raw) {
+                        let pass = s.split_once(':').map(|(_, p)| p).unwrap_or(&s);
+                        if pass.as_bytes().ct_eq(expected.as_bytes()).into() {
+                            authorized = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !authorized {
+        let is_git = req.uri().path().starts_with("/git/");
+        let mut resp = (StatusCode::UNAUTHORIZED, "Local session auth required").into_response();
+        if is_git {
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"encollab-git\""),
+            );
+        }
+        return resp;
+    }
+    next.run(req).await
+}
+
+pub async fn serve_web_ui(engine: ClientEngine, bind_addr: SocketAddr) -> anyhow::Result<()> {
+    let app = build_web_ui_router(engine);
+    let listener = TcpListener::bind(bind_addr).await?;
+    println!(
+        "encollab-client Web UI & Git HTTP bridge listening on http://{}",
+        listener.local_addr()?
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn parse_space(s: &str) -> Result<SpaceId, (StatusCode, String)> {
+    if s.starts_with("t1") {
+        TeamId::decode(s)
+            .map(SpaceId::Team)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    } else {
+        UserId::decode(s)
+            .map(SpaceId::Personal)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+    }
+}
+
+fn internal_err(e: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+async fn serve_index(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:",
+        )],
+        Html(st.assets.load("index.html")),
+    )
+}
+
+async fn serve_css(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        st.assets.load("app.css"),
+    )
+}
+
+async fn serve_js(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        st.assets.load("app.js"),
+    )
+}
+
+async fn serve_sheet_js(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        st.assets.load("sheet.js"),
+    )
+}
+
+async fn api_local_ws(ws: WebSocketUpgrade, State(st): State<WebUiState>) -> Response {
+    ws.on_upgrade(move |socket| handle_local_ws(socket, st.engine))
+}
+
+async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
+    let mut rx = engine.subscribe_ui_events();
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let Ok(txt) = serde_json::to_string(&ev) {
+                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(_)) = ws_rx.next().await {}
+    send_task.abort();
+}
+
+#[derive(Serialize)]
+struct MeInfo {
+    user_id: String,
+    device_id: String,
+    display_name: String,
+    server_role: ServerRole,
+    git_token: String,
+}
+
+async fn api_me(State(st): State<WebUiState>) -> Json<MeInfo> {
+    Json(MeInfo {
+        user_id: st.engine.user_id().encode(),
+        device_id: st.engine.device_id().encode(),
+        display_name: st.engine.display_name(),
+        server_role: st.engine.server_role(),
+        git_token: st.engine.local_api_token(),
+    })
+}
+
+#[derive(Serialize)]
+struct DevicesResp {
+    current_device_id: String,
+    current_puk_gen: u32,
+    active_devices: Vec<String>,
+    revoked_devices: Vec<String>,
+    merkle_tree_size: u64,
+    merkle_root_hex: String,
+    autounlock_enabled: bool,
+}
+
+async fn api_devices(
+    State(st): State<WebUiState>,
+) -> Result<Json<DevicesResp>, (StatusCode, String)> {
+    let uid = st.engine.user_id();
+    let ustate = st
+        .engine
+        .fetch_and_verify_user(&uid)
+        .await
+        .map_err(internal_err)?;
+    let mr = st.engine.pinned_merkle_root();
+    Ok(Json(DevicesResp {
+        current_device_id: st.engine.device_id().encode(),
+        current_puk_gen: ustate.current_puk_gen,
+        active_devices: ustate.active_devices.keys().map(|d| d.encode()).collect(),
+        revoked_devices: ustate.revoked_devices.iter().map(|d| d.encode()).collect(),
+        merkle_tree_size: mr.as_ref().map(|r| r.tree_size).unwrap_or(0),
+        merkle_root_hex: mr.map(|r| r.root_hash.to_hex()).unwrap_or_default(),
+        autounlock_enabled: st.engine.is_autounlock_enabled(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SetAutoUnlockBody {
+    enabled: bool,
+}
+
+async fn api_set_autounlock(
+    State(st): State<WebUiState>,
+    Json(body): Json<SetAutoUnlockBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    if body.enabled {
+        st.engine.enable_autounlock().map_err(internal_err)?;
+    } else {
+        st.engine.disable_autounlock().map_err(internal_err)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_revoke_device(
+    State(st): State<WebUiState>,
+    Path(did_str): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let did = DeviceId::decode(&did_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let new_puk_gen = st.engine.revoke_device(did).await.map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "new_puk_gen": new_puk_gen })))
+}
+
+#[derive(Deserialize)]
+struct PairApproveBody {
+    request_b64: String,
+}
+
+async fn api_pair_approve(
+    State(st): State<WebUiState>,
+    Json(body): Json<PairApproveBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let (sas_code, approval_b64) = st
+        .engine
+        .approve_pairing_request(&body.request_b64)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(
+        serde_json::json!({ "sas_code": sas_code, "approval_b64": approval_b64 }),
+    ))
+}
+
+async fn api_get_workspace(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<Option<crate::local_db::WorkspaceView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    Ok(Json(
+        st.engine.db.get_workspace(&space).map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpdateWorkspaceBody {
+    name: String,
+    description: String,
+    issue_prefix: String,
+    kanban_columns: Vec<String>,
+}
+
+async fn api_update_workspace(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<UpdateWorkspaceBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .publish_event(
+            space,
+            encollab_proto::EventPayload::WorkspaceMetaUpdate {
+                name: body.name,
+                description: body.description,
+                issue_prefix: body.issue_prefix.to_uppercase(),
+                kanban_columns: body.kanban_columns,
+            },
+        )
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_create_snapshot(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let up_to_seq = st
+        .engine
+        .create_and_upload_snapshot(space)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "up_to_seq": up_to_seq })))
+}
+
+async fn api_call_sframe_key(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<EphQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use base64::Engine as _;
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let room = q.room.unwrap_or_else(|| "general".into());
+    if let Some(rt) = st.get_realtime() {
+        let _ = rt.join_ephemeral_room(&st.engine, tid, &room).await;
+    }
+    let (epoch, key) = st
+        .engine
+        .derive_sframe_room_key(tid, &room)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({
+        "epoch": epoch,
+        "room": room,
+        "sframe_key_b64": base64::engine::general_purpose::STANDARD.encode(key),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CallSignalBody {
+    room: String,
+    signal: serde_json::Value,
+}
+
+async fn api_call_signal(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<CallSignalBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(rt) = st.get_realtime() {
+        let _ = rt.join_ephemeral_room(&st.engine, tid, &body.room).await;
+        let payload = format!("::webrtc::{}", serde_json::to_string(&body.signal).unwrap_or_default());
+        rt.send_ephemeral_message(&st.engine, tid, &body.room, &payload)
+            .await
+            .map_err(internal_err)?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct TeamListItem {
+    team_id: String,
+    role: TeamRole,
+    current_epoch: u32,
+    name: Option<String>,
+}
+
+async fn api_list_teams(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<TeamListItem>>, (StatusCode, String)> {
+    let memberships = st.engine.list_my_teams().await.map_err(internal_err)?;
+    let mut out = Vec::new();
+    for m in memberships {
+        let space = SpaceId::Team(m.team_id);
+        if let Some(rt) = st.get_realtime() {
+            rt.subscribe_space(space);
+        }
+        // Automatically sync newly joined teams (no local cursor or missing workspace metadata yet)
+        let cursor = st.engine.db.get_sync_cursor(&space).unwrap_or(0);
+        let has_ws = st
+            .engine
+            .db
+            .get_workspace(&space)
+            .ok()
+            .flatten()
+            .is_some();
+        if cursor == 0 || !has_ws {
+            if let Err(e) = st.engine.sync_space(space).await {
+                tracing::warn!("auto-sync failed for team {}: {}", m.team_id, e);
+            }
+        }
+        let name = st
+            .engine
+            .db
+            .get_workspace(&space)
+            .ok()
+            .flatten()
+            .map(|w| w.name);
+        out.push(TeamListItem {
+            team_id: m.team_id.encode(),
+            role: m.role,
+            current_epoch: m.current_epoch,
+            name,
+        });
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct CreateTeamBody {
+    name: String,
+    description: String,
+    issue_prefix: String,
+}
+
+async fn api_create_team(
+    State(st): State<WebUiState>,
+    Json(body): Json<CreateTeamBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = st
+        .engine
+        .create_team(&body.name, &body.description, &body.issue_prefix)
+        .await
+        .map_err(internal_err)?;
+    if let Some(rt) = st.get_realtime() {
+        rt.subscribe_space(SpaceId::Team(tid));
+    }
+    Ok(Json(serde_json::json!({ "team_id": tid.encode() })))
+}
+
+#[derive(Serialize)]
+struct TeamMemberInfo {
+    user_id: String,
+    role: TeamRole,
+}
+
+#[derive(Serialize)]
+struct TeamMembersResp {
+    current_epoch: u32,
+    members: Vec<TeamMemberInfo>,
+}
+
+async fn api_team_members(
+    State(st): State<WebUiState>,
+    Path(team_str): Path<String>,
+) -> Result<Json<TeamMembersResp>, (StatusCode, String)> {
+    let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (verified, _) = st.engine.refresh_team(&tid).await.map_err(internal_err)?;
+    let members = verified
+        .members
+        .into_iter()
+        .map(|(u, role)| TeamMemberInfo {
+            user_id: u.encode(),
+            role,
+        })
+        .collect();
+    Ok(Json(TeamMembersResp {
+        current_epoch: verified.current_ptk_gen,
+        members,
+    }))
+}
+
+#[derive(Serialize)]
+struct SpaceMemberItem {
+    user_id: String,
+    display_name: String,
+    role: String,
+}
+
+async fn api_space_members(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<Vec<SpaceMemberItem>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let contacts = st.engine.db.list_contacts().map_err(internal_err)?;
+    let name_for = |uid: &str| -> String {
+        if uid == st.engine.user_id().encode() {
+            format!("{} (you)", st.engine.display_name())
+        } else {
+            contacts
+                .iter()
+                .find(|c| c.user_id == uid)
+                .map(|c| c.display_name.clone())
+                .unwrap_or_else(|| format!("{}...", &uid[..uid.len().min(12)]))
+        }
+    };
+    let out = match space {
+        SpaceId::Personal(uid) => vec![SpaceMemberItem {
+            user_id: uid.encode(),
+            display_name: name_for(&uid.encode()),
+            role: "owner".into(),
+        }],
+        SpaceId::Team(tid) => {
+            let (verified, _) = st.engine.refresh_team(&tid).await.map_err(internal_err)?;
+            verified
+                .members
+                .into_iter()
+                .map(|(u, r)| {
+                    let us = u.encode();
+                    SpaceMemberItem {
+                        display_name: name_for(&us),
+                        user_id: us,
+                        role: format!("{r:?}").to_lowercase(),
+                    }
+                })
+                .collect()
+        }
+    };
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct AddMemberBody {
+    user_id: String,
+    role: TeamRole,
+}
+
+async fn api_add_team_member(
+    State(st): State<WebUiState>,
+    Path(team_str): Path<String>,
+    Json(body): Json<AddMemberBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid = UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .add_team_member(&tid, uid, body.role)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RemoveMemberBody {
+    user_id: String,
+}
+
+async fn api_remove_team_member(
+    State(st): State<WebUiState>,
+    Path(team_str): Path<String>,
+    Json(body): Json<RemoveMemberBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid = UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let new_epoch = st
+        .engine
+        .remove_team_member(&tid, uid)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "new_epoch": new_epoch })))
+}
+
+async fn api_change_team_member_role(
+    State(st): State<WebUiState>,
+    Path(team_str): Path<String>,
+    Json(body): Json<AddMemberBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid = UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .change_team_member_role(&tid, uid, body.role)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct AcceptContactBody {
+    target_user_id: String,
+    display_name: String,
+}
+
+async fn api_accept_contact_request(
+    State(st): State<WebUiState>,
+    Json(body): Json<AcceptContactBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uid = UserId::decode(&body.target_user_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .db
+        .upsert_contact(&uid, &body.display_name, true, "Accepted")
+        .map_err(internal_err)?;
+    st.engine
+        .send_contact_request(uid, "Accepted your contact request", true, None)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_list_contacts(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<crate::local_db::ContactView>>, (StatusCode, String)> {
+    Ok(Json(st.engine.db.list_contacts().map_err(internal_err)?))
+}
+
+#[derive(Deserialize)]
+struct ContactReqBody {
+    target_user_id: String,
+    note: String,
+}
+
+async fn api_send_contact_request(
+    State(st): State<WebUiState>,
+    Json(body): Json<ContactReqBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uid = UserId::decode(&body.target_user_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .send_contact_request(uid, &body.note, false, None)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_pull_inbox(
+    State(st): State<WebUiState>,
+) -> Result<Json<usize>, (StatusCode, String)> {
+    let msgs = st.engine.pull_inbox().await.map_err(internal_err)?;
+    Ok(Json(msgs.len()))
+}
+
+async fn api_alerts(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<crate::local_db::SecurityAlert>>, (StatusCode, String)> {
+    Ok(Json(
+        st.engine.db.list_security_alerts().map_err(internal_err)?,
+    ))
+}
+
+async fn api_sync_space(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let (applied, rejected) = st.engine.sync_space(space).await.map_err(internal_err)?;
+    Ok(Json(
+        serde_json::json!({ "applied": applied, "rejected": rejected }),
+    ))
+}
+
+async fn api_list_channels(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<Vec<crate::local_db::ChannelView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    Ok(Json(
+        st.engine.db.list_channels(&space).map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateChannelBody {
+    channel_id: String,
+    name: String,
+    topic: String,
+}
+
+async fn api_create_channel(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<CreateChannelBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .create_channel(space, &body.channel_id, &body.name, &body.topic)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ChannelQuery {
+    channel: Option<String>,
+}
+
+async fn api_list_messages(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<ChannelQuery>,
+) -> Result<Json<Vec<crate::local_db::ChatMessageView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let ch = q.channel.unwrap_or_else(|| "general".into());
+    Ok(Json(
+        st.engine
+            .db
+            .list_messages(&space, &ch, 200)
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+}
+
+async fn api_search_messages(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<Vec<crate::local_db::ChatMessageView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    Ok(Json(
+        st.engine
+            .db
+            .search_messages(&space, &q.q, 100)
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SendMsgBody {
+    channel_id: String,
+    body_md: String,
+    reply_to: Option<String>,
+    also_send_to_channel: Option<bool>,
+    calendar_invite: Option<CalendarInviteDetails>,
+}
+
+async fn api_send_message(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<SendMsgBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let mid = match (body.reply_to, body.calendar_invite) {
+        (Some(parent_id), None) => st
+            .engine
+            .send_thread_reply(
+                space,
+                &body.channel_id,
+                &parent_id,
+                &body.body_md,
+                body.also_send_to_channel.unwrap_or(false),
+            )
+            .await
+            .map_err(internal_err)?,
+        (reply_to, cal) => st
+            .engine
+            .send_chat_message(space, &body.channel_id, &body.body_md, reply_to, cal)
+            .await
+            .map_err(internal_err)?,
+    };
+    Ok(Json(serde_json::json!({ "message_id": mid })))
+}
+
+async fn api_list_pinned_messages(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<ChannelQuery>,
+) -> Result<Json<Vec<crate::local_db::ChatMessageView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let ch = q.channel.unwrap_or_else(|| "general".into());
+    Ok(Json(
+        st.engine
+            .db
+            .list_pinned_messages(&space, &ch)
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct EditMsgBody {
+    channel_id: String,
+    body_md: String,
+}
+
+async fn api_edit_message(
+    State(st): State<WebUiState>,
+    Path((space_str, message_id)): Path<(String, String)>,
+    Json(body): Json<EditMsgBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .edit_chat_message(space, &body.channel_id, &message_id, &body.body_md)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_delete_message(
+    State(st): State<WebUiState>,
+    Path((space_str, message_id)): Path<(String, String)>,
+    Query(q): Query<ChannelQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let ch = q.channel.unwrap_or_else(|| "general".into());
+    st.engine
+        .delete_chat_message(space, &ch, &message_id)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ReactMsgBody {
+    channel_id: String,
+    emoji: String,
+    added: bool,
+}
+
+async fn api_react_message(
+    State(st): State<WebUiState>,
+    Path((space_str, message_id)): Path<(String, String)>,
+    Json(body): Json<ReactMsgBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .react_chat_message(space, &body.channel_id, &message_id, &body.emoji, body.added)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct PinMsgBody {
+    channel_id: String,
+    pinned: bool,
+}
+
+async fn api_pin_message(
+    State(st): State<WebUiState>,
+    Path((space_str, message_id)): Path<(String, String)>,
+    Json(body): Json<PinMsgBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .pin_chat_message(space, &body.channel_id, &message_id, body.pinned)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct EphQuery {
+    room: Option<String>,
+}
+
+async fn api_list_ephemeral(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<EphQuery>,
+) -> Result<Json<Vec<EphemeralMessageView>>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let room = q.room.unwrap_or_else(|| "general".into());
+    if let Some(rt) = st.get_realtime() {
+        let _ = rt.join_ephemeral_room(&st.engine, tid, &room).await;
+    }
+    Ok(Json(st.engine.list_ephemeral_in_ram(tid, &room)))
+}
+
+#[derive(Deserialize)]
+struct SendEphBody {
+    room: String,
+    body: String,
+}
+
+async fn api_send_ephemeral(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<SendEphBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some(rt) = st.get_realtime() {
+        let _ = rt.join_ephemeral_room(&st.engine, tid, &body.room).await;
+        rt.send_ephemeral_message(&st.engine, tid, &body.room, &body.body)
+            .await
+            .map_err(internal_err)?;
+    } else {
+        st.engine.record_ephemeral_in_ram(EphemeralMessageView {
+            team_id: tid.encode(),
+            room_name: body.room,
+            sender_user_id: st.engine.user_id().encode(),
+            body: body.body,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        });
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_wipe_ephemeral(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<EphQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let room = q.room.unwrap_or_else(|| "general".into());
+    st.engine.wipe_ephemeral_room(tid, &room);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_list_issues(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(filter): Query<crate::local_db::IssueSearchFilter>,
+) -> Result<Json<Vec<crate::local_db::IssueView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let issues = st
+        .engine
+        .db
+        .advanced_search_issues(&space, &filter)
+        .map_err(internal_err)?;
+    Ok(Json(issues))
+}
+
+async fn api_delete_issue(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .delete_issue_in_space(space, &issue_id)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum BulkIssueAction {
+    SetStatus { status: String },
+    SetPriority { priority: String },
+    SetAssignee { assignee_id: Option<String> },
+    AddTag { tag: String },
+    RemoveTag { tag: String },
+    Delete,
+}
+
+#[derive(Deserialize)]
+struct BulkIssuesBody {
+    issue_ids: Vec<String>,
+    #[serde(flatten)]
+    op: BulkIssueAction,
+}
+
+async fn api_bulk_issues(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<BulkIssuesBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let mut updated = 0usize;
+    for iid in &body.issue_ids {
+        match &body.op {
+            BulkIssueAction::SetStatus { status } => {
+                st.engine
+                    .update_issue_field_in_space(space, iid, IssueScalarField::Status(status.clone()))
+                    .await
+                    .map_err(internal_err)?;
+            }
+            BulkIssueAction::SetPriority { priority } => {
+                st.engine
+                    .update_issue_field_in_space(
+                        space,
+                        iid,
+                        IssueScalarField::Priority(priority.clone()),
+                    )
+                    .await
+                    .map_err(internal_err)?;
+            }
+            BulkIssueAction::SetAssignee { assignee_id } => {
+                let uid = assignee_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(UserId::decode)
+                    .transpose()
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                st.engine
+                    .update_issue_field_in_space(space, iid, IssueScalarField::Assignee(uid))
+                    .await
+                    .map_err(internal_err)?;
+            }
+            BulkIssueAction::AddTag { tag } => {
+                st.engine
+                    .set_issue_tag_in_space(space, iid, tag, true)
+                    .await
+                    .map_err(internal_err)?;
+            }
+            BulkIssueAction::RemoveTag { tag } => {
+                st.engine
+                    .set_issue_tag_in_space(space, iid, tag, false)
+                    .await
+                    .map_err(internal_err)?;
+            }
+            BulkIssueAction::Delete => {
+                st.engine
+                    .delete_issue_in_space(space, iid)
+                    .await
+                    .map_err(internal_err)?;
+            }
+        }
+        updated += 1;
+    }
+    Ok(Json(serde_json::json!({ "updated": updated })))
+}
+
+#[derive(Serialize)]
+struct IssueDetailResp {
+    issue: crate::local_db::IssueView,
+    comments: Vec<crate::local_db::IssueCommentView>,
+    activity: Vec<crate::local_db::IssueActivityView>,
+    git_links: Vec<(String, String, String)>,
+    links: Vec<crate::local_db::IssueLinkView>,
+    referencing_prs: Vec<crate::local_db::PullRequestView>,
+}
+
+async fn api_get_issue_detail(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+) -> Result<Json<IssueDetailResp>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let issue = match st.engine.db.get_issue(&space, &issue_id).map_err(internal_err)? {
+        Some(v) => v,
+        None => st
+            .engine
+            .db
+            .get_issue_by_key(&space, &issue_id)
+            .map_err(internal_err)?
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "issue not found".into()))?,
+    };
+    let comments = st
+        .engine
+        .db
+        .list_issue_comments(&space, &issue.issue_id)
+        .map_err(internal_err)?;
+    let activity = st
+        .engine
+        .db
+        .get_issue_activity(&space, &issue.issue_id)
+        .map_err(internal_err)?;
+    let git_links = st
+        .engine
+        .db
+        .list_git_links_for_issue(&space, &issue.issue_key)
+        .map_err(internal_err)?;
+    let links = st
+        .engine
+        .db
+        .list_issue_links(&space, &issue.issue_id)
+        .map_err(internal_err)?;
+    let all_prs = st
+        .engine
+        .db
+        .list_pull_requests(&space, None)
+        .map_err(internal_err)?;
+    let referencing_prs = all_prs
+        .into_iter()
+        .filter(|pr| {
+            let text = format!("{}\n{}", pr.title, pr.description_md);
+            extract_issue_keys(&text)
+                .into_iter()
+                .chain(extract_closing_issue_keys(&text))
+                .any(|k| k.eq_ignore_ascii_case(&issue.issue_key))
+        })
+        .collect();
+    Ok(Json(IssueDetailResp {
+        issue,
+        comments,
+        activity,
+        git_links,
+        links,
+        referencing_prs,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateIssueBody {
+    title: String,
+    status: String,
+    priority: String,
+    assignee_id: Option<String>,
+    description_md: String,
+    tags: Vec<String>,
+    custom_fields: Vec<(String, String)>,
+}
+
+async fn api_create_issue(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<CreateIssueBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let assignee = body
+        .assignee_id
+        .as_deref()
+        .map(UserId::decode)
+        .transpose()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (id, key) = st
+        .engine
+        .create_issue_in_space(
+            space,
+            &body.title,
+            &body.status,
+            &body.priority,
+            assignee,
+            &body.description_md,
+            body.tags,
+            body.custom_fields,
+        )
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "issue_id": id, "issue_key": key })))
+}
+
+async fn api_update_issue_field(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+    Json(field): Json<IssueScalarField>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .update_issue_field_in_space(space, &issue_id, field)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ToggleTagBody {
+    tag: String,
+    added: bool,
+}
+
+async fn api_toggle_issue_tag(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+    Json(body): Json<ToggleTagBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .set_issue_tag_in_space(space, &issue_id, &body.tag, body.added)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct CustomFieldBody {
+    key: String,
+    value: Option<String>,
+}
+
+async fn api_set_issue_custom_field(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+    Json(body): Json<CustomFieldBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .set_issue_custom_field_in_space(space, &issue_id, &body.key, body.value)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct CommentBody {
+    body_md: String,
+}
+
+async fn api_add_issue_comment(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+    Json(body): Json<CommentBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .add_issue_comment_in_space(space, &issue_id, &body.body_md)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct AddIssueLinkBody {
+    /// "parent_of" | "child_of" | "blocks" | "blocked_by" | "references"
+    relation: String,
+    target_kind: String, // "issue" | "git_commit" | "file" | "calendar_event"
+    target_id: String,   // issue_id/key, commit_oid, file path, or calendar event_id
+    repo_name: Option<String>,
+    ref_name: Option<String>,
+}
+
+async fn api_add_issue_link(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+    Json(body): Json<AddIssueLinkBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let mut source_id = issue_id.clone();
+    let (rel, target) = match body.relation.as_str() {
+        "child_of" => {
+            if body.target_kind != "issue" {
+                return Err((StatusCode::BAD_REQUEST, "child_of only applies to issues".into()));
+            }
+            let target_issue = st
+                .engine
+                .db
+                .get_issue(&space, &body.target_id)
+                .map_err(internal_err)?
+                .or_else(|| st.engine.db.get_issue_by_key(&space, &body.target_id).ok().flatten())
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "target issue not found".into()))?;
+            source_id = target_issue.issue_id;
+            (
+                IssueLinkRelation::Parent,
+                IssueLinkTarget::Issue { issue_id },
+            )
+        }
+        "blocked_by" => {
+            if body.target_kind != "issue" {
+                return Err((StatusCode::BAD_REQUEST, "blocked_by only applies to issues".into()));
+            }
+            let target_issue = st
+                .engine
+                .db
+                .get_issue(&space, &body.target_id)
+                .map_err(internal_err)?
+                .or_else(|| st.engine.db.get_issue_by_key(&space, &body.target_id).ok().flatten())
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "target issue not found".into()))?;
+            source_id = target_issue.issue_id;
+            (
+                IssueLinkRelation::Blocks,
+                IssueLinkTarget::Issue { issue_id },
+            )
+        }
+        other => {
+            let rel = match other {
+                "parent" | "parent_of" => IssueLinkRelation::Parent,
+                "blocks" => IssueLinkRelation::Blocks,
+                _ => IssueLinkRelation::References,
+            };
+            let target = match body.target_kind.as_str() {
+                "issue" => {
+                    let target_issue = st
+                        .engine
+                        .db
+                        .get_issue(&space, &body.target_id)
+                        .map_err(internal_err)?
+                        .or_else(|| st.engine.db.get_issue_by_key(&space, &body.target_id).ok().flatten())
+                        .ok_or_else(|| (StatusCode::NOT_FOUND, "target issue not found".into()))?;
+                    IssueLinkTarget::Issue {
+                        issue_id: target_issue.issue_id,
+                    }
+                }
+                "git_commit" => IssueLinkTarget::GitCommit {
+                    repo_name: body.repo_name.unwrap_or_default(),
+                    ref_name: body.ref_name.unwrap_or_else(|| "HEAD".into()),
+                    commit_oid: body.target_id,
+                },
+                "file" => IssueLinkTarget::File {
+                    path: body.target_id,
+                },
+                "calendar_event" => IssueLinkTarget::CalendarEvent {
+                    event_id: body.target_id,
+                },
+                _ => return Err((StatusCode::BAD_REQUEST, "unsupported target_kind".into())),
+            };
+            (rel, target)
+        }
+    };
+    let link_id = st
+        .engine
+        .add_issue_link_in_space(space, &source_id, rel, target)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "link_id": link_id })))
+}
+
+async fn api_remove_issue_link(
+    State(st): State<WebUiState>,
+    Path((space_str, _issue_id, link_id)): Path<(String, String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .remove_issue_link_in_space(space, &link_id)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct SaveDescBody {
+    content: String,
+}
+
+async fn api_save_issue_description(
+    State(st): State<WebUiState>,
+    Path((space_str, issue_id)): Path<(String, String)>,
+    Json(body): Json<SaveDescBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .replace_issue_description_crdt_in_space(space, &issue_id, &body.content)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_merged_calendar(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<crate::local_db::CalendarEventView>>, (StatusCode, String)> {
+    let personal = SpaceId::Personal(st.engine.user_id());
+    if st.engine.db.get_sync_cursor(&personal).unwrap_or(0) == 0 {
+        let _ = st.engine.sync_space(personal).await;
+    }
+    if let Ok(memberships) = st.engine.list_my_teams().await {
+        for m in memberships {
+            let space = SpaceId::Team(m.team_id);
+            if st.engine.db.get_sync_cursor(&space).unwrap_or(0) == 0 {
+                let _ = st.engine.sync_space(space).await;
+            }
+        }
+    }
+    Ok(Json(
+        st.engine
+            .db
+            .list_merged_calendar_events(&[])
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct UpsertCalBody {
+    event_id: Option<String>,
+    invite_uid: Option<String>,
+    title: String,
+    start_ms: i64,
+    end_ms: i64,
+    timezone: String,
+    rrule: Option<String>,
+    location: String,
+    description: String,
+}
+
+async fn api_upsert_calendar(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<UpsertCalBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let eid = st
+        .engine
+        .upsert_calendar_event(
+            space,
+            body.event_id,
+            body.invite_uid,
+            &body.title,
+            body.start_ms,
+            body.end_ms,
+            &body.timezone,
+            body.rrule,
+            &body.location,
+            &body.description,
+        )
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "event_id": eid })))
+}
+
+async fn api_delete_calendar(
+    State(st): State<WebUiState>,
+    Path((space_str, event_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .delete_calendar_event(space, &event_id)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RsvpBody {
+    invite: CalendarInviteDetails,
+    status: RsvpStatus,
+    notify_source: bool,
+}
+
+async fn api_rsvp_invite(
+    State(st): State<WebUiState>,
+    Json(body): Json<RsvpBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    st.engine
+        .respond_to_calendar_invite(&body.invite, body.status, body.notify_source)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_list_files(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<Vec<crate::local_db::FileEntryView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    Ok(Json(st.engine.db.list_files(&space).map_err(internal_err)?))
+}
+
+#[derive(Deserialize)]
+struct UploadFileBody {
+    path: String,
+    mime_type: String,
+    content_base64: String,
+    parent_version_id: Option<String>,
+}
+
+async fn api_upload_file(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<UploadFileBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use base64::Engine as _;
+    let space = parse_space(&space_str)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&body.content_base64)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let ver = st
+        .engine
+        .upload_file(
+            space,
+            &body.path,
+            &body.mime_type,
+            &bytes,
+            body.parent_version_id,
+            false,
+        )
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "version_id": ver })))
+}
+
+#[derive(Deserialize)]
+struct PathQuery {
+    path: String,
+}
+
+async fn api_delete_file(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .delete_file(space, &q.path)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct LiveDocBody {
+    path: String,
+    content: String,
+}
+
+async fn api_get_live_doc(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let content = match st
+        .engine
+        .db
+        .get_live_doc(&space, &q.path)
+        .map_err(internal_err)?
+    {
+        Some((_, md)) => md,
+        None => {
+            // Fall back to downloading plain .md file if not yet CRDT-initialized
+            match st.engine.download_file(space, &q.path).await {
+                Ok((_, bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(_) => String::new(),
+            }
+        }
+    };
+    Ok(Json(serde_json::json!({ "path": q.path, "content": content })))
+}
+
+async fn api_create_live_doc(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<LiveDocBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let ver = st
+        .engine
+        .upload_file(
+            space,
+            &body.path,
+            "text/markdown",
+            body.content.as_bytes(),
+            None,
+            true,
+        )
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "version_id": ver })))
+}
+
+async fn api_save_live_doc(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<LiveDocBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .replace_live_doc_crdt(space, &body.path, &body.content)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_download_file(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let (mime, bytes) = st
+        .engine
+        .download_file(space, &q.path)
+        .await
+        .map_err(internal_err)?;
+    let filename = q.path.rsplit('/').next().unwrap_or("download");
+    let disp = format!("attachment; filename=\"{}\"", filename.replace('"', "_"));
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(&mime)
+                    .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disp).unwrap_or(HeaderValue::from_static("attachment")),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("sandbox; default-src 'none'"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn api_preview_image(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let (mime, bytes) = st
+        .engine
+        .download_file(space, &q.path)
+        .await
+        .map_err(internal_err)?;
+    let lower = q.path.to_ascii_lowercase();
+    let effective_mime: &str = match mime.as_str() {
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf" => {
+            mime.as_str()
+        }
+        "application/octet-stream" | "" => {
+            if lower.ends_with(".png") {
+                "image/png"
+            } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                "image/jpeg"
+            } else if lower.ends_with(".webp") {
+                "image/webp"
+            } else if lower.ends_with(".gif") {
+                "image/gif"
+            } else if lower.ends_with(".pdf") {
+                "application/pdf"
+            } else {
+                "application/octet-stream"
+            }
+        }
+        _ => "application/octet-stream",
+    };
+    let safe_inline = matches!(
+        effective_mime,
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+    );
+    let disp = if safe_inline { "inline" } else { "attachment" };
+    let csp = if effective_mime == "application/pdf" {
+        "frame-ancestors 'self'"
+    } else {
+        "sandbox; default-src 'none'"
+    };
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, effective_mime),
+            (header::CONTENT_DISPOSITION, disp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, csp),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn api_git_pre_commit_hook() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/x-shellscript"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"pre-commit\"",
+            ),
+        ],
+        PRE_COMMIT_HOOK,
+    )
+}
+
+async fn api_list_git_repos(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<Vec<crate::local_db::GitRepoView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    Ok(Json(
+        st.engine.db.list_git_repos(&space).map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateRepoBody {
+    repo_name: String,
+    description: String,
+}
+
+async fn api_create_git_repo(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<CreateRepoBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let id = st
+        .engine
+        .create_git_repo(tid, &body.repo_name, &body.description)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "repo_id": id })))
+}
+
+#[derive(Deserialize)]
+struct CommitsQuery {
+    r#ref: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+async fn api_git_commits(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<CommitsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let paged = q.offset.is_some() || q.limit.is_some();
+    let page = browse_commits_paged(
+        &st.engine,
+        tid,
+        &repo,
+        q.r#ref.as_deref(),
+        q.offset.unwrap_or(0),
+        q.limit.unwrap_or(20),
+    )
+    .await
+    .map_err(internal_err)?;
+    if paged {
+        Ok(Json(serde_json::to_value(page).map_err(internal_err)?))
+    } else {
+        Ok(Json(serde_json::to_value(page.commits).map_err(internal_err)?))
+    }
+}
+
+async fn api_git_branches(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+) -> Result<Json<Vec<crate::git_http::GitBranchInfo>>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(
+        browse_branches(&st.engine, tid, &repo)
+            .await
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct OidQuery {
+    oid: String,
+}
+
+async fn api_git_commit_prs(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<OidQuery>,
+) -> Result<Json<Vec<crate::local_db::PullRequestView>>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(
+        find_prs_for_commit(&st.engine, tid, &repo, &q.oid)
+            .await
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateBranchBody {
+    name: String,
+    from_ref: String,
+}
+
+async fn api_git_create_branch(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Json(body): Json<CreateBranchBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let oid = create_git_branch(&st.engine, tid, &repo, &body.name, &body.from_ref)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "oid": oid })))
+}
+
+#[derive(Deserialize)]
+struct CompareQuery {
+    base: String,
+    head: String,
+}
+
+async fn api_git_compare(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<CompareQuery>,
+) -> Result<Json<crate::git_http::GitCompareSummary>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(
+        compare_git_branches(&st.engine, tid, &repo, &q.base, &q.head)
+            .await
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct PrListQuery {
+    repo: Option<String>,
+}
+
+async fn api_list_prs(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PrListQuery>,
+) -> Result<Json<Vec<crate::local_db::PullRequestView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    Ok(Json(
+        st.engine
+            .db
+            .list_pull_requests(&space, q.repo.as_deref())
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreatePrBody {
+    repo_name: String,
+    title: String,
+    description_md: String,
+    source_branch: String,
+    target_branch: String,
+}
+
+async fn api_create_pr(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<CreatePrBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let (pr_id, pr_key) = st
+        .engine
+        .create_pull_request(
+            tid,
+            &body.repo_name,
+            &body.title,
+            &body.description_md,
+            &body.source_branch,
+            &body.target_branch,
+        )
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "pr_id": pr_id, "pr_key": pr_key })))
+}
+
+#[derive(Serialize)]
+struct PrDetailResp {
+    pr: crate::local_db::PullRequestView,
+    reviews: Vec<crate::local_db::PrReviewView>,
+    compare: Option<crate::git_http::GitCompareSummary>,
+}
+
+async fn api_get_pr_detail(
+    State(st): State<WebUiState>,
+    Path((space_str, pr_id)): Path<(String, String)>,
+) -> Result<Json<PrDetailResp>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let space = SpaceId::Team(tid);
+    let pr = st
+        .engine
+        .db
+        .get_pull_request(&space, &pr_id)
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "pull request not found".into()))?;
+    let reviews = st
+        .engine
+        .db
+        .list_pr_reviews(&space, &pr.pr_id)
+        .map_err(internal_err)?;
+    let compare = compare_git_branches(
+        &st.engine,
+        tid,
+        &pr.repo_name,
+        &pr.target_branch,
+        &pr.source_branch,
+    )
+    .await
+    .ok();
+    Ok(Json(PrDetailResp {
+        pr,
+        reviews,
+        compare,
+    }))
+}
+
+#[derive(Deserialize)]
+struct ReviewPrBody {
+    verdict: PrReviewVerdict,
+    body_md: String,
+}
+
+async fn api_review_pr(
+    State(st): State<WebUiState>,
+    Path((space_str, pr_id)): Path<(String, String)>,
+    Json(body): Json<ReviewPrBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pr = st
+        .engine
+        .db
+        .get_pull_request(&SpaceId::Team(tid), &pr_id)
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "pull request not found".into()))?;
+    let rid = st
+        .engine
+        .review_pull_request(tid, &pr.pr_id, body.verdict, &body.body_md)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "review_id": rid })))
+}
+
+async fn api_merge_pr(
+    State(st): State<WebUiState>,
+    Path((space_str, pr_id)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let space = SpaceId::Team(tid);
+    let pr = st
+        .engine
+        .db
+        .get_pull_request(&space, &pr_id)
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "pull request not found".into()))?;
+    if pr.state != PrState::Open {
+        return Err((StatusCode::BAD_REQUEST, "pull request is not open".into()));
+    }
+    let merge_oid = merge_git_branches(
+        &st.engine,
+        tid,
+        &pr.repo_name,
+        &pr.source_branch,
+        &pr.target_branch,
+        &pr.pr_key,
+        &pr.title,
+    )
+    .await
+    .map_err(internal_err)?;
+    st.engine
+        .set_pull_request_state(tid, &pr.pr_id, PrState::Merged, Some(merge_oid.clone()))
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "merged_commit_oid": merge_oid })))
+}
+
+async fn api_close_pr(
+    State(st): State<WebUiState>,
+    Path((space_str, pr_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let pr = st
+        .engine
+        .db
+        .get_pull_request(&SpaceId::Team(tid), &pr_id)
+        .map_err(internal_err)?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "pull request not found".into()))?;
+    st.engine
+        .set_pull_request_state(tid, &pr.pr_id, PrState::Closed, None)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+struct RefItem {
+    kind: String, // "issue" | "pr"
+    space_id: String,
+    key: String,
+    title: String,
+    status: String,
+    repo_name: Option<String>,
+}
+
+async fn api_refs_all(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<RefItem>>, (StatusCode, String)> {
+    let mut spaces = vec![SpaceId::Personal(st.engine.user_id())];
+    if let Ok(teams) = st.engine.list_my_teams().await {
+        for t in teams {
+            spaces.push(SpaceId::Team(t.team_id));
+        }
+    }
+    let mut out = Vec::new();
+    for sp in spaces {
+        let sp_str = sp.as_str_id();
+        if let Ok(issues) = st.engine.db.list_issues(&sp) {
+            for i in issues {
+                out.push(RefItem {
+                    kind: "issue".into(),
+                    space_id: sp_str.clone(),
+                    key: i.issue_key,
+                    title: i.title,
+                    status: i.status,
+                    repo_name: None,
+                });
+            }
+        }
+        if let Ok(prs) = st.engine.db.list_pull_requests(&sp, None) {
+            for p in prs {
+                out.push(RefItem {
+                    kind: "pr".into(),
+                    space_id: sp_str.clone(),
+                    key: p.pr_key,
+                    title: p.title,
+                    status: format!("{:?}", p.state).to_lowercase(),
+                    repo_name: Some(p.repo_name),
+                });
+            }
+        }
+    }
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct TreeQuery {
+    r#ref: Option<String>,
+    path: Option<String>,
+}
+
+async fn api_git_tree(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<TreeQuery>,
+) -> Result<Json<Vec<crate::git_http::GitTreeEntry>>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let r = q.r#ref.unwrap_or_else(|| "HEAD".into());
+    Ok(Json(
+        browse_tree(&st.engine, tid, &repo, &r, q.path.as_deref())
+            .await
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct BlobQuery {
+    r#ref: Option<String>,
+    path: String,
+}
+
+async fn api_git_blob(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<BlobQuery>,
+) -> Result<String, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let r = q.r#ref.unwrap_or_else(|| "HEAD".into());
+    browse_blob(&st.engine, tid, &repo, &r, &q.path)
+        .await
+        .map_err(internal_err)
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    oid: String,
+}
+
+async fn api_git_diff(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<DiffQuery>,
+) -> Result<String, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    browse_diff(&st.engine, tid, &repo, &q.oid)
+        .await
+        .map_err(internal_err)
+}
+
+async fn api_admin_users(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<encollab_proto::AdminUserSummary>>, (StatusCode, String)> {
+    Ok(Json(
+        st.engine.admin_list_users().await.map_err(internal_err)?,
+    ))
+}
+
+async fn api_admin_teams(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<encollab_proto::AdminTeamSummary>>, (StatusCode, String)> {
+    Ok(Json(
+        st.engine.admin_list_teams().await.map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct SetRoleBody {
+    target_user_id: String,
+    new_role: ServerRole,
+}
+
+async fn api_admin_set_role(
+    State(st): State<WebUiState>,
+    Json(body): Json<SetRoleBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uid = UserId::decode(&body.target_user_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .admin_set_user_role(uid, body.new_role)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_admin_delete_user(
+    State(st): State<WebUiState>,
+    Path(uid_str): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uid = UserId::decode(&uid_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .admin_delete_user(uid)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_admin_delete_team(
+    State(st): State<WebUiState>,
+    Path(tid_str): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let tid = TeamId::decode(&tid_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.engine
+        .admin_delete_team(tid)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_admin_invites(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<encollab_proto::AdminInviteSummary>>, (StatusCode, String)> {
+    Ok(Json(
+        st.engine.admin_list_invites().await.map_err(internal_err)?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct CreateInviteBody {
+    target_role: ServerRole,
+    #[serde(default = "default_invite_uses")]
+    uses: u32,
+    expires_hours: Option<u64>,
+}
+
+fn default_invite_uses() -> u32 {
+    1
+}
+
+async fn api_admin_create_invite(
+    State(st): State<WebUiState>,
+    Json(body): Json<CreateInviteBody>,
+) -> Result<Json<encollab_proto::CreateInviteResponse>, (StatusCode, String)> {
+    if body.target_role == ServerRole::Owner {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cannot create owner invites via the UI; use the server CLI".into(),
+        ));
+    }
+    Ok(Json(
+        st.engine
+            .admin_create_invite(body.target_role, body.uses.max(1), body.expires_hours)
+            .await
+            .map_err(internal_err)?,
+    ))
+}
+
+async fn api_admin_disable_invite(
+    State(st): State<WebUiState>,
+    Path(invite_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    st.engine
+        .admin_disable_invite(&invite_id)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}

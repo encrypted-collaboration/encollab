@@ -1,0 +1,133 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use tracing_subscriber::EnvFilter;
+
+use encollab_crypto::ServerRole;
+use encollab_server::{spawn_server, ServerStore};
+
+#[derive(Parser)]
+#[command(name = "encollab-server", about = "Zero-knowledge PQ-hybrid E2EE collaboration server")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the PQ-hybrid TLS 1.3 + mTLS server.
+    Serve {
+        #[arg(long, default_value = "./data/server")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = "0.0.0.0:8443")]
+        bind: SocketAddr,
+        #[arg(long, value_delimiter = ',', default_value = "localhost,127.0.0.1")]
+        dns_names: Vec<String>,
+    },
+    /// Root administrative CLI (manages OPRF invites without persisting plaintext).
+    Admin {
+        #[arg(long, default_value = "./data/server")]
+        data_dir: PathBuf,
+        #[command(subcommand)]
+        action: AdminCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum AdminCommands {
+    /// Generate a new OPRF-backed invite code (plaintext printed once and discarded).
+    InviteCreate {
+        #[arg(long, value_enum, default_value = "ordinary")]
+        role: CliRole,
+        #[arg(long, default_value_t = 1)]
+        uses: u32,
+        #[arg(long)]
+        expires_hours: Option<u64>,
+    },
+    /// List invite records (never contains plaintext codes).
+    InviteList,
+    /// Disable one invite by ID or all active invites.
+    InviteDisable {
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Print the Cluster CA certificate PEM for client pinning.
+    CaCert,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CliRole {
+    Ordinary,
+    Super,
+    Owner,
+}
+
+impl From<CliRole> for ServerRole {
+    fn from(r: CliRole) -> Self {
+        match r {
+            CliRole::Ordinary => ServerRole::Ordinary,
+            CliRole::Super => ServerRole::Super,
+            CliRole::Owner => ServerRole::Owner,
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Serve {
+            data_dir,
+            bind,
+            dns_names,
+        } => {
+            let store = ServerStore::open(&data_dir, &dns_names)?;
+            let running = spawn_server(bind, store).await?;
+            println!("encollab-server running on https://{}", running.local_addr);
+            tokio::signal::ctrl_c().await?;
+            running.shutdown();
+        }
+        Commands::Admin { data_dir, action } => {
+            let dns = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+            let store = ServerStore::open(&data_dir, &dns)?;
+            match action {
+                AdminCommands::InviteCreate {
+                    role,
+                    uses,
+                    expires_hours,
+                } => {
+                    let (invite_id, code) =
+                        store.admin_create_invite(role.into(), uses, expires_hours)?;
+                    println!("Invite created (plaintext is NOT stored on server):");
+                    println!("  ID:   {}", invite_id);
+                    println!("  Code: {}", code);
+                }
+                AdminCommands::InviteList => {
+                    for inv in store.admin_list_invites()? {
+                        println!(
+                            "{}  role={:?}  uses_left={}  disabled={}  expires={:?}",
+                            inv.invite_id,
+                            inv.target_role,
+                            inv.remaining_uses,
+                            inv.disabled,
+                            inv.expires_at_ms
+                        );
+                    }
+                }
+                AdminCommands::InviteDisable { id } => {
+                    let n = store.admin_disable_invites(id.as_deref())?;
+                    println!("Disabled {} invite(s).", n);
+                }
+                AdminCommands::CaCert => {
+                    print!("{}", store.ca_cert_pem());
+                }
+            }
+        }
+    }
+    Ok(())
+}

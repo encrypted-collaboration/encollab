@@ -1,0 +1,327 @@
+use serde::{Deserialize, Serialize};
+
+use encollab_crypto::{
+    BlindedInviteRequest, BlindedInviteResponse, ConsistencyProof, DeviceId, DevicePublicBundle,
+    EncryptedEnvelope, Hash32, HybridSignature, InclusionProof, MerkleRoot, SealedBox, ServerRole,
+    SignedTeamLink, SignedUserLink, TeamId, TeamRole, UserId,
+};
+
+use crate::events::{SignedEncryptedEvent, SignedGitRefHead, SpaceId};
+
+// ============================================================================
+// Auth / Registration / Multi-Device RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub challenge_nonce: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub invite_proof_tag: Vec<u8>, // 32 bytes
+    pub link1: SignedUserLink,
+    /// When true, `invite_proof_tag` is channel-bound to the server's TLS leaf certificate BLAKE3 hash.
+    #[serde(default)]
+    pub tls_cert_bound: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegisterResponse {
+    pub user_id: UserId,
+    pub device_id: DeviceId,
+    pub server_role: ServerRole,
+    pub client_cert_pem: String,
+    pub client_key_pem: String,
+    pub merkle_root: MerkleRoot,
+    pub merkle_leaf_index: u64,
+    #[serde(default)]
+    pub server_cert_pem: Option<String>,
+    #[serde(default)]
+    pub server_ca_pem: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitUserLinkRequest {
+    pub user_id: UserId,
+    pub link: SignedUserLink,
+    /// When provisioning a new device, request an mTLS cert for the newly added device_id.
+    pub issue_cert_for_device: Option<DeviceId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitUserLinkResponse {
+    pub merkle_root: MerkleRoot,
+    pub merkle_leaf_index: u64,
+    pub issued_cert_pem: Option<String>,
+    pub issued_key_pem: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserSigChainResponse {
+    pub user_id: UserId,
+    pub server_role: ServerRole,
+    pub links: Vec<SignedUserLink>,
+    pub merkle_root: MerkleRoot,
+}
+
+// ============================================================================
+// Owner Admin RPCs (Zero-Knowledge Metadata Only)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminUserSummary {
+    pub user_id: UserId,
+    pub server_role: ServerRole,
+    pub created_at_ms: i64,
+    pub bytes_used: u64,
+    pub active_devices: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminTeamSummary {
+    pub team_id: TeamId,
+    pub created_at_ms: i64,
+    pub bytes_used: u64,
+    pub member_count: u32,
+    pub current_epoch: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetUserRoleRequest {
+    pub target_user_id: UserId,
+    pub new_role: ServerRole,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AdminInviteSummary {
+    pub invite_id: String,
+    pub target_role: ServerRole,
+    pub remaining_uses: i64,
+    pub expires_at_ms: Option<i64>,
+    pub disabled: bool,
+    pub created_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    pub target_role: ServerRole,
+    pub uses: u32,
+    pub expires_hours: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateInviteResponse {
+    pub invite_id: String,
+    pub invite_code: String,
+    pub target_role: ServerRole,
+    pub remaining_uses: u32,
+    pub expires_at_ms: Option<i64>,
+}
+
+// ============================================================================
+// Team RPCs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTeamRequest {
+    pub link1: SignedTeamLink,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateTeamResponse {
+    pub team_id: TeamId,
+    pub merkle_root: MerkleRoot,
+    pub merkle_leaf_index: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitTeamLinkRequest {
+    pub team_id: TeamId,
+    pub link: SignedTeamLink,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitTeamLinkResponse {
+    pub merkle_root: MerkleRoot,
+    pub merkle_leaf_index: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TeamSigChainResponse {
+    pub team_id: TeamId,
+    pub links: Vec<SignedTeamLink>,
+    pub merkle_root: MerkleRoot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserTeamMembership {
+    pub team_id: TeamId,
+    pub role: TeamRole,
+    pub current_epoch: u32,
+}
+
+// ============================================================================
+// Event Sync, Snapshots & Realtime Stream
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppendEventsRequest {
+    pub space_id: SpaceId,
+    pub events: Vec<SignedEncryptedEvent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppendEventsResponse {
+    pub assigned_seqs: Vec<u64>,
+    pub head_seq: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FetchEventsRequest {
+    pub space_id: SpaceId,
+    pub after_seq: u64,
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FetchEventsResponse {
+    pub events: Vec<SignedEncryptedEvent>,
+    pub head_seq: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AllocateIssueSeqRequest {
+    pub team_id: TeamId,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AllocateIssueSeqResponse {
+    pub issue_number: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UploadSnapshotRequest {
+    pub space_id: SpaceId,
+    pub up_to_seq: u64,
+    pub epoch: u32,
+    pub author_user_id: UserId,
+    pub author_device_id: DeviceId,
+    pub blob_hash: Hash32,
+    pub signature: HybridSignature,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SnapshotRecord {
+    pub space_id: SpaceId,
+    pub up_to_seq: u64,
+    pub epoch: u32,
+    pub author_user_id: UserId,
+    pub author_device_id: DeviceId,
+    pub blob_hash: Hash32,
+    pub signature: HybridSignature,
+}
+
+// ============================================================================
+// Sealed Inbox (Contact Requests & Direct Invites)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboxSendRequest {
+    pub recipient_user_id: UserId,
+    pub sealed: SealedBox,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InboxMessage {
+    pub msg_id: u64,
+    pub created_at_ms: i64,
+    pub sealed: SealedBox,
+}
+
+// ============================================================================
+// Ephemeral Chat & Realtime Push Frames (WebSocket over PQ-hybrid mTLS)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RealtimeClientFrame {
+    SubscribeSpace { space_id: SpaceId },
+    UnsubscribeSpace { space_id: SpaceId },
+    JoinEphemeralRoom { team_id: TeamId, room_hash: Hash32 },
+    LeaveEphemeralRoom { team_id: TeamId, room_hash: Hash32 },
+    EphemeralMessage {
+        team_id: TeamId,
+        room_hash: Hash32,
+        epoch: u32,
+        sender_user_id: UserId,
+        sender_device_id: DeviceId,
+        envelope: EncryptedEnvelope,
+        signature: HybridSignature,
+    },
+    Ping,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RealtimeServerFrame {
+    NewEvent {
+        event: SignedEncryptedEvent,
+    },
+    TeamMembershipChanged {
+        team_id: TeamId,
+        new_sigchain_seq: u64,
+    },
+    TeamAccessRevoked {
+        team_id: TeamId,
+    },
+    NewInboxMessage {
+        msg_id: u64,
+    },
+    EphemeralBroadcast {
+        team_id: TeamId,
+        room_hash: Hash32,
+        epoch: u32,
+        sender_user_id: UserId,
+        sender_device_id: DeviceId,
+        envelope: EncryptedEnvelope,
+        signature: HybridSignature,
+    },
+    EphemeralPresence {
+        team_id: TeamId,
+        room_hash: Hash32,
+        active_users: Vec<UserId>,
+    },
+    Pong,
+}
+
+// ============================================================================
+// Git CAS Refs & Merkle Proofs
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitCasRefRequest {
+    pub expected_version: u64,
+    pub new_head: SignedGitRefHead,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitCasRefResponse {
+    pub accepted: bool,
+    pub current_version: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MerkleProofResponse {
+    pub root: MerkleRoot,
+    pub inclusion: Option<InclusionProof>,
+    pub consistency: Option<ConsistencyProof>,
+}
+
+// Re-export OPRF wire structs for convenience.
+pub type OprfEvalRequest = BlindedInviteRequest;
+pub type OprfEvalResponse = BlindedInviteResponse;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceProvisionBundle {
+    pub user_id: UserId,
+    pub new_device: DevicePublicBundle,
+    pub sas_code: String,
+}

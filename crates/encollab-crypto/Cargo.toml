@@ -1,0 +1,29 @@
+[package]
+name = "encollab-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fips203.workspace = true
+fips204.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+blake3.workspace = true
+argon2.workspace = true
+bech32.workspace = true
+bip39.workspace = true
+voprf.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true
+subtle.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+ciborium.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+x509-parser.workspace = true
