@@ -34,6 +34,13 @@ const EMBED_APP_CSS: &str = include_str!("../../../web/app.css");
 const EMBED_APP_JS: &str = include_str!("../../../web/app.js");
 const EMBED_SHEET_JS: &str = include_str!("../../../web/sheet.js");
 
+/// Workspace crate version from Cargo.toml, injected into the served Web UI.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn inject_app_version(contents: String) -> String {
+    contents.replace("{{ENCOLLAB_VERSION}}", APP_VERSION)
+}
+
 const PRE_COMMIT_HOOK: &str = r#"#!/bin/sh
 # encollab PII guard pre-commit hook — blocks commits using real email addresses
 email=$(git config user.email)
@@ -58,18 +65,23 @@ pub struct WebAssets {
 
 impl WebAssets {
     pub fn load(&self, filename: &str) -> String {
-        if let Some(dir) = &self.web_dir {
-            if let Ok(contents) = std::fs::read_to_string(dir.join(filename)) {
-                return contents;
-            }
+        let contents = if let Some(dir) = &self.web_dir {
+            std::fs::read_to_string(dir.join(filename)).ok()
+        } else {
+            None
         }
-        match filename {
+        .unwrap_or_else(|| match filename {
             "index.html" => EMBED_INDEX_HTML.to_string(),
             "onboarding.html" => EMBED_ONBOARDING_HTML.to_string(),
             "app.css" => EMBED_APP_CSS.to_string(),
             "app.js" => EMBED_APP_JS.to_string(),
             "sheet.js" => EMBED_SHEET_JS.to_string(),
             _ => String::new(),
+        });
+        if filename.ends_with(".html") {
+            inject_app_version(contents)
+        } else {
+            contents
         }
     }
 }
@@ -481,6 +493,7 @@ struct MeInfo {
     display_name: String,
     server_role: ServerRole,
     git_token: String,
+    version: String,
 }
 
 async fn api_me(State(st): State<WebUiState>) -> Json<MeInfo> {
@@ -490,6 +503,7 @@ async fn api_me(State(st): State<WebUiState>) -> Json<MeInfo> {
         display_name: st.engine.display_name(),
         server_role: st.engine.server_role(),
         git_token: st.engine.local_api_token(),
+        version: APP_VERSION.to_string(),
     })
 }
 

@@ -28,6 +28,7 @@
 <body>
 <div class="box">
   <h2>encollab <span style="font-size:12px;color:#56d364">Encrypted Collaboration</span></h2>
+  <div id="appVersion" class="mono" style="margin:-2px 0 10px">v{{ENCOLLAB_VERSION}}</div>
   <p id="subtitle">Loading local daemon state...</p>
   <div id="tabBar" class="tabs" style="display:none">
     <button class="tab active" onclick="setMode('register',this)">New Account (Invite)</button>
@@ -45,6 +46,7 @@ async function loadState() {
   const res = await fetch('/setup/status');
   const st = await res.json();
   if (st.unlocked) { window.location.reload(); return; }
+  if (st.version) document.getElementById('appVersion').textContent = 'v' + st.version;
   defaultSrv = st.default_server_url || '';
   const area = document.getElementById('formArea');
   if (st.has_keystore) {
