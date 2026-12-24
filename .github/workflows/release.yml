@@ -41,7 +41,7 @@ jobs:
           fi
 
       - name: Cache Cargo registry and target artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             .docker-cargo/registry/index
@@ -97,7 +97,7 @@ jobs:
           tar -C stage-client -czf "dist/encollab-client-${TAG}-x86_64-linux-musl.tar.gz" .
 
       - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-linux-musl
           path: dist/*
@@ -108,7 +108,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Determine version label
         id: ver
