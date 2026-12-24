@@ -9,7 +9,7 @@
 
 ## Quick Deploy (Prebuilt Releases)
 
-Download the archive for your platform from the **GitHub Releases** page. Verify downloads with `SHA256SUMS.txt` if desired.
+Download only the **client** or **server** archive for your platform from the **GitHub Releases** page, or from the matching `encollab-client` / `encollab-server` workflow artifact. Verify downloads with `SHA256SUMS.txt`, `SHA256SUMS-client.txt`, or `SHA256SUMS-server.txt` if desired.
 
 ### Server — Linux x64 (systemd)
 

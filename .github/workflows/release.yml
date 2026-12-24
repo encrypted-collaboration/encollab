@@ -92,24 +92,30 @@ jobs:
       - name: Package split server and client tarballs
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
-          mkdir -p dist stage-server stage-client
+          mkdir -p dist-server dist-client stage-server stage-client
 
           cp target/x86_64-unknown-linux-musl/release/encollab-server stage-server/
           cp README.md stage-server/
           cp deploy/encollab-server.service stage-server/
           cp deploy/install-server.sh stage-server/
           chmod +x stage-server/install-server.sh
-          tar -C stage-server -czf "dist/encollab-server-${TAG}-x86_64-linux-musl.tar.gz" .
+          tar -C stage-server -czf "dist-server/encollab-server-${TAG}-x86_64-linux-musl.tar.gz" .
 
           cp target/x86_64-unknown-linux-musl/release/encollab-client stage-client/
           cp README.md stage-client/
-          tar -C stage-client -czf "dist/encollab-client-${TAG}-x86_64-linux-musl.tar.gz" .
+          tar -C stage-client -czf "dist-client/encollab-client-${TAG}-x86_64-linux-musl.tar.gz" .
 
-      - name: Upload Linux release artifacts
+      - name: Upload Linux server artifact
         uses: actions/upload-artifact@v7
         with:
-          name: release-linux-musl
-          path: dist/*
+          name: encollab-server-linux-musl
+          path: dist-server/*
+
+      - name: Upload Linux client artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: encollab-client-linux-musl
+          path: dist-client/*
 
   build-windows:
     name: Build Windows x64 (MSVC)
@@ -153,21 +159,27 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
-          New-Item -ItemType Directory -Force -Path dist, stage-server, stage-client | Out-Null
+          New-Item -ItemType Directory -Force -Path dist-server, dist-client, stage-server, stage-client | Out-Null
 
           Copy-Item target/x86_64-pc-windows-msvc/release/encollab-server.exe stage-server/
           Copy-Item README.md stage-server/
-          Compress-Archive -Path stage-server/* -DestinationPath "dist/encollab-server-$tag-x86_64-windows.zip" -Force
+          Compress-Archive -Path stage-server/* -DestinationPath "dist-server/encollab-server-$tag-x86_64-windows.zip" -Force
 
           Copy-Item target/x86_64-pc-windows-msvc/release/encollab-client.exe stage-client/
           Copy-Item README.md stage-client/
-          Compress-Archive -Path stage-client/* -DestinationPath "dist/encollab-client-$tag-x86_64-windows.zip" -Force
+          Compress-Archive -Path stage-client/* -DestinationPath "dist-client/encollab-client-$tag-x86_64-windows.zip" -Force
 
-      - name: Upload Windows release artifacts
+      - name: Upload Windows server artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-windows
-          path: dist/*
+          name: encollab-server-windows
+          path: dist-server/*
+
+      - name: Upload Windows client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: encollab-client-windows
+          path: dist-client/*
 
   publish:
     name: Publish GitHub Release
@@ -175,33 +187,55 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download all release artifacts
+      - name: Download server artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
+          pattern: encollab-server-*
+          path: dist-server
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        run: |
-          cd dist
-          sha256sum encollab-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+      - name: Download client artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: encollab-client-*
+          path: dist-client
+          merge-multiple: true
 
-      - name: Upload combined checksums & archives artifact
+      - name: Generate split checksums
+        run: |
+          mkdir -p dist-release
+          (cd dist-server && sha256sum encollab-server-* > SHA256SUMS-server.txt && cat SHA256SUMS-server.txt)
+          (cd dist-client && sha256sum encollab-client-* > SHA256SUMS-client.txt && cat SHA256SUMS-client.txt)
+          cp dist-server/* dist-client/* dist-release/
+          (cd dist-release && sha256sum encollab-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload server checksums and archives
         uses: actions/upload-artifact@v4
         with:
-          name: release-all
-          path: dist/*
+          name: encollab-server
+          path: dist-server/*
+
+      - name: Upload client checksums and archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: encollab-client
+          path: dist-client/*
 
       - name: Create GitHub Release (on v* tags)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: dist-release/*
           generate_release_notes: true
           body: |
             Standalone post-quantum hybrid E2EE binaries with web assets embedded.
 
-            - **Linux x64 (`linux-musl`):** fully static binaries (`encollab-server`, `encollab-client`)
-            - **Windows x64 (`msvc`):** standalone executables (`encollab-server.exe`, `encollab-client.exe`)
+            Download only the archive you need:
+            - **Server:** `encollab-server-<tag>-x86_64-linux-musl.tar.gz` or `encollab-server-<tag>-x86_64-windows.zip`
+            - **Client:** `encollab-client-<tag>-x86_64-linux-musl.tar.gz` or `encollab-client-<tag>-x86_64-windows.zip`
+
+            Workflow artifacts are also split: download `encollab-client` or `encollab-server` without the other binary.
+
+            - **Linux x64 (`linux-musl`):** fully static binaries
+            - **Windows x64 (`msvc`):** standalone executables
             - **Note:** Clients using the Git Smart HTTP bridge require `git` installed on `PATH`.
