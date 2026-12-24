@@ -89,8 +89,55 @@ function toast(msg, isErr = false) {
   window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3400);
 }
 
+const OS_NOTIF_KEY = 'encollab.osNotifications';
+
+function osNotificationsEnabled() {
+  return localStorage.getItem(OS_NOTIF_KEY) !== '0';
+}
+
+function setOsNotificationsEnabled(enabled) {
+  localStorage.setItem(OS_NOTIF_KEY, enabled ? '1' : '0');
+}
+
+async function ensureOsNotificationPermission() {
+  if (!osNotificationsEnabled() || typeof Notification === 'undefined') return false;
+  if (Notification.permission === 'granted') return true;
+  if (Notification.permission === 'denied') return false;
+  try {
+    return (await Notification.requestPermission()) === 'granted';
+  } catch (_) {
+    return false;
+  }
+}
+
+function showOsNotification(title, body, tag) {
+  if (!osNotificationsEnabled() || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  try {
+    const n = new Notification(title, { body, tag, silent: false });
+    n.onclick = () => { window.focus(); n.close(); };
+  } catch (_) {}
+}
+
+function reminderSelectHtml(id, selected) {
+  const value = selected == null ? 30 : Number(selected);
+  const options = [
+    [-1, 'No reminder'],
+    [0, 'At start of event'],
+    [5, '5 minutes before'],
+    [10, '10 minutes before'],
+    [15, '15 minutes before'],
+    [30, '30 minutes before'],
+    [60, '1 hour before'],
+    [1440, '1 day before'],
+  ];
+  return `<select id="${id}">${options.map(([v, label]) =>
+    `<option value="${v}" ${v === value ? 'selected' : ''}>${label}</option>`
+  ).join('')}</select>`;
+}
+
 function resolveName(uid) {
   if (!uid) return 'Unassigned';
+  if (uid === 'reminder') return 'Reminder';
   if (state.me && uid === state.me.user_id) return state.me.display_name + ' (you)';
   const c = state.contacts.find(x => x.user_id === uid);
   return c ? `${c.display_name} (${uid.slice(0, 10)}...)` : uid.slice(0, 14) + '...';
@@ -659,8 +706,15 @@ function connectLocalWs() {
       if (msg.kind === 'chat_message' && msg.payload) {
         handleIncomingChatNotification(msg.space_id, JSON.parse(msg.payload));
       }
+      if (msg.kind === 'calendar_reminder' && msg.payload) {
+        handleCalendarReminder(msg.space_id, JSON.parse(msg.payload));
+      }
+      if (msg.kind === 'alert') {
+        showOsNotification('encollab security alert', 'A security alert was recorded.', `alert:${msg.space_id}`);
+      }
       if (msg.kind === 'team_revoked') {
         toast(`Access revoked for team ${msg.space_id}`, true);
+        showOsNotification('Removed from team', `Access revoked for team ${spaceLabel(msg.space_id)}`, `revoke:${msg.space_id}`);
         if (state.call.active && state.call.teamId === msg.space_id) hangupCall();
         await refreshSpaces();
       } else if (msg.kind === 'membership_changed' || msg.kind === 'inbox') {
@@ -668,7 +722,12 @@ function connectLocalWs() {
         await refreshSpaces();
         if (msg.kind === 'membership_changed') {
           const added = state.teams.find(t => t.team_id === msg.space_id && !prevTeams.has(t.team_id));
-          if (added) toast(`Added to team ${added.name || added.team_id}`);
+          if (added) {
+            toast(`Added to team ${added.name || added.team_id}`);
+            showOsNotification('Added to team', added.name || added.team_id, `team:${added.team_id}`);
+          }
+        } else if (msg.kind === 'inbox') {
+          showOsNotification('New sealed message', 'A contact request or sealed note arrived.', 'inbox');
         }
       } else if (msg.kind === 'event' && state.teams.some(t => !t.name && t.team_id === msg.space_id)) {
         await refreshSpaces();
@@ -713,6 +772,34 @@ function handleIncomingChatNotification(spaceId, data) {
   if (state.chatNotifications.length > 30) state.chatNotifications.length = 30;
   updateChatNotifBadges(true);
   showChatNotifPopup(notif);
+  const who = resolveName(notif.author_id);
+  const kind = notif.is_ephemeral ? 'Ephemeral message' : 'New message';
+  showOsNotification(`${kind} from ${who}`, `${spaceLabel(notif.space_id)} · #${notif.channel_id}: ${notif.snippet}`, `chat:${notif.id}`);
+}
+
+function handleCalendarReminder(spaceId, data) {
+  if (!data) return;
+  const body = data.body || `Reminder: ${data.title || 'Calendar event'}`;
+  const notif = {
+    id: `reminder-${data.event_id || Date.now()}-${data.occurrence_start_ms || Date.now()}`,
+    space_id: spaceId,
+    channel_id: 'general',
+    message_id: null,
+    parent_message_id: null,
+    author_id: 'reminder',
+    snippet: body,
+    is_ephemeral: true,
+    is_reminder: true,
+    event_id: data.event_id || null,
+    timestamp_ms: Date.now(),
+    unread: true,
+  };
+  state.chatNotifications.unshift(notif);
+  if (state.chatNotifications.length > 30) state.chatNotifications.length = 30;
+  updateChatNotifBadges(true);
+  showChatNotifPopup(notif);
+  showOsNotification(data.title || 'Calendar reminder', body, notif.id);
+  toast(body);
 }
 
 function updateChatNotifBadges(pulse = false) {
@@ -844,6 +931,12 @@ async function openChatNotification(notifId) {
   const popup = document.getElementById('chatNotifPopup');
   if (popup) popup.style.display = 'none';
 
+  if (n.is_reminder) {
+    state.tab = 'calendar';
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'calendar'));
+    await render();
+    return;
+  }
   state.space = n.space_id;
   const sel = document.getElementById('spaceSelect');
   if (sel) sel.value = n.space_id;
@@ -993,6 +1086,7 @@ async function init() {
   loadIssuePrefs();
   await refreshAllRefs();
   connectLocalWs();
+  if (osNotificationsEnabled()) ensureOsNotificationPermission();
   if (window.location.hash.startsWith('#/')) await applyHashRoute(window.location.hash);
   else await render();
 }
@@ -1713,6 +1807,7 @@ function openChatInviteModal() {
       <div><label class="field-label">End</label><input id="ciEnd" type="datetime-local" value="${end}" /></div>
     </div>
     <label class="field-label">Location</label><input id="ciLoc" placeholder="Encrypted Call" />
+    <label class="field-label">Remind me</label>${reminderSelectHtml('ciRemind', 30)}
     <label class="field-label">Description</label><textarea id="ciDesc" rows="3"></textarea>
     <div class="row" style="margin-top:14px">
       <button class="primary" onclick="submitChatInvite()">Send Invite</button>
@@ -1726,20 +1821,21 @@ async function submitChatInvite() {
   const end_ms = new Date(document.getElementById('ciEnd').value).getTime();
   const location = document.getElementById('ciLoc').value;
   const description = document.getElementById('ciDesc').value;
+  const reminder_minutes = Number(document.getElementById('ciRemind')?.value ?? 30);
   const invite_uid = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   const spaceObj = state.space.startsWith('t1') ? { kind: 'team', id: state.space } : { kind: 'personal', id: state.space };
   try {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/calendar`, {
       method: 'POST',
-      body: JSON.stringify({ event_id: invite_uid, invite_uid, title, start_ms, end_ms, timezone: tz, location, description })
+      body: JSON.stringify({ event_id: invite_uid, invite_uid, title, start_ms, end_ms, timezone: tz, reminder_minutes, location, description })
     });
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages`, {
       method: 'POST',
       body: JSON.stringify({
         channel_id: state.channel,
         body_md: `Shared calendar invite: **${title}**`,
-        calendar_invite: { invite_uid, title, start_ms, end_ms, timezone: tz, rrule: null, location, description, organizer_user_id: state.me.user_id, source_space_id: spaceObj }
+        calendar_invite: { invite_uid, title, start_ms, end_ms, timezone: tz, rrule: null, reminder_minutes, location, description, organizer_user_id: state.me.user_id, source_space_id: spaceObj }
       })
     });
     closeModal(); render(); toast('Calendar invite sent');
@@ -2869,6 +2965,7 @@ function openCalEventModal(isoDay = null, hour = 10, existing = null) {
         </select>
       </div>
     </div>
+    <label class="field-label">Remind me</label>${reminderSelectHtml('ceRemind', existing ? existing.reminder_minutes : 30)}
     <label class="field-label">Description (type # for Issues/PRs)</label><textarea id="ceDesc" rows="3">${esc(existing?.description || '')}</textarea>
     ${existing?.description ? `<div class="msg-item" style="margin-top:6px;font-size:12.5px"><span class="muted">Links:</span> ${renderMarkdown(existing.description, '')}</div>` : ''}
     ${existing?.rsvps?.length ? `<div style="margin-top:8px"><span class="muted" style="font-size:12px">RSVPs:</span> ${existing.rsvps.map(([u, st]) => `<span class="pill ${st === 'accepted' ? 'ok' : (st === 'declined' ? 'danger' : 'warn')}">${esc(resolveName(u))}: ${esc(st)}</span>`).join(' ')}</div>` : ''}
@@ -2896,6 +2993,7 @@ async function submitCalEvent() {
         end_ms: new Date(document.getElementById('ceEnd').value).getTime(),
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
         rrule: document.getElementById('ceRrule')?.value || null,
+        reminder_minutes: Number(document.getElementById('ceRemind')?.value ?? 30),
         location: document.getElementById('ceLoc').value,
         description: document.getElementById('ceDesc').value,
       })
@@ -4349,10 +4447,36 @@ async function renderSecurity(el) {
       </div>
     </div>
     <div class="card">
+      <h4>OS Notifications</h4>
+      <div class="row-wrap" style="justify-content:space-between">
+        <div>
+          Status: ${osNotificationsEnabled()
+            ? '<span class="pill ok">On for this browser</span>'
+            : '<span class="pill warn">Off for this browser</span>'}
+          <div class="muted" style="font-size:12px;margin-top:4px">
+            Local toggle for desktop notifications about messages, team changes, and calendar reminders. In-app alerts still appear when this is off.
+          </div>
+        </div>
+        ${osNotificationsEnabled()
+          ? `<button class="sm" onclick="toggleOsNotifications(false)">Turn off OS notifications</button>`
+          : `<button class="sm primary" onclick="toggleOsNotifications(true)">Turn on OS notifications</button>`}
+      </div>
+    </div>
+    <div class="card">
       <h4>Encrypted Snapshot Compaction (${esc(spaceLabel(state.space))})</h4>
       <p class="muted" style="margin-top:0">Upload a signed, epoch-encrypted state snapshot so new joiners fast-sync without replaying full history.</p>
       <button class="primary" onclick="triggerSnapshot()">Create &amp; Upload Signed Snapshot</button>
     </div>`;
+}
+async function toggleOsNotifications(enabled) {
+  setOsNotificationsEnabled(enabled);
+  if (enabled) {
+    const granted = await ensureOsNotificationPermission();
+    toast(granted ? 'OS notifications enabled on this browser' : 'OS notifications enabled, but the browser has not granted permission');
+  } else {
+    toast('OS notifications turned off on this browser');
+  }
+  render();
 }
 async function setAutoUnlock(enabled) {
   try {

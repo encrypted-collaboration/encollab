@@ -4,6 +4,7 @@ pub mod keystore;
 pub mod local_db;
 pub mod managed_ui;
 pub mod realtime_client;
+pub mod reminders;
 pub mod transport;
 pub mod web_ui;
 

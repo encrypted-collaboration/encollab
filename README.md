@@ -152,6 +152,10 @@ chmod +x encollab-server
 - **Merged Personal & Team Calendars**
   - Month grid and proportional 24-hour Week timeline merging Personal and Team calendars with per-calendar visibility toggles.
   - Calendar selector on event creation, recurring events (`Daily` / `Weekly` / `Monthly`), typed calendar invites with RSVP tracking, and `#` issue/PR references.
+  - Configurable remind-me alerts, defaulting to 30 minutes before each event and each recurring occurrence. Reminders appear in-app as ephemeral messages and, unless turned off locally, as OS notifications.
+- **Notifications**
+  - In-app alerts for chat, ephemeral messages, team membership changes, and calendar reminders.
+  - OS notifications for those same alerts, with a local Devices & Security toggle that turns all OS notifications off in this browser.
 - **Files & Collaborative Suite**
   - Folder browser with drag-and-drop encrypted uploads (chunked 1 MiB blobs with per-file random FEKs).
   - Default inline viewing for **images**, **PDFs** (`application/pdf`), and **Markdown (`.md`)** (opens in clean Read View with an Edit toggle and same-folder relative image/link support).

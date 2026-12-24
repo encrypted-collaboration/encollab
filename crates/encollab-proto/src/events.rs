@@ -226,6 +226,10 @@ pub struct FileChunkRef {
     pub nonce: Vec<u8>,
 }
 
+pub fn default_reminder_minutes() -> i32 {
+    30
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarInviteDetails {
     pub invite_uid: String,
@@ -234,6 +238,8 @@ pub struct CalendarInviteDetails {
     pub end_ms: i64,
     pub timezone: String,
     pub rrule: Option<String>,
+    #[serde(default = "default_reminder_minutes")]
+    pub reminder_minutes: i32,
     pub location: String,
     pub description: String,
     pub organizer_user_id: UserId,
@@ -397,6 +403,8 @@ pub enum EventPayload {
         end_ms: i64,
         timezone: String,
         rrule: Option<String>,
+        #[serde(default = "default_reminder_minutes")]
+        reminder_minutes: i32,
         location: String,
         description: String,
         organizer_id: UserId,
