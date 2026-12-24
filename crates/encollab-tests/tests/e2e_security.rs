@@ -125,6 +125,7 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
         end_ms: 1_800_003_600_000,
         timezone: "UTC".into(),
         rrule: None,
+        reminder_minutes: 30,
         location: "Encrypted Room 9".into(),
         description: "Discuss #/me/folder/plan.md".into(),
         organizer_user_id: alice.user_id(),
@@ -140,6 +141,7 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
             cal_invite.end_ms,
             &cal_invite.timezone,
             None,
+            30,
             &cal_invite.location,
             &cal_invite.description,
         )
@@ -1610,7 +1612,7 @@ async fn test_issue_directional_links_and_git_autoclose() -> anyhow::Result<()> 
 
     alice.upload_file(space, "docs/spec.md", "text/markdown", b"# Spec\n", None, true).await?;
     let ev_id = alice
-        .upsert_calendar_event(space, None, None, "Launch Review", 1_700_000_000_000, 1_700_003_600_000, "UTC", None, "", "")
+        .upsert_calendar_event(space, None, None, "Launch Review", 1_700_000_000_000, 1_700_003_600_000, "UTC", None, 30, "", "")
         .await?;
 
     // 1. Directional Parent -> Child link & Undirectional References links (to Issue, File, Calendar)
@@ -1893,7 +1895,7 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
     let space = SpaceId::Team(team_id);
     alice.upload_file(space, "docs/welcome.md", "text/markdown", b"# Welcome\n", None, true).await?;
     alice
-        .upsert_calendar_event(space, None, None, "Kickoff", 1_700_000_000_000, 1_700_003_600_000, "UTC", None, "", "")
+        .upsert_calendar_event(space, None, None, "Kickoff", 1_700_000_000_000, 1_700_003_600_000, "UTC", None, 30, "", "")
         .await?;
 
     // 1. Live push test: Bob connects WebSocket BEFORE being added

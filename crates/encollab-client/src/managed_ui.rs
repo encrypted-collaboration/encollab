@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
@@ -25,6 +26,7 @@ struct ManagedState {
     ca_cert_pem: Option<String>,
     assets: WebAssets,
     inner: Arc<RwLock<Option<(ClientEngine, Router, Arc<RwLock<Option<RealtimeHandle>>>)>>>,
+    session: Arc<AtomicU64>,
 }
 
 impl ManagedState {
@@ -37,6 +39,9 @@ impl ManagedState {
             require_auth: true,
         });
         *self.inner.write().unwrap() = Some((engine.clone(), router, rt_slot.clone()));
+        let session_gen = self.session.fetch_add(1, Ordering::SeqCst) + 1;
+        let session = self.session.clone();
+        engine.spawn_reminder_loop(move || session.load(Ordering::SeqCst) == session_gen);
 
         // Connect live PQ-hybrid mTLS WebSocket and perform initial background sync so unlock returns immediately!
         tokio::spawn(async move {
@@ -121,6 +126,7 @@ pub async fn serve_managed_web_ui(
             web_dir: web_dir.clone(),
         },
         inner: Arc::new(RwLock::new(None)),
+        session: Arc::new(AtomicU64::new(0)),
     };
 
     if let Some(pass) = initial_passphrase {
@@ -241,6 +247,7 @@ async fn setup_register(
 }
 
 async fn setup_lock(State(st): State<ManagedState>) -> Response {
+    st.session.fetch_add(1, Ordering::SeqCst);
     let old = st.inner.write().unwrap().take();
     if let Some((_, _, rt_slot)) = old {
         if let Some(rt) = rt_slot.write().unwrap().take() {

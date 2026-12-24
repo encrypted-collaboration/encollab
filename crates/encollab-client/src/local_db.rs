@@ -121,6 +121,8 @@ pub struct CalendarEventView {
     pub end_ms: i64,
     pub timezone: String,
     pub rrule: Option<String>,
+    #[serde(default = "encollab_proto::default_reminder_minutes")]
+    pub reminder_minutes: i32,
     pub location: String,
     pub description: String,
     pub organizer_id: String,
@@ -767,6 +769,7 @@ impl LocalDb {
                 end_ms,
                 timezone,
                 rrule,
+                reminder_minutes,
                 location,
                 description,
                 organizer_id,
@@ -775,8 +778,8 @@ impl LocalDb {
                 if lww_accept(&conn, &ent, "event", hlc, &ev_hex)? {
                     conn.execute(
                         "INSERT INTO calendar_events
-                         (space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, location, description, organizer_id, deleted)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
+                         (space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, reminder_minutes, location, description, organizer_id, deleted)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0)
                          ON CONFLICT(space_id, event_id) DO UPDATE SET
                             invite_uid = excluded.invite_uid,
                             title = excluded.title,
@@ -784,6 +787,7 @@ impl LocalDb {
                             end_ms = excluded.end_ms,
                             timezone = excluded.timezone,
                             rrule = excluded.rrule,
+                            reminder_minutes = excluded.reminder_minutes,
                             location = excluded.location,
                             description = excluded.description,
                             deleted = 0",
@@ -796,6 +800,7 @@ impl LocalDb {
                             end_ms,
                             timezone,
                             rrule,
+                            reminder_minutes,
                             location,
                             description,
                             organizer_id.encode()
@@ -1518,7 +1523,7 @@ impl LocalDb {
     ) -> rusqlite::Result<Vec<CalendarEventView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, location, description, organizer_id
+            "SELECT space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, reminder_minutes, location, description, organizer_id
              FROM calendar_events WHERE deleted = 0 ORDER BY start_ms ASC",
         )?;
         let rows: Vec<_> = stmt
@@ -1532,16 +1537,17 @@ impl LocalDb {
                     r.get::<_, i64>(5)?,
                     r.get::<_, String>(6)?,
                     r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
+                    r.get::<_, i32>(8)?,
                     r.get::<_, String>(9)?,
                     r.get::<_, String>(10)?,
+                    r.get::<_, String>(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
         let mut out = Vec::new();
-        for (space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, location, description, organizer_id) in rows {
+        for (space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, reminder_minutes, location, description, organizer_id) in rows {
             if !enabled_spaces.is_empty() && !enabled_spaces.contains(&space_id) {
                 continue;
             }
@@ -1569,6 +1575,7 @@ impl LocalDb {
                 end_ms,
                 timezone,
                 rrule,
+                reminder_minutes,
                 location,
                 description,
                 organizer_id,
@@ -1576,6 +1583,27 @@ impl LocalDb {
             });
         }
         Ok(out)
+    }
+
+    pub fn reminder_already_fired(&self, fire_key: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT fired_at_ms FROM calendar_reminder_fired WHERE fire_key = ?1",
+                params![fire_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn mark_reminder_fired(&self, fire_key: &str, fired_at_ms: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO calendar_reminder_fired (fire_key, fired_at_ms) VALUES (?1, ?2)",
+            params![fire_key, fired_at_ms],
+        )?;
+        Ok(())
     }
 
     pub fn list_files(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<FileEntryView>> {
@@ -2003,6 +2031,14 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        let mut stmt = conn.prepare(
+            "SELECT event_id, reminder_minutes FROM calendar_events WHERE space_id = ?1",
+        )?;
+        let cal_event_reminders: Vec<(String, i32)> = stmt
+            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
         let mut stmt = conn.prepare("SELECT event_id, user_id, status FROM calendar_rsvps WHERE space_id = ?1")?;
         let cal_rsvps: Vec<(String, String, String)> = stmt
             .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -2107,6 +2143,7 @@ impl LocalDb {
             issue_cfs,
             issue_comments,
             cal_events,
+            cal_event_reminders,
             cal_rsvps,
             files,
             live_docs,
@@ -2194,6 +2231,12 @@ impl LocalDb {
                 "INSERT OR REPLACE INTO calendar_events (space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, location, description, organizer_id, deleted)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![space_key, eid, iuid, title, start, end, tz, rrule, loc, desc, org, del],
+            )?;
+        }
+        for (eid, reminder_minutes) in snap.cal_event_reminders {
+            conn.execute(
+                "UPDATE calendar_events SET reminder_minutes = ?1 WHERE space_id = ?2 AND event_id = ?3",
+                params![reminder_minutes, space_key, eid],
             )?;
         }
         for (eid, uid, st) in snap.cal_rsvps {
@@ -2285,6 +2328,8 @@ struct SpaceSnapshotPayload {
     issue_cfs: Vec<(String, String, String)>,
     issue_comments: Vec<(String, String, String, String, i64)>,
     cal_events: Vec<(String, Option<String>, String, i64, i64, String, Option<String>, String, String, String, i64)>,
+    #[serde(default)]
+    cal_event_reminders: Vec<(String, i32)>,
     cal_rsvps: Vec<(String, String, String)>,
     files: Vec<(String, String, String, i64, Vec<u8>, String, i64, i64, i64, String, i64)>,
     live_docs: Vec<(String, Vec<u8>, String, i64)>,
@@ -2580,11 +2625,16 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             end_ms INTEGER NOT NULL,
             timezone TEXT NOT NULL,
             rrule TEXT,
+            reminder_minutes INTEGER NOT NULL DEFAULT 30,
             location TEXT NOT NULL,
             description TEXT NOT NULL,
             organizer_id TEXT NOT NULL,
             deleted INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (space_id, event_id)
+        );
+        CREATE TABLE IF NOT EXISTS calendar_reminder_fired (
+            fire_key TEXT PRIMARY KEY,
+            fired_at_ms INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS calendar_rsvps (
             space_id TEXT NOT NULL,
@@ -2686,6 +2736,10 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
     let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN also_in_channel INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute(
+        "ALTER TABLE calendar_events ADD COLUMN reminder_minutes INTEGER NOT NULL DEFAULT 30",
+        [],
+    );
     Ok(())
 }
 

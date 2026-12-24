@@ -404,6 +404,7 @@ async fn local_auth_middleware(
 }
 
 pub async fn serve_web_ui(engine: ClientEngine, bind_addr: SocketAddr) -> anyhow::Result<()> {
+    engine.spawn_reminder_loop(|| true);
     let app = build_web_ui_router(engine);
     let listener = TcpListener::bind(bind_addr).await?;
     println!(
@@ -1664,6 +1665,8 @@ struct UpsertCalBody {
     end_ms: i64,
     timezone: String,
     rrule: Option<String>,
+    #[serde(default = "encollab_proto::default_reminder_minutes")]
+    reminder_minutes: i32,
     location: String,
     description: String,
 }
@@ -1685,6 +1688,7 @@ async fn api_upsert_calendar(
             body.end_ms,
             &body.timezone,
             body.rrule,
+            body.reminder_minutes,
             &body.location,
             &body.description,
         )

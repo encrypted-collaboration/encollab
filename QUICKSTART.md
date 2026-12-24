@@ -106,7 +106,8 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 - **Teams & Contacts:** Share your `u1...` UserID from **Contacts & Teams**. Send/accept sealed contact requests, create teams (`super`/`owner` roles), manage member roles (`view_only` / `write` / `admin`), and rotate team keys (`PTK`) automatically on member removal.
 - **Chat, Ephemeral & Calls:** Persistent E2EE channels with FTS5 search, quoted replies, calendar invite cards (`Accept`/`Tentative`/`Decline`), RAM-only never-stored Ephemeral Chat, and P2P WebRTC Audio/Video calls.
 - **Task Tracker:** Drag-and-drop Kanban board (customizable columns under Team Settings), full Issue Detail editor (`yrs` CRDT descriptions, tags, custom fields, comments, linked Git commits), and **Advanced Search & Bulk Edit** (filter by date range, assignee, status, priority, tags, and FTS5).
-- **Calendar:** Month & proportional 24-hour Week timeline merging Personal + Team calendars, per-calendar toggles, recurring events (`Daily`/`Weekly`/`Monthly`), and `#` issue linking.
+- **Calendar:** Month & proportional 24-hour Week timeline merging Personal + Team calendars, per-calendar toggles, recurring events (`Daily`/`Weekly`/`Monthly`), `#` issue linking, and remind-me alerts (default 30 minutes before each occurrence) shown in-app as ephemeral messages and as OS notifications.
+- **Notifications:** Chat, team, and calendar alerts can also appear as OS notifications. Turn all OS notifications off locally under **Devices & Security**.
 - **Files & Collaborative Suite (`Ctrl+S` to save):**
   - `.md` (live Markdown with same-folder image uploads & relative links `![alt](diagram.png)`), `.rdoc` (WYSIWYG rich text), `.sheet` (55+ formulas, autocomplete, resizable columns, multi-cell/row/column selection, right-click insert/delete, CSV import/export), `.deck` (slides + fullscreen presenter), plus drag-and-drop encrypted binary/image/text upload.
 - **Encrypted Git Hosting:**

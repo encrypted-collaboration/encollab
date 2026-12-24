@@ -2441,6 +2441,7 @@ impl ClientEngine {
         end_ms: i64,
         timezone: &str,
         rrule: Option<String>,
+        reminder_minutes: i32,
         location: &str,
         description: &str,
     ) -> anyhow::Result<String> {
@@ -2455,6 +2456,7 @@ impl ClientEngine {
                 end_ms,
                 timezone: timezone.to_string(),
                 rrule,
+                reminder_minutes: crate::reminders::normalize_reminder_minutes(reminder_minutes),
                 location: location.to_string(),
                 description: description.to_string(),
                 organizer_id: self.user_id(),
@@ -2462,6 +2464,63 @@ impl ClientEngine {
         )
         .await?;
         Ok(eid)
+    }
+
+    pub fn spawn_reminder_loop<F>(&self, still_active: F)
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                if !still_active() {
+                    break;
+                }
+                if let Err(e) = engine.fire_due_calendar_reminders() {
+                    tracing::warn!("calendar reminder check failed: {e}");
+                }
+            }
+        });
+    }
+
+    pub fn fire_due_calendar_reminders(&self) -> anyhow::Result<usize> {
+        let events = self.db.list_merged_calendar_events(&[])?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut fired = 0;
+        for due in crate::reminders::due_reminders(&events, now) {
+            if self.db.reminder_already_fired(&due.fire_key)? {
+                continue;
+            }
+            self.db.mark_reminder_fired(&due.fire_key, now)?;
+            let body = crate::reminders::reminder_body(
+                &due.title,
+                due.reminder_minutes,
+                due.occurrence_start_ms,
+                now,
+            );
+            if encollab_crypto::TeamId::decode(&due.space_id).is_ok() {
+                self.record_ephemeral_in_ram(EphemeralMessageView {
+                    team_id: due.space_id.clone(),
+                    room_name: "general".into(),
+                    sender_user_id: "reminder".into(),
+                    body: body.clone(),
+                    timestamp_ms: now,
+                });
+            }
+            let payload = serde_json::json!({
+                "event_id": due.event_id,
+                "title": due.title,
+                "body": body,
+                "occurrence_start_ms": due.occurrence_start_ms,
+                "reminder_minutes": due.reminder_minutes,
+                "is_ephemeral": true,
+            });
+            self.notify_ui_payload("calendar_reminder", &due.space_id, Some(payload.to_string()));
+            fired += 1;
+        }
+        Ok(fired)
     }
 
     /// Accept (or tentative/decline) a CalendarInvite: auto-adds to personal calendar on Accept/Tentative
@@ -2484,6 +2543,7 @@ impl ClientEngine {
                     end_ms: invite.end_ms,
                     timezone: invite.timezone.clone(),
                     rrule: invite.rrule.clone(),
+                    reminder_minutes: invite.reminder_minutes,
                     location: invite.location.clone(),
                     description: invite.description.clone(),
                     organizer_id: invite.organizer_user_id,
