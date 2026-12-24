@@ -85,6 +85,24 @@ impl RealtimeHandle {
                         let author_uid = event.header.author_user_id;
                         match engine_rx.verify_and_apply_event_with_payload(&event).await {
                             Ok((applied, payload_opt)) => {
+                                if applied {
+                                    if let Some(encollab_proto::EventPayload::ChannelCreate {
+                                        channel_id,
+                                        ..
+                                    }) = payload_opt.as_ref()
+                                    {
+                                        if let SpaceId::Team(team_id) = event.header.space_id {
+                                            let _ = join_one_channel(
+                                                &tx_sub,
+                                                &rooms_rx,
+                                                &engine_rx,
+                                                team_id,
+                                                channel_id,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
                                 if applied && author_uid != engine_rx.user_id() {
                                     if let Some(payload) = payload_opt {
                                         let notif = match payload {
@@ -149,6 +167,7 @@ impl RealtimeHandle {
                             warn!("failed to auto-sync team {} after membership change: {}", team_id, e);
                             let _ = engine_rx.refresh_team(&team_id).await;
                         }
+                        join_team_channels_now(&tx_sub, &rooms_rx, &engine_rx, team_id).await;
                         engine_rx.notify_ui("membership_changed", &team_id.encode());
                     }
                     RealtimeServerFrame::TeamAccessRevoked { team_id } => {
@@ -274,6 +293,13 @@ impl RealtimeHandle {
         let _ = self.tx.send(RealtimeClientFrame::SubscribeSpace { space_id });
     }
 
+    /// Subscribe to a team and join every known ephemeral chat room so live
+    /// messages and notifications arrive without opening that channel first.
+    pub async fn watch_team(&self, engine: &ClientEngine, team_id: TeamId) {
+        self.subscribe_space(SpaceId::Team(team_id));
+        join_team_channels_now(&self.tx, &self.joined_rooms, engine, team_id).await;
+    }
+
     pub async fn join_ephemeral_room(
         &self,
         engine: &ClientEngine,
@@ -329,4 +355,43 @@ impl RealtimeHandle {
             h.abort();
         }
     }
+}
+
+async fn join_team_channels_now(
+    tx: &mpsc::UnboundedSender<RealtimeClientFrame>,
+    joined_rooms: &Arc<Mutex<HashMap<(TeamId, Hash32), String>>>,
+    engine: &ClientEngine,
+    team_id: TeamId,
+) {
+    let mut rooms: Vec<String> = engine
+        .db
+        .list_channels(&SpaceId::Team(team_id))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.channel_id)
+        .collect();
+    if !rooms.iter().any(|r| r == "general") {
+        rooms.push("general".into());
+    }
+    for room in rooms {
+        let _ = join_one_channel(tx, joined_rooms, engine, team_id, &room).await;
+    }
+}
+
+async fn join_one_channel(
+    tx: &mpsc::UnboundedSender<RealtimeClientFrame>,
+    joined_rooms: &Arc<Mutex<HashMap<(TeamId, Hash32), String>>>,
+    engine: &ClientEngine,
+    team_id: TeamId,
+    room_name: &str,
+) -> anyhow::Result<Hash32> {
+    let (_epoch, ptk) = engine.get_space_current_key(SpaceId::Team(team_id)).await?;
+    let room_key = ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
+    let room_hash = Hash32::hash_domain("encollab-v1-room-hash", room_key.as_bytes());
+    joined_rooms
+        .lock()
+        .unwrap()
+        .insert((team_id, room_hash), room_name.to_string());
+    let _ = tx.send(RealtimeClientFrame::JoinEphemeralRoom { team_id, room_hash });
+    Ok(room_hash)
 }

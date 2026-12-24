@@ -723,6 +723,9 @@ async fn api_list_teams(
                 tracing::warn!("auto-sync failed for team {}: {}", m.team_id, e);
             }
         }
+        if let Some(rt) = st.get_realtime() {
+            rt.watch_team(&st.engine, m.team_id).await;
+        }
         let name = st
             .engine
             .db
@@ -757,7 +760,7 @@ async fn api_create_team(
         .await
         .map_err(internal_err)?;
     if let Some(rt) = st.get_realtime() {
-        rt.subscribe_space(SpaceId::Team(tid));
+        rt.watch_team(&st.engine, tid).await;
     }
     Ok(Json(serde_json::json!({ "team_id": tid.encode() })))
 }

@@ -77,6 +77,26 @@ pub struct ClientEngine {
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
 }
 
+/// Use the caller-supplied prefix when present; otherwise take the first three
+/// ASCII letters of the team name, uppercased.
+pub fn default_issue_prefix(name: &str, issue_prefix: &str) -> String {
+    let trimmed = issue_prefix.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_uppercase();
+    }
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .take(3)
+        .collect::<String>()
+        .to_uppercase();
+    if letters.is_empty() {
+        "TEAM".into()
+    } else {
+        letters
+    }
+}
+
 fn save_keystore_with_optional_passphrase(
     data_dir: &Path,
     keystore_path: &Path,
@@ -1082,7 +1102,7 @@ impl ClientEngine {
             EventPayload::WorkspaceMetaUpdate {
                 name: name.to_string(),
                 description: description.to_string(),
-                issue_prefix: issue_prefix.to_uppercase(),
+                issue_prefix: default_issue_prefix(name, issue_prefix),
                 kanban_columns: vec![
                     "Backlog".into(),
                     "In Progress".into(),
@@ -3235,4 +3255,18 @@ struct PairingApprovalSecret {
     server_ca_pem: String,
     #[serde(default)]
     server_cert_pem: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_issue_prefix;
+
+    #[test]
+    fn default_issue_prefix_uses_first_three_letters() {
+        assert_eq!(default_issue_prefix("Platform", ""), "PLA");
+        assert_eq!(default_issue_prefix("QA", "  "), "QA");
+        assert_eq!(default_issue_prefix("Team 42", ""), "TEA");
+        assert_eq!(default_issue_prefix("Ops", "eng"), "ENG");
+        assert_eq!(default_issue_prefix("!!!", ""), "TEAM");
+    }
 }
