@@ -361,7 +361,7 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 
 ## Development & Testing
 
-- **Hot-reload Web UI:** pass `--web-dir ./web` to `encollab-client serve` so edits to `web/{index.html,onboarding.html,app.css,app.js,sheet.js}` apply immediately on browser refresh without recompiling Rust. Release builds embed `web/` into the binary via `include_str!`.
+- **Hot-reload Web UI:** pass `--web-dir ./web` to `encollab-client serve` so edits to `web/{index.html,onboarding.html,app.css,app.js,sheet.js,favicon.svg}` apply immediately on browser refresh without recompiling Rust. Release builds embed `web/` into the binary via `include_str!`.
 - **Test suite:** runs unit tests (`encollab-crypto`, `encollab-proto`) plus end-to-end security and collaboration integration tests (`encollab-tests`):
   ```bash
   cargo test --workspace

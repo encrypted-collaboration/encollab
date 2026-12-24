@@ -144,6 +144,7 @@ pub async fn serve_managed_web_ui(
         .route("/setup/recover", post(setup_recover))
         .route("/setup/pair/request", post(setup_pair_request))
         .route("/setup/pair/complete", post(setup_pair_complete))
+        .route("/favicon.svg", get(serve_favicon))
         .fallback(dispatch_to_unlocked_or_onboarding)
         .with_state(state);
 
@@ -155,6 +156,13 @@ pub async fn serve_managed_web_ui(
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+async fn serve_favicon(State(st): State<ManagedState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        st.assets.load("favicon.svg"),
+    )
 }
 
 async fn setup_status(State(st): State<ManagedState>) -> Json<SetupStatus> {
