@@ -41,3 +41,46 @@ jobs:
 
       - name: Run workspace tests
         run: cargo test --workspace
+
+  build-macos-arm:
+    name: Build macOS ARM64
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Apple Silicon runner
+        run: |
+          uname -a
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "arm64"
+
+      - name: Install build dependencies
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ci-macos-arm
+
+      - name: Build macOS ARM binaries
+        run: cargo build --release --target aarch64-apple-darwin --bins
+
+      - name: Verify ARM64 Mach-O binaries
+        run: |
+          file target/aarch64-apple-darwin/release/encollab-server
+          file target/aarch64-apple-darwin/release/encollab-client
+          file target/aarch64-apple-darwin/release/encollab-server | grep -q 'arm64'
+          file target/aarch64-apple-darwin/release/encollab-client | grep -q 'arm64'
+          target/aarch64-apple-darwin/release/encollab-server --help >/dev/null
+          target/aarch64-apple-darwin/release/encollab-client --help >/dev/null

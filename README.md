@@ -94,6 +94,43 @@ $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seco
 Register-ScheduledTask -TaskName "encollab-client" -Action $action -Trigger $trigger -Settings $settings
 ```
 
+### Client — macOS ARM64 (Apple Silicon)
+
+Extract `encollab-client-<tag>-aarch64-apple-darwin.tar.gz`, then:
+
+```bash
+tar -xzf encollab-client-<tag>-aarch64-apple-darwin.tar.gz
+# If macOS quarantines the download:
+xattr -d com.apple.quarantine encollab-client 2>/dev/null || true
+chmod +x encollab-client
+
+./encollab-client serve \
+  --data-dir "$HOME/Library/Application Support/encollab" \
+  --bind 127.0.0.1:8080 \
+  --server-url https://your.server.example:8443
+```
+
+Open **`http://127.0.0.1:8080`** to register or unlock.
+
+### Server — macOS ARM64 (Apple Silicon)
+
+Extract `encollab-server-<tag>-aarch64-apple-darwin.tar.gz`, then:
+
+```bash
+tar -xzf encollab-server-<tag>-aarch64-apple-darwin.tar.gz
+xattr -d com.apple.quarantine encollab-server 2>/dev/null || true
+chmod +x encollab-server
+
+./encollab-server serve \
+  --data-dir "$HOME/Library/Application Support/encollab-server" \
+  --bind 0.0.0.0:8443 \
+  --dns-names your.server.example,localhost,127.0.0.1
+
+./encollab-server admin \
+  --data-dir "$HOME/Library/Application Support/encollab-server" \
+  invite-create --role owner --uses 1
+```
+
 > **Git hosting note:** The local Git Smart HTTP bridge invokes the host `git` command, so install Git on `PATH` if you use encrypted Git repositories. Web UI assets are embedded directly in the client binary.
 
 ---
