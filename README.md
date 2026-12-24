@@ -7,6 +7,97 @@
 
 ---
 
+## Quick Deploy (Prebuilt Releases)
+
+Download the archive for your platform from the **GitHub Releases** page. Verify downloads with `SHA256SUMS.txt` if desired.
+
+### Server — Linux x64 (systemd)
+
+```bash
+tar -xzf encollab-server-<tag>-x86_64-linux-musl.tar.gz
+sudo ./install-server.sh --dns-names your.server.example,localhost --bind 0.0.0.0:8443
+
+# Create the initial Owner invite (run as 'encollab' to keep data permissions intact)
+sudo -u encollab /usr/local/bin/encollab-server admin \
+  --data-dir /var/lib/encollab invite-create --role owner --uses 1
+```
+
+The installer sets up a static binary at `/usr/local/bin/encollab-server`, unprivileged user `encollab`, data directory `/var/lib/encollab` (`0700`), and a hardened `encollab-server.service` (auto-adding `CAP_NET_BIND_SERVICE` if binding to port `< 1024`, e.g. `0.0.0.0:443`). On upgrade, it preserves your existing systemd unit unless you pass `--overwrite-unit`.
+
+- Status / logs: `sudo systemctl status encollab-server` · `sudo journalctl -u encollab-server -f`
+- Firewall: open TCP `8443` (or `443`). Do **not** terminate TLS at a reverse proxy in front of `encollab-server`; it handles TLS 1.3 + mTLS directly.
+
+### Server — Windows x64
+
+Extract `encollab-server-<tag>-x86_64-windows.zip`, then in PowerShell:
+
+```powershell
+# 1. Start the server first so its TLS cert is generated with your real hostname(s)
+#    (open TCP 8443 in Windows Defender Firewall if serving remote clients)
+.\encollab-server.exe serve `
+  --data-dir C:\encollab\server `
+  --bind 0.0.0.0:8443 `
+  --dns-names your.server.example,localhost,127.0.0.1
+
+# 2. In a second terminal, create the initial Owner invite (plaintext code printed ONCE)
+.\encollab-server.exe admin --data-dir C:\encollab\server invite-create --role owner --uses 1
+```
+
+To run automatically on boot, run this in an **Administrator** PowerShell (assuming `encollab-server.exe` is in `C:\encollab\`):
+
+```powershell
+$action   = New-ScheduledTaskAction -Execute "C:\encollab\encollab-server.exe" `
+  -Argument "serve --data-dir C:\encollab\server --bind 0.0.0.0:8443 --dns-names your.server.example,localhost,127.0.0.1"
+$trigger  = New-ScheduledTaskTrigger -AtStartup
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+$principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+Register-ScheduledTask -TaskName "encollab-server" -Action $action -Trigger $trigger -Settings $settings -Principal $principal
+Start-ScheduledTask -TaskName "encollab-server"
+```
+
+Stop or remove it later with `Stop-ScheduledTask -TaskName "encollab-server"` or `Unregister-ScheduledTask -TaskName "encollab-server" -Confirm:$false`.
+
+### Client — Linux x64
+
+```bash
+tar -xzf encollab-client-<tag>-x86_64-linux-musl.tar.gz
+sudo install -m 0755 encollab-client /usr/local/bin/encollab-client
+
+encollab-client serve \
+  --data-dir ~/.local/share/encollab \
+  --bind 127.0.0.1:8080 \
+  --server-url https://your.server.example:8443
+```
+
+Open **`http://127.0.0.1:8080`**, enter your invite code and display name (passphrase is optional — leave blank to stay unlocked on a trusted device), click **Register**, and save your **24-word Backup Paper Key**.
+
+### Client — Windows x64
+
+Extract `encollab-client-<tag>-x86_64-windows.zip`, then in PowerShell:
+
+```powershell
+.\encollab-client.exe serve `
+  --data-dir "$env:APPDATA\encollab" `
+  --bind 127.0.0.1:8080 `
+  --server-url https://your.server.example:8443
+```
+
+Open **`http://127.0.0.1:8080`** to register or unlock.
+
+To start automatically at logon (optional, in PowerShell):
+
+```powershell
+$action  = New-ScheduledTaskAction -Execute "C:\encollab\encollab-client.exe" `
+  -Argument "serve --data-dir `"$env:APPDATA\encollab`" --bind 127.0.0.1:8080 --server-url https://your.server.example:8443"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName "encollab-client" -Action $action -Trigger $trigger -Settings $settings
+```
+
+> **Git hosting note:** The local Git Smart HTTP bridge invokes the host `git` command, so install Git on `PATH` if you use encrypted Git repositories. Web UI assets are embedded directly in the client binary.
+
+---
+
 ## Features
 
 - **Chat, Threads, Ephemeral Rooms & Calls**
@@ -136,8 +227,6 @@ On first run, the server generates its OPRF secret key, internal certificate aut
   --server-url https://127.0.0.1:8443
 ```
 
-No `--ca-cert-file` is required — trust is established automatically via channel-bound OPRF invite registration and pinned in the local keystore.
-
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
 | `--data-dir` | — | `./data/client` | Local keystore, SQLite DB, and Git cache directory |
@@ -193,7 +282,7 @@ docker run -d --name encollab-server \
 docker exec encollab-server encollab-server admin \
   --data-dir /var/lib/encollab invite-create --role owner --uses 1
 
-# 3. Start the client (no ca.pem mount required)
+# 3. Start the client
 docker run -d --name encollab-client \
   -p 127.0.0.1:8080:8080 \
   -v encollab_client:/data \
@@ -211,7 +300,7 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 
 ## Multi-Device Pairing & Account Recovery
 
-- **Pair a second device** (no server CA file needed):
+- **Pair a second device:**
   1. On the new device's setup screen, choose **Pair Device**, enter your `u1...` UserID, and click **1. Generate Pairing Request**.
   2. On an existing unlocked device under **Devices & Security**, paste the Pairing Request, confirm the **8-character SAS code** matches, and click **Verify & Generate Sealed Approval**.
   3. Paste the sealed Approval Bundle back on the new device (passphrase optional) and click **3. Complete Device Pairing**. Device 1's pinned server certificate is transferred inside the PQ-encrypted approval bundle.
@@ -257,4 +346,5 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 | `crates/encollab-client` | Keystore (Argon2id or unlocked `0600` keyfile), TLS transport, realtime client, deterministic SQLite reducer + `yrs` CRDTs, Git Smart HTTP bridge, managed onboarding/unlock router, local Web UI API |
 | `crates/encollab-tests` | End-to-end security and collaboration integration tests |
 | `web/` | Single-page Web UI (`index.html`, `onboarding.html`, `app.css`, `app.js`, `sheet.js`) |
+| `deploy/` | Linux systemd unit (`encollab-server.service`) and install/upgrade script (`install-server.sh`) |
 | `docker/` | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client` |

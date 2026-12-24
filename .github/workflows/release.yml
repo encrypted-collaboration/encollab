@@ -1,0 +1,198 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label for archive filenames (e.g. v0.1.0)"
+        required: false
+        default: "dev"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Fat LTO release optimizations applied only in this workflow (keeps local release builds fast)
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  build-linux-musl:
+    name: Build Linux x64 (static musl)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Determine version label
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Cargo registry and target artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .docker-cargo/registry/index
+            .docker-cargo/registry/cache
+            .docker-cargo/git/db
+            target
+          key: release-linux-musl-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
+          restore-keys: |
+            release-linux-musl-
+
+      - name: Build static musl binaries in rust:alpine
+        run: |
+          mkdir -p .docker-cargo target
+          docker run --rm \
+            -v "$PWD:/src" \
+            -v "$PWD/.docker-cargo:/usr/local/cargo" \
+            -w /src \
+            -e CARGO_TERM_COLOR \
+            -e CARGO_PROFILE_RELEASE_LTO \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
+            -e CARGO_PROFILE_RELEASE_OPT_LEVEL \
+            -e CARGO_PROFILE_RELEASE_STRIP \
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
+            rust:alpine \
+            sh -euxc '
+              apk add --no-cache musl-dev linux-headers cmake perl pkgconfig make gcc g++ git
+              rustup target add x86_64-unknown-linux-musl
+              cargo build --release --target x86_64-unknown-linux-musl --bins
+            '
+          sudo chown -R "$(id -u):$(id -g)" target .docker-cargo
+
+      - name: Verify binaries are statically linked
+        run: |
+          file target/x86_64-unknown-linux-musl/release/encollab-server
+          file target/x86_64-unknown-linux-musl/release/encollab-client
+          ! ldd target/x86_64-unknown-linux-musl/release/encollab-server 2>&1 | grep -q '=>'
+          ! ldd target/x86_64-unknown-linux-musl/release/encollab-client 2>&1 | grep -q '=>'
+
+      - name: Package split server and client tarballs
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          mkdir -p dist stage-server stage-client
+
+          cp target/x86_64-unknown-linux-musl/release/encollab-server stage-server/
+          cp README.md stage-server/
+          cp deploy/encollab-server.service stage-server/
+          cp deploy/install-server.sh stage-server/
+          chmod +x stage-server/install-server.sh
+          tar -C stage-server -czf "dist/encollab-server-${TAG}-x86_64-linux-musl.tar.gz" .
+
+          cp target/x86_64-unknown-linux-musl/release/encollab-client stage-client/
+          cp README.md stage-client/
+          tar -C stage-client -czf "dist/encollab-client-${TAG}-x86_64-linux-musl.tar.gz" .
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-musl
+          path: dist/*
+
+  build-windows:
+    name: Build Windows x64 (MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version label
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install NASM (required by aws-lc-rs on Windows x64)
+        shell: pwsh
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-windows-msvc
+
+      - name: Build Windows release binaries
+        shell: bash
+        run: cargo build --release --target x86_64-pc-windows-msvc --bins
+
+      - name: Package split server and client zip archives
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist, stage-server, stage-client | Out-Null
+
+          Copy-Item target/x86_64-pc-windows-msvc/release/encollab-server.exe stage-server/
+          Copy-Item README.md stage-server/
+          Compress-Archive -Path stage-server/* -DestinationPath "dist/encollab-server-$tag-x86_64-windows.zip" -Force
+
+          Copy-Item target/x86_64-pc-windows-msvc/release/encollab-client.exe stage-client/
+          Copy-Item README.md stage-client/
+          Compress-Archive -Path stage-client/* -DestinationPath "dist/encollab-client-$tag-x86_64-windows.zip" -Force
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-linux-musl, build-windows]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum encollab-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined checksums & archives artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-all
+          path: dist/*
+
+      - name: Create GitHub Release (on v* tags)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            Standalone post-quantum hybrid E2EE binaries with web assets embedded.
+
+            - **Linux x64 (`linux-musl`):** fully static binaries (`encollab-server`, `encollab-client`)
+            - **Windows x64 (`msvc`):** standalone executables (`encollab-server.exe`, `encollab-client.exe`)
+            - **Note:** Clients using the Git Smart HTTP bridge require `git` installed on `PATH`.
