@@ -1890,12 +1890,6 @@ impl ClientEngine {
         let author_uid = ev.header.author_user_id;
         let author_did = ev.header.author_device_id;
 
-        // Live delivery can apply an event before sync_space re-fetches it.
-        // Replaying the same hash is a duplicate, not an author-counter regression.
-        if self.db.has_applied_event(&ev.event_hash)? {
-            return Ok((false, None));
-        }
-
         if hlc_too_far_ahead(&ev.header.hlc, chrono::Utc::now().timestamp_millis()) {
             anyhow::bail!("event HLC is too far in the future");
         }
@@ -1921,6 +1915,12 @@ impl ClientEngine {
         }
         let author_sign_pk = author_sign_pk
             .ok_or_else(|| anyhow::anyhow!("author device {} not active in user sigchain", author_did))?;
+
+        // Live delivery can apply an event before sync_space re-fetches it.
+        // Replaying the same hash is a duplicate, not an author-counter regression.
+        if self.db.has_applied_event(&ev.event_hash)? {
+            return Ok((false, None));
+        }
 
         // 2. Verify write authorization for space at epoch
         match space_id {
