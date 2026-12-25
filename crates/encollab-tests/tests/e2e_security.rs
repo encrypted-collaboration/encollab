@@ -2303,3 +2303,104 @@ async fn test_event_log_and_sigchain_rollback_detection() -> anyhow::Result<()> 
     running.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_bob,
+        "Bob",
+        "p",
+    )
+    .await?;
+
+    let team_id = alice.create_team("CalendarReplayTeam", "", "CR").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    bob.sync_space(SpaceId::Team(team_id)).await?;
+
+    let rt_alice = encollab_client::RealtimeHandle::connect(alice.clone()).await?;
+    let rt_bob = encollab_client::RealtimeHandle::connect(bob.clone()).await?;
+    rt_alice.subscribe_space(SpaceId::Team(team_id));
+    rt_bob.subscribe_space(SpaceId::Team(team_id));
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    alice
+        .upsert_calendar_event(
+            SpaceId::Team(team_id),
+            None,
+            None,
+            "LiveCalendarReplay",
+            1_800_000_000_000,
+            1_800_003_600_000,
+            "UTC",
+            None,
+            -1,
+            "",
+            "",
+        )
+        .await?;
+
+    let mut got_live = false;
+    for _ in 0..40 {
+        if bob
+            .db
+            .list_merged_calendar_events(&[])?
+            .iter()
+            .any(|e| e.title == "LiveCalendarReplay")
+        {
+            got_live = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        got_live,
+        "Bob should receive the team calendar event live via mTLS WebSocket"
+    );
+
+    // Live apply is followed by sync_space for non-chat events. Replaying those
+    // already-applied hashes must not be treated as author-counter regression.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let (_applied, rejected) = bob.sync_space(SpaceId::Team(team_id)).await?;
+    let alerts = bob.db.list_security_alerts()?;
+    assert_eq!(
+        rejected, 0,
+        "re-sync after live calendar apply rejected events: {alerts:?}"
+    );
+    assert!(
+        alerts
+            .iter()
+            .all(|a| !a.message.contains("author counter regression")),
+        "live calendar apply + sync recorded false regression alerts: {alerts:?}"
+    );
+
+    rt_alice.close();
+    rt_bob.close();
+    running.shutdown();
+    Ok(())
+}

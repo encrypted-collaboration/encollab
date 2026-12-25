@@ -334,6 +334,18 @@ impl LocalDb {
         Ok(())
     }
 
+    pub fn has_applied_event(&self, event_hash: &Hash32) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM applied_events WHERE event_hash = ?1",
+                params![event_hash.to_hex()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub fn record_security_alert(&self, space_id: &str, message: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
