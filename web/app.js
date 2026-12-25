@@ -1971,7 +1971,7 @@ async function uploadChatFiles(fileList, isThread = false) {
     const safeName = (f.name || `paste-${Date.now()}.png`).replace(/[/\\]/g, '_');
     const path = `chat-uploads/${state.channel}/${Date.now()}-${safeName}`;
     try {
-      await uploadBytesToPath(path, f.type || 'application/octet-stream', await f.arrayBuffer(), null);
+      await uploadBytesToPath(path, f.type || 'application/octet-stream', f, null);
       const is_image = (f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(safeName);
       targetArr.push({ path, name: safeName, is_image, size: f.size });
       toast(`Encrypted & attached ${safeName}`);
@@ -3496,7 +3496,7 @@ async function performPendingDocSave(silent = false) {
     return true;
   }
   if (pend.kind === 'text') {
-    await uploadBytesToPathInSpace(pend.space, pend.path, pend.mimeType || 'text/plain', new TextEncoder().encode(content).buffer, pend.versionId);
+    await uploadBytesToPathInSpace(pend.space, pend.path, pend.mimeType || 'text/plain', new TextEncoder().encode(content), pend.versionId);
   } else {
     await api(`/api/spaces/${encodeURIComponent(pend.space)}/live_doc/save`, {
       method: 'POST', body: JSON.stringify({ path: pend.path, content })
@@ -3802,12 +3802,14 @@ async function handleFileDropUpload(ev, zoneEl) {
   zoneEl?.classList.remove('drag-over');
   const dropped = Array.from(ev.dataTransfer?.files || []);
   if (!dropped.length) return;
-  for (const f of dropped) {
-    const fullPath = state.activeFolder ? `${state.activeFolder}/${f.name}` : f.name;
-    await uploadBytesToPath(fullPath, f.type || 'application/octet-stream', await f.arrayBuffer(), null);
-  }
-  render();
-  toast(`Uploaded ${dropped.length} encrypted file(s)`);
+  try {
+    for (const f of dropped) {
+      const fullPath = state.activeFolder ? `${state.activeFolder}/${f.name}` : f.name;
+      await uploadBytesToPath(fullPath, f.type || 'application/octet-stream', f, null);
+    }
+    render();
+    toast(`Uploaded ${dropped.length} encrypted file(s)`);
+  } catch (e) { toast(e.message, true); }
 }
 
 function openRenameFileModal(oldPath) {
@@ -3927,7 +3929,7 @@ async function submitUploadFile() {
   const folder = document.getElementById('ufFolder').value.trim().replace(/^\/+|\/+$/g, '');
   const fullPath = folder ? `${folder}/${f.name}` : f.name;
   try {
-    await uploadBytesToPath(fullPath, f.type || 'application/octet-stream', await f.arrayBuffer(), null);
+    await uploadBytesToPath(fullPath, f.type || 'application/octet-stream', f, null);
     closeModal();
     state.activeFolder = folder;
     render();
@@ -3935,18 +3937,25 @@ async function submitUploadFile() {
   } catch (e) { toast(e.message, true); }
 }
 
-async function uploadBytesToPathInSpace(spaceId, path, mimeType, arrayBuf, parentVer) {
-  const bytes = new Uint8Array(arrayBuf);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return api(`/api/spaces/${encodeURIComponent(spaceId)}/files`, {
-    method: 'POST',
-    body: JSON.stringify({ path, mime_type: mimeType, content_base64: btoa(bin), parent_version_id: parentVer })
+async function uploadBytesToPathInSpace(spaceId, path, mimeType, body, parentVer) {
+  const headers = {
+    'Content-Type': mimeType || 'application/octet-stream',
+    'X-Encollab-Path': encodeURIComponent(path),
+  };
+  if (parentVer) headers['X-Encollab-Parent-Version'] = parentVer;
+  const res = await fetch(`/api/spaces/${encodeURIComponent(spaceId)}/files`, {
+    method: 'PUT',
+    credentials: 'same-origin',
+    headers,
+    body,
   });
+  if (!res.ok) throw new Error(await res.text());
+  const ct = res.headers.get('content-type') || '';
+  return ct.includes('application/json') ? res.json() : res.text();
 }
 
-async function uploadBytesToPath(path, mimeType, arrayBuf, parentVer) {
-  return uploadBytesToPathInSpace(state.space, path, mimeType, arrayBuf, parentVer);
+async function uploadBytesToPath(path, mimeType, body, parentVer) {
+  return uploadBytesToPathInSpace(state.space, path, mimeType, body, parentVer);
 }
 
 async function uploadImageIntoMd(inputEl) {
@@ -3955,7 +3964,7 @@ async function uploadImageIntoMd(inputEl) {
   const folder = dirOf(state.activeFile.path);
   const fullPath = folder ? `${folder}/${f.name}` : f.name;
   try {
-    await uploadBytesToPath(fullPath, f.type || 'image/png', await f.arrayBuffer(), null);
+    await uploadBytesToPath(fullPath, f.type || 'image/png', f, null);
     const ed = document.getElementById('liveMdEditor');
     const snippet = `\n![${f.name}](${f.name})\n`;
     const pos = ed.selectionStart ?? ed.value.length;
@@ -3969,7 +3978,7 @@ async function uploadImageIntoMd(inputEl) {
 async function savePlainTextFile(path, parentVer, mimeType) {
   const text = document.getElementById('plainTextEd').value;
   try {
-    await uploadBytesToPath(path, mimeType || 'text/plain', new TextEncoder().encode(text).buffer, parentVer);
+    await uploadBytesToPath(path, mimeType || 'text/plain', new TextEncoder().encode(text), parentVer);
     clearDocDirty();
     state.textFileEditing = false;
     render();

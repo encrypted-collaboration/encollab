@@ -34,6 +34,7 @@ use encollab_proto::{
 use crate::keystore::KeystorePlaintext;
 use crate::local_db::{decode_chunks_json, LocalDb};
 use crate::transport::MtlsClient;
+use futures_util::StreamExt;
 
 const FILE_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunks
 const CONTACT_SIG_DOMAIN: &str = "encollab-v1-contact-request";
@@ -2927,6 +2928,105 @@ impl ClientEngine {
     // Chunked Encrypted Files & Live Collaborative Markdown Docs
     // ========================================================================
 
+    async fn put_encrypted_file_chunk(
+        &self,
+        space_id: SpaceId,
+        version_id: &str,
+        fek: &SymKey,
+        idx: usize,
+        chunk: &[u8],
+    ) -> anyhow::Result<FileChunkRef> {
+        let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version_id, idx);
+        let env = aead_encrypt(fek, chunk_aad.as_bytes(), chunk)?;
+        let ct = env.ciphertext;
+        let blob_hash = Hash32(*blake3::hash(&ct).as_bytes());
+        self.transport
+            .put_bytes(
+                &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
+                ct.clone(),
+            )
+            .await?;
+        Ok(FileChunkRef {
+            blob_hash,
+            ciphertext_len: ct.len() as u64,
+            plaintext_len: chunk.len() as u64,
+            nonce: env.nonce,
+        })
+    }
+
+    async fn begin_file_upload(
+        &self,
+        space_id: SpaceId,
+        virtual_path: &str,
+    ) -> anyhow::Result<(SymKey, String, EncryptedEnvelope)> {
+        let (_epoch, space_key) = self.get_space_current_key(space_id).await?;
+        let file_wrap_key = space_key.derive_subkey("encollab-v1-file-wrap");
+        // Unique random FEK per file version (prevents cross-team/cross-epoch equality leakage)
+        let fek = SymKey::random();
+        let version_id = uuid::Uuid::new_v4().to_string();
+        let fek_aad = format!(
+            "fek:{}:{}:{}",
+            space_id.as_str_id(),
+            virtual_path,
+            version_id
+        );
+        let wrapped_fek = aead_encrypt(&file_wrap_key, fek_aad.as_bytes(), fek.as_bytes())?;
+        Ok((fek, version_id, wrapped_fek))
+    }
+
+    async fn finish_file_upload(
+        &self,
+        space_id: SpaceId,
+        virtual_path: &str,
+        mime_type: &str,
+        version_id: String,
+        parent_version_id: Option<String>,
+        wrapped_fek: EncryptedEnvelope,
+        chunks: Vec<FileChunkRef>,
+        total_size: u64,
+        is_live_doc: bool,
+        live_doc_bytes: Option<&[u8]>,
+    ) -> anyhow::Result<String> {
+        self.publish_event(
+            space_id,
+            EventPayload::FileUpsert {
+                path: virtual_path.to_string(),
+                version_id: version_id.clone(),
+                parent_version_id,
+                mime_type: mime_type.to_string(),
+                total_size,
+                wrapped_fek,
+                chunks,
+                is_live_doc,
+            },
+        )
+        .await?;
+
+        if is_live_doc {
+            if let Some(bytes) = live_doc_bytes {
+                if let Ok(text_str) = std::str::from_utf8(bytes) {
+                    let doc = Doc::new();
+                    let text = doc.get_or_insert_text("content");
+                    let update = {
+                        let mut txn = doc.transact_mut();
+                        text.insert(&mut txn, 0, text_str);
+                        txn.encode_state_as_update_v1(&StateVector::default())
+                    };
+                    self.publish_event(
+                        space_id,
+                        EventPayload::LiveDocCrdtUpdate {
+                            doc_path: virtual_path.to_string(),
+                            yrs_update: update,
+                        },
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        Ok(version_id)
+    }
+
     pub async fn upload_file(
         &self,
         space_id: SpaceId,
@@ -2936,90 +3036,105 @@ impl ClientEngine {
         parent_version_id: Option<String>,
         is_live_doc: bool,
     ) -> anyhow::Result<String> {
-        let (epoch, space_key) = self.get_space_current_key(space_id).await?;
-        let file_wrap_key = space_key.derive_subkey("encollab-v1-file-wrap");
-
-        // Unique random FEK per file version (prevents cross-team/cross-epoch equality leakage)
-        let fek = SymKey::random();
-        let version_id = uuid::Uuid::new_v4().to_string();
-        let fek_aad = format!("fek:{}:{}:{}", space_id.as_str_id(), virtual_path, version_id);
-        let wrapped_fek = aead_encrypt(&file_wrap_key, fek_aad.as_bytes(), fek.as_bytes())?;
+        let (fek, version_id, wrapped_fek) = self.begin_file_upload(space_id, virtual_path).await?;
 
         let mut chunks = Vec::new();
         for (idx, chunk) in bytes.chunks(FILE_CHUNK_SIZE).enumerate() {
-            let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version_id, idx);
-            let env = aead_encrypt(&fek, chunk_aad.as_bytes(), chunk)?;
-            let ct = env.ciphertext;
-            let blob_hash = Hash32(*blake3::hash(&ct).as_bytes());
-            self.transport
-                .put_bytes(
-                    &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
-                    ct.clone(),
-                )
-                .await?;
-            chunks.push(FileChunkRef {
-                blob_hash,
-                ciphertext_len: ct.len() as u64,
-                plaintext_len: chunk.len() as u64,
-                nonce: env.nonce,
-            });
+            chunks.push(
+                self.put_encrypted_file_chunk(space_id, &version_id, &fek, idx, chunk)
+                    .await?,
+            );
         }
         // Handle 0-byte empty file cleanly
         if bytes.is_empty() {
-            let chunk_aad = format!("chunk:{}:{}:0", space_id.as_str_id(), version_id);
-            let env = aead_encrypt(&fek, chunk_aad.as_bytes(), &[])?;
-            let blob_hash = Hash32(*blake3::hash(&env.ciphertext).as_bytes());
-            self.transport
-                .put_bytes(
-                    &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
-                    env.ciphertext.clone(),
-                )
-                .await?;
-            chunks.push(FileChunkRef {
-                blob_hash,
-                ciphertext_len: env.ciphertext.len() as u64,
-                plaintext_len: 0,
-                nonce: env.nonce,
-            });
+            chunks.push(
+                self.put_encrypted_file_chunk(space_id, &version_id, &fek, 0, &[])
+                    .await?,
+            );
         }
 
-        self.publish_event(
+        self.finish_file_upload(
             space_id,
-            EventPayload::FileUpsert {
-                path: virtual_path.to_string(),
-                version_id: version_id.clone(),
-                parent_version_id,
-                mime_type: mime_type.to_string(),
-                total_size: bytes.len() as u64,
-                wrapped_fek,
-                chunks,
-                is_live_doc,
-            },
+            virtual_path,
+            mime_type,
+            version_id,
+            parent_version_id,
+            wrapped_fek,
+            chunks,
+            bytes.len() as u64,
+            is_live_doc,
+            Some(bytes),
         )
-        .await?;
+        .await
+    }
 
-        if is_live_doc {
-            if let Ok(text_str) = std::str::from_utf8(bytes) {
-                let doc = Doc::new();
-                let text = doc.get_or_insert_text("content");
-                let update = {
-                    let mut txn = doc.transact_mut();
-                    text.insert(&mut txn, 0, text_str);
-                    txn.encode_state_as_update_v1(&StateVector::default())
-                };
-                self.publish_event(
-                    space_id,
-                    EventPayload::LiveDocCrdtUpdate {
-                        doc_path: virtual_path.to_string(),
-                        yrs_update: update,
-                    },
-                )
-                .await?;
+    /// Encrypt and upload a file as 1 MiB chunks while the plaintext stream is still arriving.
+    pub async fn upload_file_from_stream<S, E>(
+        &self,
+        space_id: SpaceId,
+        virtual_path: &str,
+        mime_type: &str,
+        stream: S,
+        parent_version_id: Option<String>,
+    ) -> anyhow::Result<String>
+    where
+        S: futures_util::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        let (fek, version_id, wrapped_fek) = self.begin_file_upload(space_id, virtual_path).await?;
+        let mut stream = stream;
+        let mut pending = Vec::with_capacity(FILE_CHUNK_SIZE);
+        let mut chunks = Vec::new();
+        let mut idx = 0usize;
+        let mut total_size = 0u64;
+
+        while let Some(item) = stream.next().await {
+            let data = item.map_err(|e| anyhow::anyhow!("upload stream error: {e}"))?;
+            total_size = total_size
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
+            let mut offset = 0usize;
+            while offset < data.len() {
+                let space_left = FILE_CHUNK_SIZE - pending.len();
+                let take = space_left.min(data.len() - offset);
+                pending.extend_from_slice(&data[offset..offset + take]);
+                offset += take;
+                if pending.len() == FILE_CHUNK_SIZE {
+                    chunks.push(
+                        self.put_encrypted_file_chunk(space_id, &version_id, &fek, idx, &pending)
+                            .await?,
+                    );
+                    idx += 1;
+                    pending.clear();
+                }
             }
         }
 
-        let _ = epoch;
-        Ok(version_id)
+        if chunks.is_empty() && pending.is_empty() {
+            chunks.push(
+                self.put_encrypted_file_chunk(space_id, &version_id, &fek, 0, &[])
+                    .await?,
+            );
+        } else if !pending.is_empty() {
+            chunks.push(
+                self.put_encrypted_file_chunk(space_id, &version_id, &fek, idx, &pending)
+                    .await?,
+            );
+        }
+
+        self.finish_file_upload(
+            space_id,
+            virtual_path,
+            mime_type,
+            version_id,
+            parent_version_id,
+            wrapped_fek,
+            chunks,
+            total_size,
+            false,
+            None,
+        )
+        .await
     }
 
     pub async fn download_file(

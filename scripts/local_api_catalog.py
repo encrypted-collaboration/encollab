@@ -19,8 +19,8 @@ Space IDs are Bech32m strings: personal spaces use the `u1...` user id from
 `GET /api/me`; team spaces use `t1...`. The Web UI hash alias `me` is not an
 API space id.
 
-JSON request bodies use `Content-Type: application/json`. File upload is JSON
-with `content_base64`, not multipart.
+JSON request bodies use `Content-Type: application/json`. File upload sends the
+raw file body with metadata in headers.
 
 Do not give a model, script log, or remote tool the keystore, passphrase,
 paper key, `autounlock.key`, device private keys, or the local API token.
@@ -394,12 +394,12 @@ Body `{ issue_ids, action, ... }` with `action` one of `set_status` (`status`), 
         "doc": "Body `{ invite, status, notify_source }`. `status` is `accepted`, `tentative`, or `declined`. `invite` is the calendar invite object from a chat message. `204`.",
     },
     "/api/spaces/{space_id}/files": {
-        "methods": ["GET", "POST", "DELETE"],
+        "methods": ["GET", "POST", "PUT", "DELETE"],
         "group": "Files and live docs",
         "doc": """
 `GET` lists file entries.
 
-`POST` body `{ path, mime_type, content_base64, parent_version_id? }`. Returns `{ version_id }`.
+`POST` and `PUT` upload a file as a raw request body. Required header `X-Encollab-Path` is the percent-encoded destination path. `Content-Type` is the file MIME type. Optional header `X-Encollab-Parent-Version` is the previous version id. The local client streams the body, encrypts 1 MiB chunks, and returns `{ version_id }`.
 
 `DELETE ?path=` deletes a file. `204`.
 """,
