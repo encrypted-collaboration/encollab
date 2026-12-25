@@ -1,9 +1,13 @@
 use bip39::{Language, Mnemonic};
-use ed25519_dalek::{Signature as Ed25519Sig, Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{
+    Signature as Ed25519Sig, Signer as _, SigningKey, Verifier as _, VerifyingKey,
+};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier};
+use fips204::traits::{
+    KeyGen as DsaKeyGen, SerDes as DsaSerDes, Signer as DsaSigner, Verifier as DsaVerifier,
+};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519Pub, StaticSecret as X25519Sec};

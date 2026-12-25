@@ -108,7 +108,12 @@ impl RealtimeHub {
         }
     }
 
-    pub fn broadcast_ephemeral(&self, team_id: TeamId, room_hash: Hash32, frame: RealtimeServerFrame) {
+    pub fn broadcast_ephemeral(
+        &self,
+        team_id: TeamId,
+        room_hash: Hash32,
+        frame: RealtimeServerFrame,
+    ) {
         let inner = self.inner.lock().unwrap();
         for c in inner.conns.values() {
             if c.ephemeral_rooms.contains(&(team_id, room_hash)) {
@@ -164,7 +169,8 @@ impl RealtimeHub {
                     affected_rooms.insert(*r);
                 }
                 if was_sub || !rooms.is_empty() {
-                    let _ = c.tx.send(RealtimeServerFrame::TeamAccessRevoked { team_id });
+                    let _ =
+                        c.tx.send(RealtimeServerFrame::TeamAccessRevoked { team_id });
                 }
             } else if c.spaces.contains(&space) || added_set.contains(&c.user_id) {
                 let _ = c.tx.send(RealtimeServerFrame::TeamMembershipChanged {

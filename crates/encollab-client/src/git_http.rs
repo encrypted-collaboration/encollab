@@ -291,7 +291,10 @@ async fn sync_local_git_cache_to_server(
             )
             .await?;
         if !cas.accepted {
-            anyhow::bail!("CAS conflict pushing {ref_name}: remote moved to version {}", cas.current_version);
+            anyhow::bail!(
+                "CAS conflict pushing {ref_name}: remote moved to version {}",
+                cas.current_version
+            );
         }
     }
     Ok(())
@@ -315,7 +318,11 @@ pub async fn git_info_refs(
         _ => return (StatusCode::FORBIDDEN, "unsupported git service").into_response(),
     };
     let Ok((repo_dir, _)) = hydrate_local_git_cache(&engine, team_id, &repo_raw).await else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "failed to hydrate git repo").into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to hydrate git repo",
+        )
+            .into_response();
     };
     let Ok(out) = Command::new("git")
         .args([service, "--stateless-rpc", "--advertise-refs"])
@@ -373,10 +380,7 @@ pub async fn git_upload_pack(
     };
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "application/x-git-upload-pack-result",
-        )],
+        [(header::CONTENT_TYPE, "application/x-git-upload-pack-result")],
         out.stdout,
     )
         .into_response()
@@ -433,9 +437,11 @@ pub async fn browse_commits(
     repo_name: &str,
     git_ref: Option<&str>,
 ) -> anyhow::Result<Vec<GitCommitSummary>> {
-    Ok(browse_commits_paged(engine, team_id, repo_name, git_ref, 0, 50)
-        .await?
-        .commits)
+    Ok(
+        browse_commits_paged(engine, team_id, repo_name, git_ref, 0, 50)
+            .await?
+            .commits,
+    )
 }
 
 pub async fn browse_commits_paged(
@@ -580,7 +586,10 @@ pub async fn create_git_branch(
         .output()
         .await?;
     if !upd.status.success() {
-        anyhow::bail!("failed to create branch: {}", String::from_utf8_lossy(&upd.stderr));
+        anyhow::bail!(
+            "failed to create branch: {}",
+            String::from_utf8_lossy(&upd.stderr)
+        );
     }
     sync_local_git_cache_to_server(engine, team_id, repo_name, &repo_dir).await?;
     Ok(oid)
@@ -594,8 +603,14 @@ pub async fn compare_git_branches(
     head_branch: &str,
 ) -> anyhow::Result<GitCompareSummary> {
     let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
-    let base_ref = format!("refs/heads/{}", base_branch.trim_start_matches("refs/heads/"));
-    let head_ref = format!("refs/heads/{}", head_branch.trim_start_matches("refs/heads/"));
+    let base_ref = format!(
+        "refs/heads/{}",
+        base_branch.trim_start_matches("refs/heads/")
+    );
+    let head_ref = format!(
+        "refs/heads/{}",
+        head_branch.trim_start_matches("refs/heads/")
+    );
 
     let range = format!("{base_ref}..{head_ref}");
     let log_out = Command::new("git")
@@ -627,7 +642,12 @@ pub async fn compare_git_branches(
     let diff_out = Command::new("git")
         .arg("--git-dir")
         .arg(&repo_dir)
-        .args(["diff", "--stat", "--patch", &format!("{base_ref}...{head_ref}")])
+        .args([
+            "diff",
+            "--stat",
+            "--patch",
+            &format!("{base_ref}...{head_ref}"),
+        ])
         .output()
         .await?;
 
@@ -649,8 +669,14 @@ pub async fn merge_git_branches(
     pr_title: &str,
 ) -> anyhow::Result<String> {
     let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
-    let src_ref = format!("refs/heads/{}", source_branch.trim_start_matches("refs/heads/"));
-    let dst_ref = format!("refs/heads/{}", target_branch.trim_start_matches("refs/heads/"));
+    let src_ref = format!(
+        "refs/heads/{}",
+        source_branch.trim_start_matches("refs/heads/")
+    );
+    let dst_ref = format!(
+        "refs/heads/{}",
+        target_branch.trim_start_matches("refs/heads/")
+    );
 
     let src_oid = String::from_utf8_lossy(
         &Command::new("git")
@@ -709,11 +735,23 @@ pub async fn merge_git_branches(
         .env("GIT_AUTHOR_EMAIL", &anon_email)
         .env("GIT_COMMITTER_NAME", "anon")
         .env("GIT_COMMITTER_EMAIL", &anon_email)
-        .args(["commit-tree", &tree_oid, "-p", &dst_oid, "-p", &src_oid, "-m", &msg])
+        .args([
+            "commit-tree",
+            &tree_oid,
+            "-p",
+            &dst_oid,
+            "-p",
+            &src_oid,
+            "-m",
+            &msg,
+        ])
         .output()
         .await?;
     if !ct.status.success() {
-        anyhow::bail!("commit-tree failed: {}", String::from_utf8_lossy(&ct.stderr));
+        anyhow::bail!(
+            "commit-tree failed: {}",
+            String::from_utf8_lossy(&ct.stderr)
+        );
     }
     let merge_oid = String::from_utf8_lossy(&ct.stdout).trim().to_string();
 
@@ -724,7 +762,10 @@ pub async fn merge_git_branches(
         .output()
         .await?;
     if !upd.status.success() {
-        anyhow::bail!("update-ref failed: {}", String::from_utf8_lossy(&upd.stderr));
+        anyhow::bail!(
+            "update-ref failed: {}",
+            String::from_utf8_lossy(&upd.stderr)
+        );
     }
 
     sync_local_git_cache_to_server(engine, team_id, repo_name, &repo_dir).await?;
@@ -769,7 +810,10 @@ pub async fn browse_tree(
 ) -> anyhow::Result<Vec<GitTreeEntry>> {
     let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
     let resolved = resolve_git_ref(&repo_dir, git_ref).await;
-    let tree_spec = match subpath.map(|s| s.trim_matches('/')).filter(|s| !s.is_empty()) {
+    let tree_spec = match subpath
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty())
+    {
         Some(p) => format!("{resolved}:{p}"),
         None => resolved,
     };
@@ -892,8 +936,14 @@ pub async fn find_prs_for_commit(
                 matched.push(pr);
             }
         } else if pr.state == PrState::Open {
-            let src_ref = format!("refs/heads/{}", pr.source_branch.trim_start_matches("refs/heads/"));
-            let dst_ref = format!("refs/heads/{}", pr.target_branch.trim_start_matches("refs/heads/"));
+            let src_ref = format!(
+                "refs/heads/{}",
+                pr.source_branch.trim_start_matches("refs/heads/")
+            );
+            let dst_ref = format!(
+                "refs/heads/{}",
+                pr.target_branch.trim_start_matches("refs/heads/")
+            );
             if is_git_ancestor(&repo_dir, oid, &src_ref).await
                 && !is_git_ancestor(&repo_dir, oid, &dst_ref).await
             {

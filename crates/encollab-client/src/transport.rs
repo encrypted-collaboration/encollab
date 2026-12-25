@@ -7,11 +7,9 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tracing::{trace, debug};
+use tracing::{debug, trace};
 
-use encollab_crypto::tls::{
-    build_client_tls_config_with_trust, parse_certs_pem, ServerTrust,
-};
+use encollab_crypto::tls::{build_client_tls_config_with_trust, parse_certs_pem, ServerTrust};
 use encollab_crypto::{from_cbor, to_cbor};
 
 #[derive(Debug, thiserror::Error)]
@@ -28,13 +26,29 @@ pub enum TransportError {
 
 pub type TransportResult<T> = Result<T, TransportError>;
 
+enum CachedSender {
+    H2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+    H1(hyper::client::conn::http1::SendRequest<Full<Bytes>>),
+}
+
+impl CachedSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::H2(sender) => sender.is_closed(),
+            Self::H1(sender) => sender.is_closed(),
+        }
+    }
+}
+
 /// PQ-hybrid TLS 1.3 + mTLS HTTP client pinning the server's Cluster CA.
+/// HTTP requests reuse one keep-alive TLS connection instead of reconnecting.
 #[derive(Clone)]
 pub struct MtlsClient {
     base_url: String,
     host: String,
     port: u16,
     tls_connector: TlsConnector,
+    conn: Arc<tokio::sync::Mutex<Option<CachedSender>>>,
 }
 
 impl MtlsClient {
@@ -50,20 +64,32 @@ impl MtlsClient {
         Ok((server_url.trim_end_matches('/').to_string(), host, port))
     }
 
+    fn from_parts(base_url: String, host: String, port: u16, tls_connector: TlsConnector) -> Self {
+        Self {
+            base_url,
+            host,
+            port,
+            tls_connector,
+            conn: Arc::new(tokio::sync::Mutex::new(None)),
+        }
+    }
+
     pub fn new(
         server_url: &str,
         ca_cert_pem: &str,
         client_cert_and_key: Option<(&str, &str)>,
     ) -> TransportResult<Self> {
         let (base_url, host, port) = Self::parse_host_port(server_url)?;
-        let tls_cfg =
-            build_client_tls_config_with_trust(ServerTrust::CaPem(ca_cert_pem), client_cert_and_key)?;
-        Ok(Self {
+        let tls_cfg = build_client_tls_config_with_trust(
+            ServerTrust::CaPem(ca_cert_pem),
+            client_cert_and_key,
+        )?;
+        Ok(Self::from_parts(
             base_url,
             host,
             port,
-            tls_connector: TlsConnector::from(tls_cfg),
-        })
+            TlsConnector::from(tls_cfg),
+        ))
     }
 
     /// Connect pinning the exact server TLS leaf certificate PEM (no CA file required).
@@ -81,12 +107,12 @@ impl MtlsClient {
             ServerTrust::PinnedLeafCertDer(leaf.as_ref()),
             client_cert_and_key,
         )?;
-        Ok(Self {
+        Ok(Self::from_parts(
             base_url,
             host,
             port,
-            tls_connector: TlsConnector::from(tls_cfg),
-        })
+            TlsConnector::from(tls_cfg),
+        ))
     }
 
     /// Connect using pinned leaf certificate when available, otherwise falling back to CA PEM.
@@ -113,12 +139,7 @@ impl MtlsClient {
         let tls_cfg =
             build_client_tls_config_with_trust(ServerTrust::BootstrapCapture(slot.clone()), None)?;
         Ok((
-            Self {
-                base_url,
-                host,
-                port,
-                tls_connector: TlsConnector::from(tls_cfg),
-            },
+            Self::from_parts(base_url, host, port, TlsConnector::from(tls_cfg)),
             slot,
         ))
     }
@@ -187,16 +208,14 @@ impl MtlsClient {
         Ok(bytes.to_vec())
     }
 
-    async fn send_raw(
-        &self,
-        method: Method,
-        path: &str,
-        content_type: &str,
-        body: Bytes,
-    ) -> TransportResult<Bytes> {
-        debug!("Sending request to server {} {}", method, path);
+    async fn drop_connection(&self) {
+        *self.conn.lock().await = None;
+    }
+
+    async fn connect_sender(&self) -> TransportResult<CachedSender> {
         let addr = format!("{}:{}", self.host, self.port);
         let tcp = TcpStream::connect(&addr).await?;
+        let _ = tcp.set_nodelay(true);
         let server_name = ServerName::try_from(self.host.clone())
             .map_err(|e| TransportError::Http(format!("invalid TLS server name: {e}")))?;
         let tls_stream = self.tls_connector.connect(server_name, tcp).await?;
@@ -208,45 +227,73 @@ impl MtlsClient {
             .map(|p| p == b"h2")
             .unwrap_or(false);
 
-        let req = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(header::HOST, format!("{}:{}", self.host, self.port))
-            .header(header::CONTENT_TYPE, content_type)
-            .body(Full::new(body))
-            .map_err(|e| TransportError::Http(e.to_string()))?;
-
         let io = TokioIo::new(tls_stream);
-
-        let resp = if alpn_h2 {
-            let (mut sender, conn) = hyper::client::conn::http2::handshake(
-                hyper_util::rt::TokioExecutor::new(),
-                io,
-            )
-            .await
-            .map_err(|e| TransportError::Http(format!("h2 handshake: {e}")))?;
+        if alpn_h2 {
+            let (sender, conn) =
+                hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                    .await
+                    .map_err(|e| TransportError::Http(format!("h2 handshake: {e}")))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            trace!("handshook v2 {}", path);
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| TransportError::Http(format!("h2 send: {e}")))?
+            trace!("opened persistent h2 connection");
+            Ok(CachedSender::H2(sender))
         } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            let (sender, conn) = hyper::client::conn::http1::handshake(io)
                 .await
                 .map_err(|e| TransportError::Http(format!("h1 handshake: {e}")))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            trace!("handshook v1 {}", path);
-            sender
-                .send_request(req)
-                .await
-                .map_err(|e| TransportError::Http(format!("h1 send: {e}")))?
+            trace!("opened persistent h1 connection");
+            Ok(CachedSender::H1(sender))
+        }
+    }
+
+    fn build_request(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Bytes,
+    ) -> TransportResult<Request<Full<Bytes>>> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, format!("{}:{}", self.host, self.port))
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Full::new(body))
+            .map_err(|e| TransportError::Http(e.to_string()))
+    }
+
+    async fn send_raw_once(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Bytes,
+    ) -> TransportResult<Bytes> {
+        let req = self.build_request(method, path, content_type, body)?;
+        let resp = {
+            let mut guard = self.conn.lock().await;
+            if guard.as_ref().map(CachedSender::is_closed).unwrap_or(true) {
+                *guard = Some(self.connect_sender().await?);
+            }
+            match guard.as_mut().expect("connection just opened") {
+                CachedSender::H2(sender) => {
+                    let mut sender = sender.clone();
+                    drop(guard);
+                    sender
+                        .send_request(req)
+                        .await
+                        .map_err(|e| TransportError::Http(format!("h2 send: {e}")))?
+                }
+                CachedSender::H1(sender) => sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| TransportError::Http(format!("h1 send: {e}")))?,
+            }
         };
-        trace!("Request to server completed {}", path);
 
         let status = resp.status();
         let collected = resp
@@ -266,6 +313,38 @@ impl MtlsClient {
         }
 
         Ok(collected)
+    }
+
+    async fn send_raw(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Bytes,
+    ) -> TransportResult<Bytes> {
+        debug!("Sending request to server {} {}", method, path);
+        match self
+            .send_raw_once(method.clone(), path, content_type, body.clone())
+            .await
+        {
+            Ok(bytes) => {
+                trace!("Request to server completed {}", path);
+                Ok(bytes)
+            }
+            Err(TransportError::ServerStatus(code, msg)) => {
+                Err(TransportError::ServerStatus(code, msg))
+            }
+            Err(first) => {
+                debug!(
+                    "retrying {} {} after connection error: {}",
+                    method, path, first
+                );
+                self.drop_connection().await;
+                let bytes = self.send_raw_once(method, path, content_type, body).await?;
+                trace!("Request to server completed {}", path);
+                Ok(bytes)
+            }
+        }
     }
 
     pub fn tls_config_arc(&self) -> Arc<rustls::ClientConfig> {

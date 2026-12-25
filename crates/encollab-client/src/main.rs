@@ -7,7 +7,10 @@ use tracing_subscriber::EnvFilter;
 use encollab_client::{serve_managed_web_ui, ClientEngine};
 
 #[derive(Parser)]
-#[command(name = "encollab-client", about = "Local E2EE collaboration daemon, Web UI, and Git Smart HTTP bridge")]
+#[command(
+    name = "encollab-client",
+    about = "Local E2EE collaboration daemon, Web UI, and Git Smart HTTP bridge"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -82,13 +85,7 @@ async fn run_serve(
 ) -> anyhow::Result<()> {
     let ca_pem = load_ca_pem(ca_cert_file)?;
     serve_managed_web_ui(
-        data_dir,
-        bind,
-        server_url,
-        ca_pem,
-        passphrase,
-        web_dir,
-        !no_open,
+        data_dir, bind, server_url, ca_pem, passphrase, web_dir, !no_open,
     )
     .await
 }

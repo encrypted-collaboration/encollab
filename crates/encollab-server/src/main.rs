@@ -8,7 +8,10 @@ use encollab_crypto::ServerRole;
 use encollab_server::{spawn_server, ServerStore};
 
 #[derive(Parser)]
-#[command(name = "encollab-server", about = "Zero-knowledge PQ-hybrid E2EE collaboration server")]
+#[command(
+    name = "encollab-server",
+    about = "Zero-knowledge PQ-hybrid E2EE collaboration server"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

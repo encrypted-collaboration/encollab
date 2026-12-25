@@ -146,7 +146,10 @@ pub fn wrap_prev_puk(
     prev_puk: &PukSecretPayload,
 ) -> Result<EncryptedEnvelope> {
     let new_key = new_puk.vault_key()?.derive_subkey("encollab-v1-puk-chain");
-    let aad = format!("puk-chain:{}:{}->{}", user_id, new_puk.puk_gen, prev_puk.puk_gen);
+    let aad = format!(
+        "puk-chain:{}:{}->{}",
+        user_id, new_puk.puk_gen, prev_puk.puk_gen
+    );
     let pt = to_cbor(prev_puk)?;
     aead_encrypt(&new_key, aad.as_bytes(), &pt)
 }
@@ -158,7 +161,10 @@ pub fn unwrap_prev_puk(
     env: &EncryptedEnvelope,
 ) -> Result<PukSecretPayload> {
     let new_key = new_puk.vault_key()?.derive_subkey("encollab-v1-puk-chain");
-    let aad = format!("puk-chain:{}:{}->{}", user_id, new_puk.puk_gen, prev_puk_gen);
+    let aad = format!(
+        "puk-chain:{}:{}->{}",
+        user_id, new_puk.puk_gen, prev_puk_gen
+    );
     let pt = aead_decrypt(&new_key, aad.as_bytes(), env)?;
     from_cbor(&pt)
 }
@@ -322,10 +328,7 @@ impl SignedUserLink {
         ))
     }
 
-    pub fn sign_next(
-        body: UserSigChainBody,
-        signing_key: &HybridSignKeypair,
-    ) -> Result<Self> {
+    pub fn sign_next(body: UserSigChainBody, signing_key: &HybridSignKeypair) -> Result<Self> {
         let body_cbor = to_cbor(&body)?;
         let signature = signing_key.sign(USER_SIGCHAIN_DOMAIN, &body_cbor)?;
         let link_hash = Hash32::hash_domain(USER_SIGCHAIN_DOMAIN, &body_cbor);
@@ -355,7 +358,10 @@ pub struct VerifiedUserState {
 }
 
 impl VerifiedUserState {
-    pub fn verify_chain(expected_user_id: Option<&UserId>, links: &[SignedUserLink]) -> Result<Self> {
+    pub fn verify_chain(
+        expected_user_id: Option<&UserId>,
+        links: &[SignedUserLink],
+    ) -> Result<Self> {
         if links.is_empty() {
             return Err(CryptoError::SigChain("empty user sigchain".into()));
         }
@@ -382,7 +388,9 @@ impl VerifiedUserState {
 
             if expected_seq == 1 {
                 if body.prev_hash != Hash32::ZERO {
-                    return Err(CryptoError::SigChain("link 1 prev_hash must be zero".into()));
+                    return Err(CryptoError::SigChain(
+                        "link 1 prev_hash must be zero".into(),
+                    ));
                 }
                 let derived_uid = UserId::derive_from_bytes(&link.body_cbor);
                 if let Some(exp) = expected_user_id {
@@ -414,9 +422,11 @@ impl VerifiedUserState {
                         "link 1 signer must be eldest device".into(),
                     ));
                 }
-                eldest_device
-                    .sign
-                    .verify(USER_SIGCHAIN_DOMAIN, &link.body_cbor, &link.signature)?;
+                eldest_device.sign.verify(
+                    USER_SIGCHAIN_DOMAIN,
+                    &link.body_cbor,
+                    &link.signature,
+                )?;
 
                 let mut active_devices = BTreeMap::new();
                 active_devices.insert(eldest_id, eldest_device);
@@ -447,16 +457,14 @@ impl VerifiedUserState {
                 }
                 // Verify signer is currently authorized (active device OR paper key).
                 let signer_pk = match &body.signer {
-                    UserLinkSigner::Device(did) => st
-                        .active_devices
-                        .get(did)
-                        .map(|d| &d.sign)
-                        .ok_or_else(|| {
+                    UserLinkSigner::Device(did) => {
+                        st.active_devices.get(did).map(|d| &d.sign).ok_or_else(|| {
                             CryptoError::SigChain(format!(
                                 "user link {} signed by unauthorized/revoked device {}",
                                 expected_seq, did
                             ))
-                        })?,
+                        })?
+                    }
                     UserLinkSigner::PaperKey => &st.paper_key_pub,
                 };
                 signer_pk.verify(USER_SIGCHAIN_DOMAIN, &link.body_cbor, &link.signature)?;
@@ -822,7 +830,8 @@ impl VerifiedTeamState {
                         st.roles_by_seq.insert(expected_seq, st.members.clone());
                         st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         for kb in key_boxes {
-                            st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
+                            st.key_boxes
+                                .insert((kb.ptk_gen, kb.target_user_id), (false, kb));
                         }
                     }
                     TeamLinkPayload::ChangeRole {
@@ -833,7 +842,9 @@ impl VerifiedTeamState {
                         wrapped_prev_ptk,
                     } => {
                         if !st.members.contains_key(&target_user_id) {
-                            return Err(CryptoError::SigChain("target is not a team member".into()));
+                            return Err(CryptoError::SigChain(
+                                "target is not a team member".into(),
+                            ));
                         }
                         st.members.insert(target_user_id, new_role);
                         if let Some(new_gen) = rotated_ptk_gen {
@@ -856,7 +867,8 @@ impl VerifiedTeamState {
                         st.roles_by_seq.insert(expected_seq, st.members.clone());
                         st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         for kb in key_boxes {
-                            st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
+                            st.key_boxes
+                                .insert((kb.ptk_gen, kb.target_user_id), (false, kb));
                         }
                     }
                     TeamLinkPayload::RemoveMember {
@@ -866,9 +878,7 @@ impl VerifiedTeamState {
                         wrapped_prev_ptk,
                     } => {
                         if !st.members.contains_key(&target_user_id) {
-                            return Err(CryptoError::SigChain(
-                                "cannot remove non-member".into(),
-                            ));
+                            return Err(CryptoError::SigChain("cannot remove non-member".into()));
                         }
                         if new_ptk_gen != st.current_ptk_gen + 1 {
                             return Err(CryptoError::SigChain(
@@ -876,7 +886,10 @@ impl VerifiedTeamState {
                             ));
                         }
                         // Ensure the removed member does NOT receive a key box for the new epoch!
-                        if key_boxes.iter().any(|kb| kb.target_user_id == target_user_id) {
+                        if key_boxes
+                            .iter()
+                            .any(|kb| kb.target_user_id == target_user_id)
+                        {
                             return Err(CryptoError::SigChain(
                                 "removed member must not receive new PTK key box".into(),
                             ));
@@ -889,7 +902,8 @@ impl VerifiedTeamState {
                         st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         st.wrapped_prev_ptks.insert(new_ptk_gen, wrapped_prev_ptk);
                         for kb in key_boxes {
-                            st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
+                            st.key_boxes
+                                .insert((kb.ptk_gen, kb.target_user_id), (false, kb));
                         }
                     }
                     TeamLinkPayload::RotateKey {
@@ -909,7 +923,8 @@ impl VerifiedTeamState {
                         st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         st.wrapped_prev_ptks.insert(new_ptk_gen, wrapped_prev_ptk);
                         for kb in key_boxes {
-                            st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
+                            st.key_boxes
+                                .insert((kb.ptk_gen, kb.target_user_id), (false, kb));
                         }
                     }
                 }
@@ -953,12 +968,7 @@ impl VerifiedTeamState {
     /// `team_link_seq == 0` is the legacy rule: fall back to the epoch role map.
     /// New writes must name a sequence at or before the verified head, use the PTK
     /// generation that was current at that sequence, and come from a writer at that sequence.
-    pub fn authorize_write_at(
-        &self,
-        user_id: &UserId,
-        epoch: u32,
-        team_link_seq: u64,
-    ) -> bool {
+    pub fn authorize_write_at(&self, user_id: &UserId, epoch: u32, team_link_seq: u64) -> bool {
         if team_link_seq == 0 {
             return self.can_user_write_at_epoch(user_id, epoch);
         }
@@ -998,8 +1008,7 @@ impl VerifiedTeamState {
         if let Some(&max_gen) = ring.keys().next_back() {
             for g in (2..=max_gen).rev() {
                 if !ring.contains_key(&(g - 1)) {
-                    if let (Some(curr), Some(env)) =
-                        (ring.get(&g), self.wrapped_prev_ptks.get(&g))
+                    if let (Some(curr), Some(env)) = (ring.get(&g), self.wrapped_prev_ptks.get(&g))
                     {
                         let prev = unwrap_prev_ptk(&self.team_id, g, curr, g - 1, env)?;
                         ring.insert(g - 1, prev);

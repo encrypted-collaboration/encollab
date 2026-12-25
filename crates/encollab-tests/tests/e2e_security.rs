@@ -45,8 +45,10 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     let ca_pem = store.ca_cert_pem().to_string();
 
     // Generate OPRF invites (plaintext never stored on server!)
-    let (_inv_owner_id, inv_owner_code) = store.admin_create_invite(ServerRole::Owner, 1, Some(1))?;
-    let (_inv_ord_id, inv_ord_code) = store.admin_create_invite(ServerRole::Ordinary, 2, Some(1))?;
+    let (_inv_owner_id, inv_owner_code) =
+        store.admin_create_invite(ServerRole::Owner, 1, Some(1))?;
+    let (_inv_ord_id, inv_ord_code) =
+        store.admin_create_invite(ServerRole::Ordinary, 2, Some(1))?;
 
     // Verify invite plaintexts are NOT present in server DB immediately after creation!
     assert_no_plaintext_on_server(&server_dir, &[&inv_owner_code, &inv_ord_code]);
@@ -167,7 +169,9 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
         alerts
     );
     assert_eq!(rejected, 0);
-    let bob_msgs = bob.db.list_messages(&SpaceId::Team(team_id), "general", 50)?;
+    let bob_msgs = bob
+        .db
+        .list_messages(&SpaceId::Team(team_id), "general", 50)?;
     assert_eq!(bob_msgs.len(), 1);
     assert!(bob_msgs[0].body_md.contains("TopSecretChatSentinel"));
     bob.respond_to_calendar_invite(&cal_invite, RsvpStatus::Accepted, true)
@@ -175,8 +179,12 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
 
     // Merged calendar on Bob shows BOTH team event and accepted personal copy
     let merged = bob.db.list_merged_calendar_events(&[])?;
-    assert!(merged.iter().any(|e| e.space_id == bob.user_id().encode() && e.title == "ConfidentialMeetingTitle"));
-    assert!(merged.iter().any(|e| e.space_id == team_id.encode() && e.title == "ConfidentialMeetingTitle"));
+    assert!(merged
+        .iter()
+        .any(|e| e.space_id == bob.user_id().encode() && e.title == "ConfidentialMeetingTitle"));
+    assert!(merged
+        .iter()
+        .any(|e| e.space_id == team_id.encode() && e.title == "ConfidentialMeetingTitle"));
 
     // Task Tracker: Create issue + simultaneous concurrent edits (LWW fields + CRDT description + FTS5 search)
     let (issue_id, issue_key) = alice
@@ -206,7 +214,8 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     alice
         .edit_issue_description_crdt(team_id, &issue_id, 13, " [AliceNote]")
         .await?;
-    bob.set_issue_tag(team_id, &issue_id, "urgent", true).await?;
+    bob.set_issue_tag(team_id, &issue_id, "urgent", true)
+        .await?;
     bob.edit_issue_description_crdt(team_id, &issue_id, 13, " [BobNote]")
         .await?;
 
@@ -225,7 +234,9 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert!(a_issue.description_md.contains("[BobNote]"));
 
     // FTS5 full-text search across title, description, tags, custom fields
-    let hits = bob.db.search_issues(&SpaceId::Team(team_id), "LaunchRocketIssue")?;
+    let hits = bob
+        .db
+        .search_issues(&SpaceId::Team(team_id), "LaunchRocketIssue")?;
     assert_eq!(hits.len(), 1);
     let tag_hits = bob.db.search_issues(&SpaceId::Team(team_id), "urgent")?;
     assert_eq!(tag_hits.len(), 1);
@@ -339,7 +350,9 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
         .await?;
     assert_eq!(dec_pack, b"PACK_BYTES_SENTINEL_V1");
     bob.sync_space(SpaceId::Team(team_id)).await?;
-    let git_links = bob.db.list_git_links_for_issue(&SpaceId::Team(team_id), "OMG-1")?;
+    let git_links = bob
+        .db
+        .list_git_links_for_issue(&SpaceId::Team(team_id), "OMG-1")?;
     assert_eq!(git_links.len(), 1);
 
     // CRITICAL THREAT MODEL AUDIT: Zero plaintext anywhere in server storage!
@@ -367,7 +380,8 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
 }
 
 #[tokio::test]
-async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -> anyhow::Result<()> {
+async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -> anyhow::Result<()>
+{
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
     let store = ServerStore::open(
@@ -419,7 +433,13 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
     // 1. Carol (ViewOnly) CANNOT write via server API
     carol.sync_space(SpaceId::Team(team_id)).await?;
     assert!(carol
-        .send_chat_message(SpaceId::Team(team_id), "general", "Unauthorized write", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "Unauthorized write",
+            None,
+            None
+        )
         .await
         .is_err());
 
@@ -445,11 +465,20 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
             calendar_invite: None,
         },
     )?;
-    assert!(alice.verify_and_apply_event(&forged_by_view_only).await.is_err());
+    assert!(alice
+        .verify_and_apply_event(&forged_by_view_only)
+        .await
+        .is_err());
 
     // 3. Epoch 1 secret readable by Bob BEFORE removal
     alice
-        .send_chat_message(SpaceId::Team(team_id), "general", "BeforeKickSecret", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "BeforeKickSecret",
+            None,
+            None,
+        )
         .await?;
     bob.sync_space(SpaceId::Team(team_id)).await?;
     assert!(bob
@@ -467,11 +496,18 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
 
     // Alice writes Epoch-2 message
     alice
-        .send_chat_message(SpaceId::Team(team_id), "general", "PostRemovalTopSecret", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "PostRemovalTopSecret",
+            None,
+            None,
+        )
         .await?;
 
     // 5. Simulate FULL SERVER COMPROMISE: hand Bob the raw epoch-2 ciphertext event directly!
-    let (raw_events, _, _) = store.fetch_events(&alice.user_id(), &SpaceId::Team(team_id), 0, 100)?;
+    let (raw_events, _, _) =
+        store.fetch_events(&alice.user_id(), &SpaceId::Team(team_id), 0, 100)?;
     let epoch2_ev = raw_events
         .iter()
         .find(|e| e.header.epoch == 2)
@@ -528,7 +564,13 @@ async fn test_multi_device_provisioning_and_revocation() -> anyhow::Result<()> {
     // Device 2 can sync & post signed messages
     alice_dev2.sync_space(SpaceId::Team(team_id)).await?;
     alice_dev2
-        .send_chat_message(SpaceId::Team(team_id), "general", "Hello from Device 2!", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "Hello from Device 2!",
+            None,
+            None,
+        )
         .await?;
     alice_dev1.sync_space(SpaceId::Team(team_id)).await?;
     assert!(alice_dev1
@@ -583,7 +625,9 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
     alice
         .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
         .await?;
-    alice.create_git_repo(team_id, "top-secret-repo", "").await?;
+    alice
+        .create_git_repo(team_id, "top-secret-repo", "")
+        .await?;
 
     // Start Alice's and Bob's local Web UI + Git Smart HTTP bridges on ephemeral localhost ports
     let alice_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -622,39 +666,90 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
     std::fs::create_dir_all(&work_alice)?;
     run_git(&work_alice, &["init", "-b", "main"]).await?;
     run_git(&work_alice, &["config", "user.name", "anon-alice"]).await?;
-    run_git(&work_alice, &["config", "user.email", "anon@encollab.invalid"]).await?;
-    std::fs::write(work_alice.join("secret.rs"), "fn main() { println!(\"GitSentinelCode99\"); }\n")?;
+    run_git(
+        &work_alice,
+        &["config", "user.email", "anon@encollab.invalid"],
+    )
+    .await?;
+    std::fs::write(
+        work_alice.join("secret.rs"),
+        "fn main() { println!(\"GitSentinelCode99\"); }\n",
+    )?;
     run_git(&work_alice, &["add", "secret.rs"]).await?;
-    run_git(&work_alice, &["commit", "-m", "Initial commit fixing GIT-42"]).await?;
+    run_git(
+        &work_alice,
+        &["commit", "-m", "Initial commit fixing GIT-42"],
+    )
+    .await?;
 
-    let alice_remote = format!("http://{}/git/{}/top-secret-repo.git", alice_http_addr, team_id.encode());
+    let alice_remote = format!(
+        "http://{}/git/{}/top-secret-repo.git",
+        alice_http_addr,
+        team_id.encode()
+    );
     run_git(&work_alice, &["remote", "add", "origin", &alice_remote]).await?;
     run_git(&work_alice, &["push", "-u", "origin", "main"]).await?;
 
     // Push a second commit with a nested subdirectory to test multi-pack hydration & tree browsing!
     std::fs::create_dir_all(work_alice.join("src"))?;
-    std::fs::write(work_alice.join("src/nested.rs"), "pub fn answer() -> u32 { 42 }\n")?;
+    std::fs::write(
+        work_alice.join("src/nested.rs"),
+        "pub fn answer() -> u32 { 42 }\n",
+    )?;
     run_git(&work_alice, &["add", "src/nested.rs"]).await?;
     run_git(&work_alice, &["commit", "-m", "Add nested src module"]).await?;
     run_git(&work_alice, &["push", "origin", "main"]).await?;
 
     // Verify Web UI tree/blob/commit/diff browsing on Bob's client!
-    let root_tree = encollab_client::git_http::browse_tree(&bob, team_id, "top-secret-repo", "HEAD", None).await?;
-    assert!(root_tree.iter().any(|e| e.name == "secret.rs" && e.kind == "blob"));
-    assert!(root_tree.iter().any(|e| e.name == "src" && e.kind == "tree"));
-    let sub_tree = encollab_client::git_http::browse_tree(&bob, team_id, "top-secret-repo", "HEAD", Some("src")).await?;
-    assert!(sub_tree.iter().any(|e| e.name == "nested.rs" && e.kind == "blob"));
-    let blob_txt = encollab_client::git_http::browse_blob(&bob, team_id, "top-secret-repo", "HEAD", "src/nested.rs").await?;
+    let root_tree =
+        encollab_client::git_http::browse_tree(&bob, team_id, "top-secret-repo", "HEAD", None)
+            .await?;
+    assert!(root_tree
+        .iter()
+        .any(|e| e.name == "secret.rs" && e.kind == "blob"));
+    assert!(root_tree
+        .iter()
+        .any(|e| e.name == "src" && e.kind == "tree"));
+    let sub_tree = encollab_client::git_http::browse_tree(
+        &bob,
+        team_id,
+        "top-secret-repo",
+        "HEAD",
+        Some("src"),
+    )
+    .await?;
+    assert!(sub_tree
+        .iter()
+        .any(|e| e.name == "nested.rs" && e.kind == "blob"));
+    let blob_txt = encollab_client::git_http::browse_blob(
+        &bob,
+        team_id,
+        "top-secret-repo",
+        "HEAD",
+        "src/nested.rs",
+    )
+    .await?;
     assert!(blob_txt.contains("pub fn answer()"));
-    let commits = encollab_client::git_http::browse_commits(&bob, team_id, "top-secret-repo", None).await?;
+    let commits =
+        encollab_client::git_http::browse_commits(&bob, team_id, "top-secret-repo", None).await?;
     assert_eq!(commits.len(), 2);
-    let diff = encollab_client::git_http::browse_diff(&bob, team_id, "top-secret-repo", &commits[0].oid).await?;
+    let diff =
+        encollab_client::git_http::browse_diff(&bob, team_id, "top-secret-repo", &commits[0].oid)
+            .await?;
     assert!(diff.contains("pub fn answer()"));
 
     // Bob clones via standard `git clone` against Bob's local Git Smart HTTP bridge!
     let work_bob = tmp.path().join("work_bob");
-    let bob_remote = format!("http://{}/git/{}/top-secret-repo.git", bob_http_addr, team_id.encode());
-    run_git(tmp.path(), &["clone", &bob_remote, work_bob.to_str().unwrap()]).await?;
+    let bob_remote = format!(
+        "http://{}/git/{}/top-secret-repo.git",
+        bob_http_addr,
+        team_id.encode()
+    );
+    run_git(
+        tmp.path(),
+        &["clone", &bob_remote, work_bob.to_str().unwrap()],
+    )
+    .await?;
 
     let cloned_content = std::fs::read_to_string(work_bob.join("secret.rs"))?;
     assert!(cloned_content.contains("GitSentinelCode99"));
@@ -665,7 +760,11 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
     running.shutdown();
     assert_no_plaintext_on_server(
         &server_dir,
-        &["top-secret-repo", "GitSentinelCode99", "Initial commit fixing GIT-42"],
+        &[
+            "top-secret-repo",
+            "GitSentinelCode99",
+            "Initial commit fixing GIT-42",
+        ],
     );
 
     Ok(())
@@ -748,7 +847,10 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(got_live, "Bob should receive persistent chat message live via mTLS WebSocket");
+    assert!(
+        got_live,
+        "Bob should receive persistent chat message live via mTLS WebSocket"
+    );
 
     // 2. RAM-only Ephemeral Chat broadcast (NEVER stored on server OR client SQLite!)
     rt_alice
@@ -767,7 +869,10 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(got_eph, "Bob should receive decrypted ephemeral message live in RAM");
+    assert!(
+        got_eph,
+        "Bob should receive decrypted ephemeral message live in RAM"
+    );
 
     // 3. Removing Bob immediately evicts his live WebSocket & wipes his ephemeral room RAM!
     alice.remove_team_member(&team_id, bob.user_id()).await?;
@@ -779,7 +884,10 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(evicted, "Bob's live WebSocket must receive immediate TeamAccessRevoked");
+    assert!(
+        evicted,
+        "Bob's live WebSocket must receive immediate TeamAccessRevoked"
+    );
     assert!(
         bob.list_ephemeral_in_ram(team_id, "war-room").is_empty(),
         "Bob's ephemeral RAM buffer must be wiped upon revocation"
@@ -790,8 +898,14 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
     running.shutdown();
 
     // Ephemeral message must NEVER exist on server disk OR either client's disk!
-    assert_no_plaintext_on_server(&server_dir, &["NeverStoredEphemeralSecret888", "LivePushSentinel777"]);
-    assert_no_plaintext_on_server(&tmp.path().join("alice"), &["NeverStoredEphemeralSecret888"]);
+    assert_no_plaintext_on_server(
+        &server_dir,
+        &["NeverStoredEphemeralSecret888", "LivePushSentinel777"],
+    );
+    assert_no_plaintext_on_server(
+        &tmp.path().join("alice"),
+        &["NeverStoredEphemeralSecret888"],
+    );
     assert_no_plaintext_on_server(&tmp.path().join("bob"), &["NeverStoredEphemeralSecret888"]);
 
     Ok(())
@@ -889,11 +1003,26 @@ async fn test_web_ui_xss_sandbox_headers_on_uploaded_html_svg() -> anyhow::Resul
         )
         .await?;
     assert_eq!(pdf_resp.status(), StatusCode::OK);
-    assert_eq!(pdf_resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/pdf");
-    assert_eq!(pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(), "inline");
-    assert_eq!(pdf_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
     assert_eq!(
-        pdf_resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        pdf_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/pdf"
+    );
+    assert_eq!(
+        pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "inline"
+    );
+    assert_eq!(
+        pdf_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        pdf_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
         "frame-ancestors 'self'"
     );
 
@@ -1018,23 +1147,38 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
         .await?;
 
     // Upload signed encrypted compaction snapshot
-    let snap_seq = alice.create_and_upload_snapshot(SpaceId::Team(team_id)).await?;
+    let snap_seq = alice
+        .create_and_upload_snapshot(SpaceId::Team(team_id))
+        .await?;
     assert!(snap_seq >= 5);
 
     // Add a tail event AFTER the snapshot
     alice
-        .send_chat_message(SpaceId::Team(team_id), "general", "PostSnapTailMsg", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "PostSnapTailMsg",
+            None,
+            None,
+        )
         .await?;
 
     // Carol joins cold: snapshots are a cache, so sync_space replays the signed event log.
     let (replayed, rejected) = carol.sync_space(SpaceId::Team(team_id)).await?;
     assert_eq!(rejected, 0);
-    assert!(replayed >= 1, "cold join must replay signed events rather than trust snapshot state");
+    assert!(
+        replayed >= 1,
+        "cold join must replay signed events rather than trust snapshot state"
+    );
 
-    let msgs = carol.db.list_messages(&SpaceId::Team(team_id), "general", 50)?;
+    let msgs = carol
+        .db
+        .list_messages(&SpaceId::Team(team_id), "general", 50)?;
     assert!(msgs.iter().any(|m| m.body_md == "PreSnapMsg"));
     assert!(msgs.iter().any(|m| m.body_md == "PostSnapTailMsg"));
-    let issues = carol.db.search_issues(&SpaceId::Team(team_id), "SnapIssue")?;
+    let issues = carol
+        .db
+        .search_issues(&SpaceId::Team(team_id), "SnapIssue")?;
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].status, "In Progress");
     assert_eq!(issues[0].tags, vec!["perf"]);
@@ -1066,31 +1210,87 @@ async fn test_concurrent_convergence_three_way_fuzz() -> anyhow::Result<()> {
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv_owner, "A", "p").await?;
-    let (bob, _) = ClientEngine::register_with_invite(&tmp.path().join("b"), &server_url, &ca_pem, &inv_peers, "B", "p").await?;
-    let (carol, _) = ClientEngine::register_with_invite(&tmp.path().join("c"), &server_url, &ca_pem, &inv_peers, "C", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "A",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_peers,
+        "B",
+        "p",
+    )
+    .await?;
+    let (carol, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("c"),
+        &server_url,
+        &ca_pem,
+        &inv_peers,
+        "C",
+        "p",
+    )
+    .await?;
 
     let team_id = alice.create_team("FuzzTeam", "", "FZ").await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
-    alice.add_team_member(&team_id, carol.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    alice
+        .add_team_member(&team_id, carol.user_id(), TeamRole::Write)
+        .await?;
 
     let (iid, _) = alice
-        .create_issue(team_id, "BaseTitle", "Backlog", "Low", None, "Root:", vec![], vec![])
+        .create_issue(
+            team_id,
+            "BaseTitle",
+            "Backlog",
+            "Low",
+            None,
+            "Root:",
+            vec![],
+            vec![],
+        )
         .await?;
     bob.sync_space(SpaceId::Team(team_id)).await?;
     carol.sync_space(SpaceId::Team(team_id)).await?;
 
     // Partitioned concurrent burst across all 3 peers WITHOUT syncing between writes!
     for round in 0..5u32 {
-        alice.update_issue_field(team_id, &iid, IssueScalarField::Status("In Progress".into())).await?;
-        bob.update_issue_field(team_id, &iid, IssueScalarField::Status("Review".into())).await?;
-        carol.update_issue_field(team_id, &iid, IssueScalarField::Priority("High".into())).await?;
-        alice.set_issue_tag(team_id, &iid, &format!("a{round}"), true).await?;
-        bob.set_issue_tag(team_id, &iid, &format!("b{round}"), true).await?;
-        carol.set_issue_custom_field(team_id, &iid, "round", Some(format!("r{round}"))).await?;
-        alice.edit_issue_description_crdt(team_id, &iid, 5, &format!(" A{round}")).await?;
-        bob.edit_issue_description_crdt(team_id, &iid, 5, &format!(" B{round}")).await?;
-        carol.edit_issue_description_crdt(team_id, &iid, 5, &format!(" C{round}")).await?;
+        alice
+            .update_issue_field(
+                team_id,
+                &iid,
+                IssueScalarField::Status("In Progress".into()),
+            )
+            .await?;
+        bob.update_issue_field(team_id, &iid, IssueScalarField::Status("Review".into()))
+            .await?;
+        carol
+            .update_issue_field(team_id, &iid, IssueScalarField::Priority("High".into()))
+            .await?;
+        alice
+            .set_issue_tag(team_id, &iid, &format!("a{round}"), true)
+            .await?;
+        bob.set_issue_tag(team_id, &iid, &format!("b{round}"), true)
+            .await?;
+        carol
+            .set_issue_custom_field(team_id, &iid, "round", Some(format!("r{round}")))
+            .await?;
+        alice
+            .edit_issue_description_crdt(team_id, &iid, 5, &format!(" A{round}"))
+            .await?;
+        bob.edit_issue_description_crdt(team_id, &iid, 5, &format!(" B{round}"))
+            .await?;
+        carol
+            .edit_issue_description_crdt(team_id, &iid, 5, &format!(" C{round}"))
+            .await?;
     }
 
     // Sync all 3 clients -> every field, tag, custom field, and CRDT description MUST converge identically!
@@ -1134,13 +1334,24 @@ async fn test_local_api_csrf_auth_enforcement() -> anyhow::Result<()> {
 
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv, "A", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv,
+        "A",
+        "p",
+    )
+    .await?;
     let token = alice.local_api_token();
     let app = encollab_client::web_ui::build_web_ui_router_with_state(
         encollab_client::web_ui::WebUiState {
@@ -1208,15 +1419,24 @@ async fn test_strict_csp_on_local_ui_and_api_responses() -> anyhow::Result<()> {
 
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) =
-        ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv, "A", "p")
-            .await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv,
+        "A",
+        "p",
+    )
+    .await?;
     let token = alice.local_api_token();
     let app = encollab_client::web_ui::build_web_ui_router_with_state(
         encollab_client::web_ui::WebUiState {
@@ -1231,7 +1451,13 @@ async fn test_strict_csp_on_local_ui_and_api_responses() -> anyhow::Result<()> {
     assert!(!expected.contains("unsafe-inline"));
     assert!(!expected.contains("unsafe-eval"));
 
-    for uri in ["/", "/assets/app.css", "/assets/app.js", "/assets/csp.js", "/favicon.svg"] {
+    for uri in [
+        "/",
+        "/assets/app.css",
+        "/assets/app.js",
+        "/assets/csp.js",
+        "/favicon.svg",
+    ] {
         let resp = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty())?)
@@ -1250,7 +1476,10 @@ async fn test_strict_csp_on_local_ui_and_api_responses() -> anyhow::Result<()> {
         .await?;
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        unauth.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        unauth
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
         expected
     );
 
@@ -1299,42 +1528,87 @@ async fn test_issue_advanced_search_delete_and_spaced_image_preview() -> anyhow:
 
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_a) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_b) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv_a, "Alice", "p").await?;
-    let (bob, _) = ClientEngine::register_with_invite(&tmp.path().join("b"), &server_url, &ca_pem, &inv_b, "Bob", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_a,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_b,
+        "Bob",
+        "p",
+    )
+    .await?;
     let team_id = alice.create_team("FilterTeam", "", "FLT").await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
 
     let (id1, _) = alice
-        .create_issue(team_id, "FirstBug", "Backlog", "High", Some(bob.user_id()), "Alpha", vec!["ui".into()], vec![])
+        .create_issue(
+            team_id,
+            "FirstBug",
+            "Backlog",
+            "High",
+            Some(bob.user_id()),
+            "Alpha",
+            vec!["ui".into()],
+            vec![],
+        )
         .await?;
     let (id2, _) = alice
-        .create_issue(team_id, "SecondBug", "Done", "Low", None, "Beta", vec!["api".into()], vec![])
+        .create_issue(
+            team_id,
+            "SecondBug",
+            "Done",
+            "Low",
+            None,
+            "Beta",
+            vec!["api".into()],
+            vec![],
+        )
         .await?;
 
     let space = SpaceId::Team(team_id);
     // Filter by assignee = Bob
-    let bob_hits = alice.db.advanced_search_issues(&space, &IssueSearchFilter {
-        assignee_id: Some(bob.user_id().encode()),
-        ..Default::default()
-    })?;
+    let bob_hits = alice.db.advanced_search_issues(
+        &space,
+        &IssueSearchFilter {
+            assignee_id: Some(bob.user_id().encode()),
+            ..Default::default()
+        },
+    )?;
     assert_eq!(bob_hits.len(), 1);
     assert_eq!(bob_hits[0].issue_id, id1);
 
     // Filter by unassigned + date range
     let now = chrono::Utc::now().timestamp_millis();
-    let unass_hits = alice.db.advanced_search_issues(&space, &IssueSearchFilter {
-        assignee_id: Some("unassigned".into()),
-        from_ms: Some(now - 60_000),
-        to_ms: Some(now + 60_000),
-        ..Default::default()
-    })?;
+    let unass_hits = alice.db.advanced_search_issues(
+        &space,
+        &IssueSearchFilter {
+            assignee_id: Some("unassigned".into()),
+            from_ms: Some(now - 60_000),
+            to_ms: Some(now + 60_000),
+            ..Default::default()
+        },
+    )?;
     assert_eq!(unass_hits.len(), 1);
     assert_eq!(unass_hits[0].issue_id, id2);
 
@@ -1347,19 +1621,35 @@ async fn test_issue_advanced_search_delete_and_spaced_image_preview() -> anyhow:
 
     // Upload image with spaces in filename under docs/ and verify inline preview works
     alice
-        .upload_file(space, "docs/my diagram.png", "application/octet-stream", b"\x89PNG\r\n\x1a\n", None, false)
+        .upload_file(
+            space,
+            "docs/my diagram.png",
+            "application/octet-stream",
+            b"\x89PNG\r\n\x1a\n",
+            None,
+            false,
+        )
         .await?;
     let app = encollab_client::build_web_ui_router(alice);
     let resp = app
         .oneshot(
             Request::builder()
-                .uri(format!("/api/spaces/{}/file_raw?path=docs/my%20diagram.png", team_id.encode()))
+                .uri(format!(
+                    "/api/spaces/{}/file_raw?path=docs/my%20diagram.png",
+                    team_id.encode()
+                ))
                 .body(Body::empty())?,
         )
         .await?;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "image/png");
-    assert_eq!(resp.headers().get(header::CONTENT_DISPOSITION).unwrap(), "inline");
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "inline"
+    );
 
     running.shutdown();
     Ok(())
@@ -1371,17 +1661,38 @@ async fn test_git_branches_pull_requests_approvals_and_merge() -> anyhow::Result
 
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_a) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_b) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv_a, "Alice", "p").await?;
-    let (bob, _) = ClientEngine::register_with_invite(&tmp.path().join("b"), &server_url, &ca_pem, &inv_b, "Bob", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_a,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_b,
+        "Bob",
+        "p",
+    )
+    .await?;
     let team_id = alice.create_team("PrTeam", "", "PRJ").await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
     alice.create_git_repo(team_id, "app", "").await?;
 
     let alice_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1392,9 +1703,17 @@ async fn test_git_branches_pull_requests_approvals_and_merge() -> anyhow::Result
     });
 
     async fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-        let out = tokio::process::Command::new("git").current_dir(dir).args(args).output().await?;
+        let out = tokio::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .await?;
         if !out.status.success() {
-            anyhow::bail!("git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            anyhow::bail!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         Ok(())
     }
@@ -1423,55 +1742,93 @@ async fn test_git_branches_pull_requests_approvals_and_merge() -> anyhow::Result
     assert!(branches.iter().any(|b| b.name == "main"));
     assert!(branches.iter().any(|b| b.name == "feature/login"));
 
-    let cmp = encollab_client::git_http::compare_git_branches(&bob, team_id, "app", "main", "feature/login").await?;
+    let cmp = encollab_client::git_http::compare_git_branches(
+        &bob,
+        team_id,
+        "app",
+        "main",
+        "feature/login",
+    )
+    .await?;
     assert_eq!(cmp.commits_ahead.len(), 1);
     assert!(cmp.diff.contains("pub fn login()"));
 
     // Create Pull Request, Bob approves, Alice merges!
     let (pr_id, pr_key) = bob
-        .create_pull_request(team_id, "app", "FeatureLoginPRSentinel", "Adds login", "feature/login", "main")
+        .create_pull_request(
+            team_id,
+            "app",
+            "FeatureLoginPRSentinel",
+            "Adds login",
+            "feature/login",
+            "main",
+        )
         .await?;
     assert_eq!(pr_key, "PR-1");
 
     let feat_oid = cmp.commits_ahead[0].oid.clone();
     // While PR is open, `find_prs_for_commit` finds PR-1 for the feature commit!
-    let open_prs = encollab_client::git_http::find_prs_for_commit(&bob, team_id, "app", &feat_oid).await?;
+    let open_prs =
+        encollab_client::git_http::find_prs_for_commit(&bob, team_id, "app", &feat_oid).await?;
     assert_eq!(open_prs.len(), 1);
     assert_eq!(open_prs[0].pr_key, "PR-1");
 
     alice.sync_space(SpaceId::Team(team_id)).await?;
-    alice.review_pull_request(team_id, &pr_id, PrReviewVerdict::Approved, "LGTM!").await?;
+    alice
+        .review_pull_request(team_id, &pr_id, PrReviewVerdict::Approved, "LGTM!")
+        .await?;
 
     let merge_oid = encollab_client::git_http::merge_git_branches(
-        &alice, team_id, "app", "feature/login", "main", &pr_key, "FeatureLoginPRSentinel",
-    ).await?;
-    alice.set_pull_request_state(team_id, &pr_id, PrState::Merged, Some(merge_oid)).await?;
+        &alice,
+        team_id,
+        "app",
+        "feature/login",
+        "main",
+        &pr_key,
+        "FeatureLoginPRSentinel",
+    )
+    .await?;
+    alice
+        .set_pull_request_state(team_id, &pr_id, PrState::Merged, Some(merge_oid))
+        .await?;
 
     bob.sync_space(SpaceId::Team(team_id)).await?;
-    let pr_bob = bob.db.get_pull_request(&SpaceId::Team(team_id), "PR-1")?.unwrap();
+    let pr_bob = bob
+        .db
+        .get_pull_request(&SpaceId::Team(team_id), "PR-1")?
+        .unwrap();
     assert_eq!(pr_bob.state, PrState::Merged);
     assert_eq!(pr_bob.approvals_count, 1);
 
     // After PR is merged, `find_prs_for_commit` STILL finds PR-1 for the feature commit!
-    let merged_prs = encollab_client::git_http::find_prs_for_commit(&bob, team_id, "app", &feat_oid).await?;
+    let merged_prs =
+        encollab_client::git_http::find_prs_for_commit(&bob, team_id, "app", &feat_oid).await?;
     assert!(merged_prs.iter().any(|p| p.pr_key == "PR-1"));
 
     // `main` now contains `auth.rs`!
-    let main_blob = encollab_client::git_http::browse_blob(&bob, team_id, "app", "main", "auth.rs").await?;
+    let main_blob =
+        encollab_client::git_http::browse_blob(&bob, team_id, "app", "main", "auth.rs").await?;
     assert!(main_blob.contains("pub fn login()"));
 
     // Verify commit pagination (offset/limit/has_more)
-    let page1 = encollab_client::git_http::browse_commits_paged(&bob, team_id, "app", Some("main"), 0, 2).await?;
+    let page1 =
+        encollab_client::git_http::browse_commits_paged(&bob, team_id, "app", Some("main"), 0, 2)
+            .await?;
     assert_eq!(page1.total, 3);
     assert_eq!(page1.commits.len(), 2);
     assert!(page1.has_more);
-    let page2 = encollab_client::git_http::browse_commits_paged(&bob, team_id, "app", Some("main"), 2, 2).await?;
+    let page2 =
+        encollab_client::git_http::browse_commits_paged(&bob, team_id, "app", Some("main"), 2, 2)
+            .await?;
     assert_eq!(page2.commits.len(), 1);
     assert!(!page2.has_more);
 
     alice_srv.abort();
     running.shutdown();
-    assert_no_plaintext_on_server(&server_dir, &["FeatureLoginPRSentinel", "feature/login", "pub fn login()"]);
+    assert_no_plaintext_on_server(
+        &server_dir,
+        &["FeatureLoginPRSentinel", "feature/login", "pub fn login()"],
+    );
     Ok(())
 }
 
@@ -1479,7 +1836,10 @@ async fn test_git_branches_pull_requests_approvals_and_merge() -> anyhow::Result
 async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
@@ -1497,7 +1857,13 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
     .await?;
     let team_id = alice1.create_team("RecoveryTeam", "", "REC").await?;
     alice1
-        .send_chat_message(SpaceId::Team(team_id), "general", "PreRecoverySecret111", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "PreRecoverySecret111",
+            None,
+            None,
+        )
         .await?;
 
     // 2. Interactive 2-step pairing for Device 2
@@ -1545,7 +1911,13 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
 
     // Recovered device can also post new encrypted messages!
     alice_recovered
-        .send_chat_message(SpaceId::Team(team_id), "general", "PostRecoveryMsg222", None, None)
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "PostRecoveryMsg222",
+            None,
+            None,
+        )
         .await?;
     alice1.sync_space(SpaceId::Team(team_id)).await?;
     assert!(alice1
@@ -1562,36 +1934,70 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
 async fn test_chat_edit_delete_reactions_pins_and_author_enforcement() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_a) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_b) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv_a, "Alice", "p").await?;
-    let (bob, _) = ClientEngine::register_with_invite(&tmp.path().join("b"), &server_url, &ca_pem, &inv_b, "Bob", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_a,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_b,
+        "Bob",
+        "p",
+    )
+    .await?;
     let team_id = alice.create_team("ChatTeam", "", "CH").await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
     let space = SpaceId::Team(team_id);
 
-    let mid = alice.send_chat_message(space, "general", "Original text", None, None).await?;
-    let mid_reply = bob.send_chat_message(space, "general", "Reply text", Some(mid.clone()), None).await?;
+    let mid = alice
+        .send_chat_message(space, "general", "Original text", None, None)
+        .await?;
+    let mid_reply = bob
+        .send_chat_message(space, "general", "Reply text", Some(mid.clone()), None)
+        .await?;
 
     // Alice edits her message, pins it, and both react
-    alice.edit_chat_message(space, "general", &mid, "Edited text").await?;
+    alice
+        .edit_chat_message(space, "general", &mid, "Edited text")
+        .await?;
     alice.pin_chat_message(space, "general", &mid, true).await?;
-    alice.react_chat_message(space, "general", &mid, "🚀", true).await?;
+    alice
+        .react_chat_message(space, "general", &mid, "🚀", true)
+        .await?;
     bob.sync_space(space).await?;
-    bob.react_chat_message(space, "general", &mid, "🚀", true).await?;
+    bob.react_chat_message(space, "general", &mid, "🚀", true)
+        .await?;
 
     // Bob tries to edit or delete Alice's message -> reducer MUST ignore unauthorized non-author edit/delete!
-    bob.edit_chat_message(space, "general", &mid, "Hacked by Bob").await?;
+    bob.edit_chat_message(space, "general", &mid, "Hacked by Bob")
+        .await?;
     bob.delete_chat_message(space, "general", &mid).await?;
     alice.sync_space(space).await?;
 
     let msgs = alice.db.list_messages(&space, "general", 50)?;
-    let m1 = msgs.iter().find(|m| m.message_id == mid).expect("Alice msg must NOT be deleted by Bob");
+    let m1 = msgs
+        .iter()
+        .find(|m| m.message_id == mid)
+        .expect("Alice msg must NOT be deleted by Bob");
     assert_eq!(m1.body_md, "Edited text");
     assert!(m1.edited);
     assert!(m1.pinned);
@@ -1599,9 +2005,14 @@ async fn test_chat_edit_delete_reactions_pins_and_author_enforcement() -> anyhow
     assert_eq!(m1.reactions[0].1.len(), 2);
 
     // Bob deletes his own reply
-    bob.delete_chat_message(space, "general", &mid_reply).await?;
+    bob.delete_chat_message(space, "general", &mid_reply)
+        .await?;
     alice.sync_space(space).await?;
-    assert!(!alice.db.list_messages(&space, "general", 50)?.iter().any(|m| m.message_id == mid_reply));
+    assert!(!alice
+        .db
+        .list_messages(&space, "general", 50)?
+        .iter()
+        .any(|m| m.message_id == mid_reply));
 
     running.shutdown();
     Ok(())
@@ -1611,14 +2022,25 @@ async fn test_chat_edit_delete_reactions_pins_and_author_enforcement() -> anyhow
 async fn test_trusted_endpoint_autounlock_lifecycle() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
     let client_dir = tmp.path().join("alice");
-    let (alice, _) = ClientEngine::register_with_invite(&client_dir, &server_url, &ca_pem, &inv, "Alice", "strong-pass").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &client_dir,
+        &server_url,
+        &ca_pem,
+        &inv,
+        "Alice",
+        "strong-pass",
+    )
+    .await?;
     assert!(!alice.is_autounlock_enabled());
     assert!(ClientEngine::open_autounlock(&client_dir).is_err());
 
@@ -1641,38 +2063,75 @@ async fn test_trusted_endpoint_autounlock_lifecycle() -> anyhow::Result<()> {
 async fn test_threaded_chat_replies_and_custom_emoji_reactions() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_a) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_b) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv_a, "Alice", "p").await?;
-    let (bob, _) = ClientEngine::register_with_invite(&tmp.path().join("b"), &server_url, &ca_pem, &inv_b, "Bob", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_a,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_b,
+        "Bob",
+        "p",
+    )
+    .await?;
     let team_id = alice.create_team("ThreadTeam", "", "TH").await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
     let space = SpaceId::Team(team_id);
 
-    let root_id = alice.send_chat_message(space, "general", "Thread root topic", None, None).await?;
-    let r_quiet = bob.send_thread_reply(space, "general", &root_id, "Quiet thread reply", false).await?;
-    let r_loud = bob.send_thread_reply(space, "general", &root_id, "Alert main channel reply", true).await?;
+    let root_id = alice
+        .send_chat_message(space, "general", "Thread root topic", None, None)
+        .await?;
+    let r_quiet = bob
+        .send_thread_reply(space, "general", &root_id, "Quiet thread reply", false)
+        .await?;
+    let r_loud = bob
+        .send_thread_reply(space, "general", &root_id, "Alert main channel reply", true)
+        .await?;
 
     // Any custom emoji reaction works on both root message and thread replies
-    alice.react_chat_message(space, "general", &root_id, "🦀", true).await?;
-    alice.react_chat_message(space, "general", &r_quiet, "🫶", true).await?;
+    alice
+        .react_chat_message(space, "general", &root_id, "🦀", true)
+        .await?;
+    alice
+        .react_chat_message(space, "general", &r_quiet, "🫶", true)
+        .await?;
 
     alice.sync_space(space).await?;
     bob.sync_space(space).await?;
 
     let msgs = alice.db.list_messages(&space, "general", 50)?;
     let root = msgs.iter().find(|m| m.message_id == root_id).unwrap();
-    assert_eq!(root.reactions, vec![("🦀".to_string(), vec![alice.user_id().encode()])]);
+    assert_eq!(
+        root.reactions,
+        vec![("🦀".to_string(), vec![alice.user_id().encode()])]
+    );
 
     let quiet = msgs.iter().find(|m| m.message_id == r_quiet).unwrap();
     assert_eq!(quiet.reply_to.as_deref(), Some(root_id.as_str()));
     assert!(!quiet.also_in_channel);
-    assert_eq!(quiet.reactions, vec![("🫶".to_string(), vec![alice.user_id().encode()])]);
+    assert_eq!(
+        quiet.reactions,
+        vec![("🫶".to_string(), vec![alice.user_id().encode()])]
+    );
 
     let loud = msgs.iter().find(|m| m.message_id == r_loud).unwrap();
     assert_eq!(loud.reply_to.as_deref(), Some(root_id.as_str()));
@@ -1688,65 +2147,202 @@ async fn test_issue_directional_links_and_git_autoclose() -> anyhow::Result<()> 
 
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_a) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_b) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv_a, "Alice", "p").await?;
-    let (bob, _) = ClientEngine::register_with_invite(&tmp.path().join("b"), &server_url, &ca_pem, &inv_b, "Bob", "p").await?;
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_a,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_b,
+        "Bob",
+        "p",
+    )
+    .await?;
     let team_id = alice.create_team("LinkTeam", "", "ENG").await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
     let space = SpaceId::Team(team_id);
 
-    let (id1, k1) = alice.create_issue(team_id, "Parent Epic", "In Progress", "High", None, "# Details\n- Item", vec![], vec![]).await?;
-    let (id2, k2) = alice.create_issue(team_id, "Child Task", "Backlog", "Medium", None, "", vec![], vec![]).await?;
-    let (id3, _k3) = alice.create_issue(team_id, "Ref Task", "Backlog", "Low", None, "", vec![], vec![]).await?;
+    let (id1, k1) = alice
+        .create_issue(
+            team_id,
+            "Parent Epic",
+            "In Progress",
+            "High",
+            None,
+            "# Details\n- Item",
+            vec![],
+            vec![],
+        )
+        .await?;
+    let (id2, k2) = alice
+        .create_issue(
+            team_id,
+            "Child Task",
+            "Backlog",
+            "Medium",
+            None,
+            "",
+            vec![],
+            vec![],
+        )
+        .await?;
+    let (id3, _k3) = alice
+        .create_issue(
+            team_id,
+            "Ref Task",
+            "Backlog",
+            "Low",
+            None,
+            "",
+            vec![],
+            vec![],
+        )
+        .await?;
     assert_eq!(k1, "ENG-1");
     assert_eq!(k2, "ENG-2");
 
-    alice.upload_file(space, "docs/spec.md", "text/markdown", b"# Spec\n", None, true).await?;
+    alice
+        .upload_file(
+            space,
+            "docs/spec.md",
+            "text/markdown",
+            b"# Spec\n",
+            None,
+            true,
+        )
+        .await?;
     let ev_id = alice
-        .upsert_calendar_event(space, None, None, "Launch Review", 1_700_000_000_000, 1_700_003_600_000, "UTC", None, 30, "", "")
+        .upsert_calendar_event(
+            space,
+            None,
+            None,
+            "Launch Review",
+            1_700_000_000_000,
+            1_700_003_600_000,
+            "UTC",
+            None,
+            30,
+            "",
+            "",
+        )
         .await?;
 
     // 1. Directional Parent -> Child link & Undirectional References links (to Issue, File, Calendar)
-    alice.add_issue_link_in_space(space, &id1, IssueLinkRelation::Parent, IssueLinkTarget::Issue { issue_id: id2.clone() }).await?;
-    alice.add_issue_link_in_space(space, &id2, IssueLinkRelation::References, IssueLinkTarget::Issue { issue_id: id3.clone() }).await?;
-    alice.add_issue_link_in_space(space, &id1, IssueLinkRelation::References, IssueLinkTarget::File { path: "docs/spec.md".into() }).await?;
-    let cal_lid = alice.add_issue_link_in_space(space, &id1, IssueLinkRelation::References, IssueLinkTarget::CalendarEvent { event_id: ev_id.clone() }).await?;
+    alice
+        .add_issue_link_in_space(
+            space,
+            &id1,
+            IssueLinkRelation::Parent,
+            IssueLinkTarget::Issue {
+                issue_id: id2.clone(),
+            },
+        )
+        .await?;
+    alice
+        .add_issue_link_in_space(
+            space,
+            &id2,
+            IssueLinkRelation::References,
+            IssueLinkTarget::Issue {
+                issue_id: id3.clone(),
+            },
+        )
+        .await?;
+    alice
+        .add_issue_link_in_space(
+            space,
+            &id1,
+            IssueLinkRelation::References,
+            IssueLinkTarget::File {
+                path: "docs/spec.md".into(),
+            },
+        )
+        .await?;
+    let cal_lid = alice
+        .add_issue_link_in_space(
+            space,
+            &id1,
+            IssueLinkRelation::References,
+            IssueLinkTarget::CalendarEvent {
+                event_id: ev_id.clone(),
+            },
+        )
+        .await?;
 
     bob.sync_space(space).await?;
     let links_1 = bob.db.list_issue_links(&space, &id1)?;
-    assert!(links_1.iter().any(|l| l.relation == "parent_of" && l.target_label == "ENG-2"));
-    assert!(links_1.iter().any(|l| l.relation == "references" && l.target_kind == "file" && l.target_label == "docs/spec.md"));
-    assert!(links_1.iter().any(|l| l.relation == "references" && l.target_kind == "calendar_event" && l.target_label == "Launch Review"));
+    assert!(links_1
+        .iter()
+        .any(|l| l.relation == "parent_of" && l.target_label == "ENG-2"));
+    assert!(links_1.iter().any(|l| l.relation == "references"
+        && l.target_kind == "file"
+        && l.target_label == "docs/spec.md"));
+    assert!(links_1.iter().any(|l| l.relation == "references"
+        && l.target_kind == "calendar_event"
+        && l.target_label == "Launch Review"));
 
     let links_2 = bob.db.list_issue_links(&space, &id2)?;
-    assert!(links_2.iter().any(|l| l.relation == "child_of" && l.target_label == "ENG-1"));
-    assert!(links_2.iter().any(|l| l.relation == "references" && l.target_label == "ENG-3"));
+    assert!(links_2
+        .iter()
+        .any(|l| l.relation == "child_of" && l.target_label == "ENG-1"));
+    assert!(links_2
+        .iter()
+        .any(|l| l.relation == "references" && l.target_label == "ENG-3"));
 
     let links_3 = bob.db.list_issue_links(&space, &id3)?;
-    assert!(links_3.iter().any(|l| l.relation == "references" && l.target_label == "ENG-2"));
+    assert!(links_3
+        .iter()
+        .any(|l| l.relation == "references" && l.target_label == "ENG-2"));
 
     // Remove calendar link and verify sync
     alice.remove_issue_link_in_space(space, &cal_lid).await?;
     bob.sync_space(space).await?;
-    assert!(!bob.db.list_issue_links(&space, &id1)?.iter().any(|l| l.link_id == cal_lid));
+    assert!(!bob
+        .db
+        .list_issue_links(&space, &id1)?
+        .iter()
+        .any(|l| l.link_id == cal_lid));
 
     // 2. Git commit auto-linking & `fixes`/`closes` auto-moving to Done ONLY when landing on main/master!
     alice.create_git_repo(team_id, "svc", "").await?;
     let alice_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let alice_addr = alice_listener.local_addr()?;
     let alice_app = encollab_client::build_web_ui_router(alice.clone());
-    let alice_srv = tokio::spawn(async move { let _ = axum::serve(alice_listener, alice_app).await; });
+    let alice_srv = tokio::spawn(async move {
+        let _ = axum::serve(alice_listener, alice_app).await;
+    });
 
     async fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-        let out = tokio::process::Command::new("git").current_dir(dir).args(args).output().await?;
+        let out = tokio::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .await?;
         if !out.status.success() {
-            anyhow::bail!("git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+            anyhow::bail!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
         Ok(())
     }
@@ -1772,12 +2368,28 @@ async fn test_issue_directional_links_and_git_autoclose() -> anyhow::Result<()> 
 
     alice.sync_space(space).await?;
     assert_eq!(alice.db.get_issue(&space, &id2)?.unwrap().status, "Backlog");
-    assert!(!alice.db.list_git_links_for_issue(&space, "ENG-2")?.is_empty());
-    assert!(!alice.db.list_git_links_for_issue(&space, "ENG-1")?.is_empty());
+    assert!(!alice
+        .db
+        .list_git_links_for_issue(&space, "ENG-2")?
+        .is_empty());
+    assert!(!alice
+        .db
+        .list_git_links_for_issue(&space, "ENG-1")?
+        .is_empty());
 
     // Merge / push `Closes ENG-2` + `fix eng-1` to `main` -> BOTH ENG-1 and ENG-2 auto-move to Done!
     run_git(&work, &["checkout", "main"]).await?;
-    run_git(&work, &["merge", "--no-ff", "feat/work", "-m", "Merge feat/work; fix ENG-1"]).await?;
+    run_git(
+        &work,
+        &[
+            "merge",
+            "--no-ff",
+            "feat/work",
+            "-m",
+            "Merge feat/work; fix ENG-1",
+        ],
+    )
+    .await?;
     run_git(&work, &["push", "origin", "main"]).await?;
 
     bob.sync_space(space).await?;
@@ -1794,7 +2406,10 @@ async fn test_issue_directional_links_and_git_autoclose() -> anyhow::Result<()> 
 async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
@@ -1849,7 +2464,9 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
     assert_eq!(list_after.len(), 3);
 
     // Disabling invite blocks registration with it
-    alice_reopened.admin_disable_invite(&temp_inv.invite_id).await?;
+    alice_reopened
+        .admin_disable_invite(&temp_inv.invite_id)
+        .await?;
     assert!(ClientEngine::register_with_invite_opt_ca(
         &tmp.path().join("blocked"),
         &server_url,
@@ -1876,7 +2493,10 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
     assert!(bob.is_autounlock_enabled());
     // Ordinary user CANNOT list or create invites
     assert!(bob.admin_list_invites().await.is_err());
-    assert!(bob.admin_create_invite(ServerRole::Ordinary, 1, None).await.is_err());
+    assert!(bob
+        .admin_create_invite(ServerRole::Ordinary, 1, None)
+        .await
+        .is_err());
 
     // 4. Channel binding MITM resistance: OPRF proof computed for a MITM cert MUST fail against real server cert!
     let real_cert_hash = encollab_crypto::tls::cert_pem_leaf_hash(store.server_cert_pem())?;
@@ -1951,13 +2571,8 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
     .await?;
     let (sas1, app_b64) = alice_reopened.approve_pairing_request(&req_b64).await?;
     assert_eq!(sas1, sas2);
-    let alice2 = ClientEngine::complete_pairing_request_opt_ca(
-        &dev2_dir,
-        &server_url,
-        None,
-        &app_b64,
-        "",
-    )?;
+    let alice2 =
+        ClientEngine::complete_pairing_request_opt_ca(&dev2_dir, &server_url, None, &app_b64, "")?;
     assert!(alice2.is_autounlock_enabled());
     alice2.sync_space(SpaceId::Team(team_id)).await?;
     assert!(alice2
@@ -1978,54 +2593,147 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
 
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let (_, inv_carol) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
-    let (alice, _) = ClientEngine::register_with_invite_opt_ca(&tmp.path().join("a"), &server_url, None, &inv_owner, "Alice", "").await?;
-    let (bob, _) = ClientEngine::register_with_invite_opt_ca(&tmp.path().join("b"), &server_url, None, &inv_bob, "Bob", "").await?;
-    let (carol, _) = ClientEngine::register_with_invite_opt_ca(&tmp.path().join("c"), &server_url, None, &inv_carol, "Carol", "").await?;
+    let (alice, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("a"),
+        &server_url,
+        None,
+        &inv_owner,
+        "Alice",
+        "",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("b"),
+        &server_url,
+        None,
+        &inv_bob,
+        "Bob",
+        "",
+    )
+    .await?;
+    let (carol, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("c"),
+        &server_url,
+        None,
+        &inv_carol,
+        "Carol",
+        "",
+    )
+    .await?;
 
     // Owner creates team, file, and calendar event BEFORE adding Bob & Carol
     let team_id = alice.create_team("AlphaTeam", "Desc", "ALP").await?;
     let space = SpaceId::Team(team_id);
-    alice.upload_file(space, "docs/welcome.md", "text/markdown", b"# Welcome\n", None, true).await?;
     alice
-        .upsert_calendar_event(space, None, None, "Kickoff", 1_700_000_000_000, 1_700_003_600_000, "UTC", None, 30, "", "")
+        .upload_file(
+            space,
+            "docs/welcome.md",
+            "text/markdown",
+            b"# Welcome\n",
+            None,
+            true,
+        )
+        .await?;
+    alice
+        .upsert_calendar_event(
+            space,
+            None,
+            None,
+            "Kickoff",
+            1_700_000_000_000,
+            1_700_003_600_000,
+            "UTC",
+            None,
+            30,
+            "",
+            "",
+        )
         .await?;
 
     // 1. Live push test: Bob connects WebSocket BEFORE being added
     let rt_bob = encollab_client::realtime_client::RealtimeHandle::connect(bob.clone()).await?;
-    alice.add_team_member(&team_id, bob.user_id(), TeamRole::Write).await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
 
     let mut synced_live = false;
     for _ in 0..40 {
         if bob.db.get_workspace(&space)?.map(|w| w.name).as_deref() == Some("AlphaTeam")
-            && bob.db.list_files(&space)?.iter().any(|f| f.path == "docs/welcome.md")
-            && bob.db.list_merged_calendar_events(&[])?.iter().any(|e| e.title == "Kickoff")
+            && bob
+                .db
+                .list_files(&space)?
+                .iter()
+                .any(|f| f.path == "docs/welcome.md")
+            && bob
+                .db
+                .list_merged_calendar_events(&[])?
+                .iter()
+                .any(|e| e.title == "Kickoff")
         {
             synced_live = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(synced_live, "Online Bob must auto-sync team name, files, and calendar immediately when added");
+    assert!(
+        synced_live,
+        "Online Bob must auto-sync team name, files, and calendar immediately when added"
+    );
 
-    // 2. Cold discovery test: Carol has NO WebSocket; calling GET /api/teams auto-syncs everything!
-    alice.add_team_member(&team_id, carol.user_id(), TeamRole::Write).await?;
+    // 2. Cold discovery test: Carol has NO WebSocket. GET /api/teams returns local cache
+    // immediately and discovers/syncs the new team in the background.
+    alice
+        .add_team_member(&team_id, carol.user_id(), TeamRole::Write)
+        .await?;
     let carol_app = encollab_client::build_web_ui_router(carol.clone());
+    let resp = carol_app
+        .clone()
+        .oneshot(Request::builder().uri("/api/teams").body(Body::empty())?)
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut discovered = false;
+    for _ in 0..40 {
+        if carol.db.get_workspace(&space)?.map(|w| w.name).as_deref() == Some("AlphaTeam")
+            && carol
+                .db
+                .list_files(&space)?
+                .iter()
+                .any(|f| f.path == "docs/welcome.md")
+            && carol
+                .db
+                .list_merged_calendar_events(&[])?
+                .iter()
+                .any(|e| e.title == "Kickoff")
+        {
+            discovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        discovered,
+        "GET /api/teams must discover and sync the new team in the background"
+    );
     let resp = carol_app
         .oneshot(Request::builder().uri("/api/teams").body(Body::empty())?)
         .await?;
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
     let body_str = String::from_utf8_lossy(&body);
-    assert!(body_str.contains("\"name\":\"AlphaTeam\""), "unexpected /api/teams body: {body_str}");
-    assert!(carol.db.list_files(&space)?.iter().any(|f| f.path == "docs/welcome.md"));
-    assert!(carol.db.list_merged_calendar_events(&[])?.iter().any(|e| e.title == "Kickoff"));
+    assert!(
+        body_str.contains("\"name\":\"AlphaTeam\""),
+        "unexpected /api/teams body: {body_str}"
+    );
 
     rt_bob.close();
     running.shutdown();
@@ -2036,7 +2744,10 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
 async fn test_added_member_gets_live_ephemeral_without_opening_channel() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
-    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
     let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
     let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
@@ -2084,7 +2795,10 @@ async fn test_added_member_gets_live_ephemeral_without_opening_channel() -> anyh
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(bob_ready, "Bob must auto-sync the new team over the live socket");
+    assert!(
+        bob_ready,
+        "Bob must auto-sync the new team over the live socket"
+    );
 
     // Membership handling should already have joined #general. Do not open the channel in the UI.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -2207,8 +2921,14 @@ async fn test_view_only_ephemeral_and_demotion_and_promotion() -> anyhow::Result
         .any(|m| m.body_md == "PromotedCarolWrite"));
 
     // Demotion: Bob writes, then is demoted. A later event claiming the old team sequence is rejected.
-    bob.send_chat_message(SpaceId::Team(team_id), "general", "BobBeforeDemote", None, None)
-        .await?;
+    bob.send_chat_message(
+        SpaceId::Team(team_id),
+        "general",
+        "BobBeforeDemote",
+        None,
+        None,
+    )
+    .await?;
     alice.sync_space(SpaceId::Team(team_id)).await?;
     let (bob_team_before, _) = bob.refresh_team(&team_id).await?;
     let old_seq = bob_team_before.head_seq;
@@ -2305,7 +3025,8 @@ async fn test_event_log_and_sigchain_rollback_detection() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -> anyhow::Result<()> {
+async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -> anyhow::Result<()>
+{
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
     let store = ServerStore::open(
@@ -2455,6 +3176,99 @@ async fn test_local_api_raw_file_upload_streams_past_default_body_limit() -> any
     let (mime, downloaded) = alice.download_file(space, "docs/large stream.bin").await?;
     assert_eq!(mime, "application/octet-stream");
     assert_eq!(downloaded, payload);
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_mtls_http_reuses_connection_and_calendar_returns_local_first() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv,
+        "Alice",
+        "p",
+    )
+    .await?;
+
+    let after_register = running.connections_accepted();
+    alice.list_my_teams().await?;
+    alice.list_my_teams().await?;
+    alice.list_my_teams().await?;
+    let after_reuse = running.connections_accepted();
+    assert!(
+        after_reuse <= after_register + 1,
+        "HTTP RPCs should reuse one TLS connection, accepted {after_register} -> {after_reuse}"
+    );
+
+    let team_id = alice.create_team("SpeedTeam", "Desc", "SPD").await?;
+    let space = SpaceId::Team(team_id);
+    alice
+        .upsert_calendar_event(
+            space,
+            None,
+            None,
+            "Standup",
+            1_700_000_000_000,
+            1_700_003_600_000,
+            "UTC",
+            None,
+            30,
+            "",
+            "",
+        )
+        .await?;
+
+    let app = encollab_client::build_web_ui_router(alice.clone());
+    let started = std::time::Instant::now();
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/calendar/merged")
+                .body(Body::empty())?,
+        )
+        .await?;
+    let elapsed = started.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(
+        body_str.contains("Standup"),
+        "unexpected calendar body: {body_str}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "calendar GET should return local events immediately, took {elapsed:?}"
+    );
+
+    let teams = app
+        .oneshot(Request::builder().uri("/api/teams").body(Body::empty())?)
+        .await?;
+    assert_eq!(teams.status(), StatusCode::OK);
+    let teams_body = axum::body::to_bytes(teams.into_body(), 1024 * 1024).await?;
+    let teams_str = String::from_utf8_lossy(&teams_body);
+    assert!(
+        teams_str.contains("SpeedTeam"),
+        "unexpected /api/teams body: {teams_str}"
+    );
 
     running.shutdown();
     Ok(())
