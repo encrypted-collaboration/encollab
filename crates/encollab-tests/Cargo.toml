@@ -12,6 +12,7 @@ encollab-client.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 tempfile = "3"
+rusqlite.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 axum.workspace = true

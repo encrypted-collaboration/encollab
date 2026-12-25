@@ -21,6 +21,9 @@ pub struct RegisterRequest {
     /// When true, `invite_proof_tag` is channel-bound to the server's TLS leaf certificate BLAKE3 hash.
     #[serde(default)]
     pub tls_cert_bound: bool,
+    /// Client-generated mTLS CSR. The server certifies this public key and never sees the private key.
+    #[serde(default)]
+    pub client_csr_pem: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -44,6 +47,12 @@ pub struct CommitUserLinkRequest {
     pub link: SignedUserLink,
     /// When provisioning a new device, request an mTLS cert for the newly added device_id.
     pub issue_cert_for_device: Option<DeviceId>,
+    /// Client-generated mTLS CSR for a newly provisioned or recovered device.
+    #[serde(default)]
+    pub client_csr_pem: Option<String>,
+    /// Captured server TLS leaf hash for CA-less recovery binding.
+    #[serde(default)]
+    pub tls_leaf_hash: Option<Hash32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -60,6 +69,10 @@ pub struct UserSigChainResponse {
     pub server_role: ServerRole,
     pub links: Vec<SignedUserLink>,
     pub merkle_root: MerkleRoot,
+    #[serde(default)]
+    pub leaf_indices: Vec<u64>,
+    #[serde(default)]
+    pub inclusion_proofs: Vec<InclusionProof>,
 }
 
 // ============================================================================
@@ -149,6 +162,10 @@ pub struct TeamSigChainResponse {
     pub team_id: TeamId,
     pub links: Vec<SignedTeamLink>,
     pub merkle_root: MerkleRoot,
+    #[serde(default)]
+    pub leaf_indices: Vec<u64>,
+    #[serde(default)]
+    pub inclusion_proofs: Vec<InclusionProof>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -185,6 +202,9 @@ pub struct FetchEventsRequest {
 pub struct FetchEventsResponse {
     pub events: Vec<SignedEncryptedEvent>,
     pub head_seq: u64,
+    /// Hash of the event at `head_seq`, or zero when the log is empty.
+    #[serde(default)]
+    pub head_event_hash: Hash32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -206,6 +226,8 @@ pub struct UploadSnapshotRequest {
     pub author_device_id: DeviceId,
     pub blob_hash: Hash32,
     pub signature: HybridSignature,
+    #[serde(default)]
+    pub team_link_seq: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -217,6 +239,8 @@ pub struct SnapshotRecord {
     pub author_device_id: DeviceId,
     pub blob_hash: Hash32,
     pub signature: HybridSignature,
+    #[serde(default)]
+    pub team_link_seq: u64,
 }
 
 // ============================================================================

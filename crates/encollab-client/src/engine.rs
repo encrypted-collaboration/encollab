@@ -9,12 +9,12 @@ use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
 
 use encollab_crypto::{
     aead_decrypt, aead_encrypt, client_blind_invite, from_cbor, open_box, seal_box, to_cbor,
-    unwrap_prev_puk, verify_consistency, wrap_prev_ptk, wrap_prev_puk, wrap_ptk_for_member,
-    wrap_puk_for_device, DeviceId, DeviceKeypair, DevicePublicBundle, DeviceSecretBytes,
-    EncryptedEnvelope, Hash32, HybridSignature, MerkleRoot, PaperKey, PukSecretPayload, SealedBox,
-    ServerRole, SignedTeamLink, SignedUserLink, SymKey, TeamId, TeamLinkPayload, TeamRole,
-    TeamSigChainBody, UserId, UserLinkPayload, UserLinkSigner, UserSigChainBody, VerifiedTeamState,
-    VerifiedUserState, DEVICE_PROVISION_COUNTERSIG_DOMAIN,
+    unwrap_prev_puk, verify_consistency, verify_inclusion, wrap_prev_ptk, wrap_prev_puk,
+    wrap_ptk_for_member, wrap_puk_for_device, DeviceId, DeviceKeypair, DevicePublicBundle,
+    DeviceSecretBytes, EncryptedEnvelope, Hash32, HybridSignature, InclusionProof, MerkleRoot,
+    PaperKey, PukSecretPayload, SealedBox, ServerRole, SignedTeamLink, SignedUserLink, SymKey,
+    TeamId, TeamLinkPayload, TeamRole, TeamSigChainBody, UserId, UserLinkPayload, UserLinkSigner,
+    UserSigChainBody, VerifiedTeamState, VerifiedUserState, DEVICE_PROVISION_COUNTERSIG_DOMAIN,
 };
 use encollab_proto::{
     extract_closing_issue_keys, extract_issue_keys, AdminInviteSummary, AdminTeamSummary,
@@ -28,7 +28,7 @@ use encollab_proto::{
     PrState, RegisterRequest, RegisterResponse, RsvpStatus, SealedContactRequestBody,
     SetUserRoleRequest, SignedEncryptedEvent, SignedGitRefHead, SnapshotRecord, SpaceId,
     TeamSigChainResponse, UploadSnapshotRequest, UserSigChainResponse, UserTeamMembership,
-    GIT_REF_DOMAIN, SNAPSHOT_DOMAIN,
+    git_ref_sig_input, hlc_too_far_ahead, snapshot_sig_input, GIT_REF_DOMAIN, SNAPSHOT_DOMAIN,
 };
 
 use crate::keystore::KeystorePlaintext;
@@ -226,6 +226,7 @@ impl ClientEngine {
         };
 
         let link1_hash = link1.link_hash;
+        let (client_csr_pem, client_key_pem) = encollab_crypto::tls::generate_client_mtls_csr()?;
         let reg_resp: RegisterResponse = reg_client
             .post_cbor(
                 "/v1/auth/register",
@@ -234,6 +235,7 @@ impl ClientEngine {
                     invite_proof_tag: proof_tag.to_vec(),
                     link1,
                     tls_cert_bound,
+                    client_csr_pem,
                 },
             )
             .await?;
@@ -261,7 +263,7 @@ impl ClientEngine {
             server_ca_pem,
             server_cert_pem: pinned_leaf_pem,
             client_cert_pem: reg_resp.client_cert_pem,
-            client_key_pem: reg_resp.client_key_pem,
+            client_key_pem,
             device_secrets: device.export_secret_bytes(),
             puks,
             pinned_merkle_root: Some(reg_resp.merkle_root),
@@ -299,6 +301,8 @@ impl ClientEngine {
                     user_id,
                     link: link2,
                     issue_cert_for_device: None,
+                    client_csr_pem: None,
+                    tls_leaf_hash: None,
                 },
             )
             .await?;
@@ -479,7 +483,14 @@ impl ClientEngine {
                     let _ = self.db.record_security_alert("merkle", &msg);
                     anyhow::bail!(msg);
                 }
-                self.ks.write().unwrap().pinned_merkle_root = Some(proof_resp.root);
+                if proof_resp.root.tree_size != observed_root.tree_size
+                    || proof_resp.root.root_hash != observed_root.root_hash
+                {
+                    let msg = "MERKLE ROOT MISMATCH: consistency proof root does not equal observed root";
+                    let _ = self.db.record_security_alert("merkle", msg);
+                    anyhow::bail!(msg);
+                }
+                self.ks.write().unwrap().pinned_merkle_root = Some(observed_root.clone());
                 self.persist_keystore()?;
                 return Ok(());
             }
@@ -488,6 +499,73 @@ impl ClientEngine {
             self.persist_keystore()?;
         }
         Ok(())
+    }
+
+    fn verify_sigchain_inclusion(
+        &self,
+        link_hashes: &[Hash32],
+        leaf_indices: &[u64],
+        proofs: &[InclusionProof],
+        root: &MerkleRoot,
+    ) -> anyhow::Result<()> {
+        if link_hashes.len() != leaf_indices.len() || link_hashes.len() != proofs.len() {
+            anyhow::bail!("sigchain response omitted Merkle inclusion proofs");
+        }
+        for (i, link_hash) in link_hashes.iter().enumerate() {
+            if proofs[i].leaf_index != leaf_indices[i] || proofs[i].tree_size != root.tree_size {
+                anyhow::bail!("inclusion proof does not match returned leaf index or tree size");
+            }
+            verify_inclusion(link_hash.as_bytes(), &proofs[i], &root.root_hash)?;
+        }
+        Ok(())
+    }
+
+    fn pin_or_check_sigchain_head(
+        &self,
+        entity_kind: &str,
+        entity_id: &str,
+        head_seq: u64,
+        head_hash: &Hash32,
+    ) -> anyhow::Result<()> {
+        if let Some((pinned_seq, pinned_hash)) = self.db.get_sigchain_head(entity_kind, entity_id)? {
+            if head_seq < pinned_seq {
+                let msg = format!(
+                    "SIGCHAIN ROLLBACK: {entity_kind} {entity_id} shrank from seq {pinned_seq} to {head_seq}"
+                );
+                let _ = self.db.record_security_alert(entity_id, &msg);
+                anyhow::bail!(msg);
+            }
+            if head_seq == pinned_seq && head_hash.to_hex() != pinned_hash {
+                let msg = format!(
+                    "SIGCHAIN EQUIVOCATION: {entity_kind} {entity_id} head hash changed at seq {head_seq}"
+                );
+                let _ = self.db.record_security_alert(entity_id, &msg);
+                anyhow::bail!(msg);
+            }
+        }
+        self.db
+            .pin_sigchain_head(entity_kind, entity_id, head_seq, &head_hash.to_hex())?;
+        Ok(())
+    }
+
+    fn current_team_link_seq(&self, space_id: SpaceId) -> u64 {
+        match space_id {
+            SpaceId::Personal(_) => 0,
+            SpaceId::Team(tid) => self
+                .team_cache
+                .read()
+                .unwrap()
+                .get(&tid)
+                .map(|(st, _)| st.head_seq)
+                .unwrap_or(0),
+        }
+    }
+
+    fn next_author_seq(&self, space_id: SpaceId) -> anyhow::Result<u64> {
+        let last = self
+            .db
+            .get_author_seq(&space_id, &self.device_id().encode())?;
+        Ok(last + 1)
     }
 
     // ========================================================================
@@ -505,6 +583,7 @@ impl ClientEngine {
         let new_dev = DeviceKeypair::generate()?;
         let new_dev_id = new_dev.device_id();
         let next_seq = state.head_seq + 1;
+        let (client_csr_pem, new_client_key_pem) = encollab_crypto::tls::generate_client_mtls_csr()?;
 
         // New device countersigns (user_id, seq, prev_hash, new_device_id)
         let mut cs_msg = Vec::new();
@@ -548,15 +627,17 @@ impl ClientEngine {
                     user_id: uid,
                     link,
                     issue_cert_for_device: Some(new_dev_id),
+                    client_csr_pem: Some(client_csr_pem),
+                    tls_leaf_hash: None,
                 },
             )
             .await?;
         self.verify_merkle_consistency(&resp.merkle_root).await?;
 
-        let (cert_pem, key_pem) = match (resp.issued_cert_pem, resp.issued_key_pem) {
-            (Some(c), Some(k)) => (c, k),
-            _ => anyhow::bail!("server did not issue cert for provisioned device"),
-        };
+        let cert_pem = resp
+            .issued_cert_pem
+            .ok_or_else(|| anyhow::anyhow!("server did not issue cert for provisioned device"))?;
+        let key_pem = new_client_key_pem;
 
         let ks_old = self.ks.read().unwrap().clone();
         let mut token_bytes = [0u8; 24];
@@ -643,6 +724,18 @@ impl ClientEngine {
             }
             None => None,
         };
+        if sig_resp.links.len() != sig_resp.leaf_indices.len()
+            || sig_resp.links.len() != sig_resp.inclusion_proofs.len()
+        {
+            anyhow::bail!("recovery sigchain omitted Merkle inclusion proofs");
+        }
+        for (i, link) in sig_resp.links.iter().enumerate() {
+            verify_inclusion(
+                link.link_hash.as_bytes(),
+                &sig_resp.inclusion_proofs[i],
+                &sig_resp.merkle_root.root_hash,
+            )?;
+        }
         let state = VerifiedUserState::verify_chain(Some(&user_id), &sig_resp.links)?;
         if state.paper_key_pub != paper.sign.public {
             anyhow::bail!("24-word Backup Paper Key does not match this UserID's SigChain");
@@ -678,6 +771,12 @@ impl ClientEngine {
         let new_dev = DeviceKeypair::generate()?;
         let new_dev_id = new_dev.device_id();
         let next_seq = state.head_seq + 1;
+        let (client_csr_pem, client_key_pem) = encollab_crypto::tls::generate_client_mtls_csr()?;
+        let tls_leaf_hash = pinned_leaf_pem
+            .as_deref()
+            .map(encollab_crypto::tls::cert_pem_leaf_hash)
+            .transpose()?
+            .map(Hash32);
 
         let mut cs_msg = Vec::new();
         cs_msg.extend_from_slice(user_id.as_bytes());
@@ -711,6 +810,8 @@ impl ClientEngine {
                     user_id,
                     link,
                     issue_cert_for_device: Some(new_dev_id),
+                    client_csr_pem: Some(client_csr_pem),
+                    tls_leaf_hash,
                 },
             )
             .await?;
@@ -730,7 +831,7 @@ impl ClientEngine {
             server_ca_pem,
             server_cert_pem: pinned_leaf_pem,
             client_cert_pem: reg_resp.client_cert_pem,
-            client_key_pem: reg_resp.client_key_pem,
+            client_key_pem,
             device_secrets: new_dev.export_secret_bytes(),
             puks,
             pinned_merkle_root: Some(reg_resp.merkle_root),
@@ -768,18 +869,48 @@ impl ClientEngine {
     ) -> anyhow::Result<(String, String)> {
         use base64::Engine as _;
         std::fs::create_dir_all(data_dir)?;
-        let anon_client = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
-            Some(pem) => MtlsClient::new(server_url, pem, None)?,
-            None => MtlsClient::new_bootstrap(server_url)?.0,
+        let (anon_client, cap_slot) = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
+            Some(pem) => (MtlsClient::new(server_url, pem, None)?, None),
+            None => {
+                let (c, slot) = MtlsClient::new_bootstrap(server_url)?;
+                (c, Some(slot))
+            }
         };
         let sig_resp: UserSigChainResponse = anon_client
             .get_cbor(&format!("/v1/auth/sigchain/{}", user_id.encode()))
             .await?;
+        if sig_resp.links.len() != sig_resp.inclusion_proofs.len() {
+            anyhow::bail!("pairing sigchain omitted Merkle inclusion proofs");
+        }
+        for (i, link) in sig_resp.links.iter().enumerate() {
+            verify_inclusion(
+                link.link_hash.as_bytes(),
+                &sig_resp.inclusion_proofs[i],
+                &sig_resp.merkle_root.root_hash,
+            )?;
+        }
+        let pinned_leaf_pem = match cap_slot {
+            Some(slot) => {
+                let leaf_der = slot
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("failed to capture server TLS certificate"))?;
+                Some(encollab_crypto::tls::cert_der_to_pem(&leaf_der))
+            }
+            None => None,
+        };
+        let tls_leaf_hash = pinned_leaf_pem
+            .as_deref()
+            .map(encollab_crypto::tls::cert_pem_leaf_hash)
+            .transpose()?
+            .map(Hash32);
         let state = VerifiedUserState::verify_chain(Some(&user_id), &sig_resp.links)?;
 
         let new_dev = DeviceKeypair::generate()?;
         let new_dev_id = new_dev.device_id();
         let next_seq = state.head_seq + 1;
+        let (client_csr_pem, client_key_pem) = encollab_crypto::tls::generate_client_mtls_csr()?;
 
         let mut cs_msg = Vec::new();
         cs_msg.extend_from_slice(user_id.as_bytes());
@@ -793,6 +924,8 @@ impl ClientEngine {
         let pending = PendingPairingSecrets {
             user_id,
             device_secrets: new_dev.export_secret_bytes(),
+            client_key_pem,
+            server_cert_pem: pinned_leaf_pem,
         };
         std::fs::write(data_dir.join("pending_pair.cbor"), to_cbor(&pending)?)?;
 
@@ -802,6 +935,8 @@ impl ClientEngine {
             prev_hash: state.head_hash,
             new_device: new_dev.public_bundle(),
             countersig,
+            client_csr_pem,
+            tls_leaf_hash,
         };
         let req_bytes = to_cbor(&req)?;
         let sas_hash = Hash32::hash_domain("encollab-v1-pair-sas", &req_bytes);
@@ -863,15 +998,16 @@ impl ClientEngine {
                     user_id: self.user_id(),
                     link,
                     issue_cert_for_device: Some(new_dev_id),
+                    client_csr_pem: Some(req.client_csr_pem.clone()),
+                    tls_leaf_hash: req.tls_leaf_hash,
                 },
             )
             .await?;
         self.verify_merkle_consistency(&resp.merkle_root).await?;
 
-        let (cert_pem, key_pem) = match (resp.issued_cert_pem, resp.issued_key_pem) {
-            (Some(c), Some(k)) => (c, k),
-            _ => anyhow::bail!("server omitted device certificate"),
-        };
+        let cert_pem = resp
+            .issued_cert_pem
+            .ok_or_else(|| anyhow::anyhow!("server omitted device certificate"))?;
 
         let ks_cur = self.ks.read().unwrap().clone();
         let secret_payload = PairingApprovalSecret {
@@ -879,7 +1015,7 @@ impl ClientEngine {
             display_name: ks_cur.display_name,
             server_role: ks_cur.server_role,
             client_cert_pem: cert_pem,
-            client_key_pem: key_pem,
+            client_key_pem: String::new(),
             puks: ks_cur.puks,
             merkle_root: resp.merkle_root,
             paper_kem_pub: ks_cur.paper_kem_pub,
@@ -944,9 +1080,16 @@ impl ClientEngine {
             server_role: payload.server_role,
             server_url: server_url.to_string(),
             server_ca_pem,
-            server_cert_pem: payload.server_cert_pem,
+            server_cert_pem: pending
+                .server_cert_pem
+                .clone()
+                .or(payload.server_cert_pem),
             client_cert_pem: payload.client_cert_pem,
-            client_key_pem: payload.client_key_pem,
+            client_key_pem: if pending.client_key_pem.is_empty() {
+                payload.client_key_pem
+            } else {
+                pending.client_key_pem.clone()
+            },
             device_secrets: pending.device_secrets,
             puks: payload.puks,
             pinned_merkle_root: Some(payload.merkle_root),
@@ -1012,6 +1155,8 @@ impl ClientEngine {
                     user_id: uid,
                     link,
                     issue_cert_for_device: None,
+                    client_csr_pem: None,
+                    tls_leaf_hash: None,
                 },
             )
             .await?;
@@ -1043,6 +1188,8 @@ impl ClientEngine {
                         user_id: uid,
                         link: backup_link,
                         issue_cert_for_device: None,
+                        client_csr_pem: None,
+                        tls_leaf_hash: None,
                     },
                 )
                 .await?;
@@ -1064,7 +1211,20 @@ impl ClientEngine {
             .get_cbor(&format!("/v1/user/{}/sigchain", user_id.encode()))
             .await?;
         self.verify_merkle_consistency(&resp.merkle_root).await?;
+        let link_hashes: Vec<Hash32> = resp.links.iter().map(|l| l.link_hash).collect();
+        self.verify_sigchain_inclusion(
+            &link_hashes,
+            &resp.leaf_indices,
+            &resp.inclusion_proofs,
+            &resp.merkle_root,
+        )?;
         let verified = VerifiedUserState::verify_chain(Some(user_id), &resp.links)?;
+        self.pin_or_check_sigchain_head(
+            "user",
+            &user_id.encode(),
+            verified.head_seq,
+            &verified.head_hash,
+        )?;
         self.user_cache.write().unwrap().insert(*user_id, verified.clone());
         Ok(verified)
     }
@@ -1148,6 +1308,13 @@ impl ClientEngine {
             .get_cbor(&format!("/v1/team/{}/sigchain", team_id.encode()))
             .await?;
         self.verify_merkle_consistency(&resp.merkle_root).await?;
+        let link_hashes: Vec<Hash32> = resp.links.iter().map(|l| l.link_hash).collect();
+        self.verify_sigchain_inclusion(
+            &link_hashes,
+            &resp.leaf_indices,
+            &resp.inclusion_proofs,
+            &resp.merkle_root,
+        )?;
 
         // Fetch & verify all user sigchains referenced as link authors
         for link in &resp.links {
@@ -1163,6 +1330,12 @@ impl ClientEngine {
                 ucache.get(uid).and_then(|u| u.device_sign_key(did))
             })?
         };
+        self.pin_or_check_sigchain_head(
+            "team",
+            &team_id.encode(),
+            verified.head_seq,
+            &verified.head_hash,
+        )?;
 
         let my_uid = self.user_id();
         let my_puks = self.ks.read().unwrap().puks.clone();
@@ -1439,8 +1612,13 @@ impl ClientEngine {
         space_id: SpaceId,
         payload: EventPayload,
     ) -> anyhow::Result<u64> {
+        if let SpaceId::Team(tid) = space_id {
+            self.refresh_team(&tid).await?;
+        }
         let (epoch, key) = self.get_space_current_key(space_id).await?;
         let hlc = self.next_hlc();
+        let team_link_seq = self.current_team_link_seq(space_id);
+        let author_seq = self.next_author_seq(space_id)?;
         let ev = SignedEncryptedEvent::create_signed(
             space_id,
             epoch,
@@ -1449,6 +1627,8 @@ impl ClientEngine {
             self.user_id(),
             &self.device,
             vec![],
+            team_link_seq,
+            author_seq,
             &payload,
         )?;
         let resp: AppendEventsResponse = self
@@ -1472,6 +1652,8 @@ impl ClientEngine {
             &ev.event_hash,
             &payload,
         )?;
+        self.db
+            .set_author_seq(&space_id, &self.device_id().encode(), author_seq)?;
         self.notify_ui("event", &space_id.as_str_id());
         Ok(seq)
     }
@@ -1482,7 +1664,11 @@ impl ClientEngine {
         // Ensure our local cursor is caught up before exporting
         let _ = self.sync_space(space_id).await?;
         let (up_to_seq, cbor_pt) = self.db.export_space_snapshot_cbor(&space_id)?;
+        if let SpaceId::Team(tid) = space_id {
+            self.refresh_team(&tid).await?;
+        }
         let (epoch, root_key) = self.get_space_current_key(space_id).await?;
+        let team_link_seq = self.current_team_link_seq(space_id);
         let snap_key = root_key.derive_subkey("encollab-v1-snapshot");
         let aad = format!("snapshot:{}:{}:{}", space_id.as_str_id(), epoch, up_to_seq);
         let env = aead_encrypt(&snap_key, aad.as_bytes(), &cbor_pt)?;
@@ -1496,7 +1682,7 @@ impl ClientEngine {
             )
             .await?;
 
-        let sig_input = snapshot_sig_input(&space_id, up_to_seq, epoch, &blob_hash);
+        let sig_input = snapshot_sig_input(&space_id, up_to_seq, epoch, team_link_seq, &blob_hash);
         let signature = self.device.sign.sign(SNAPSHOT_DOMAIN, &sig_input)?;
 
         self.transport
@@ -1510,6 +1696,7 @@ impl ClientEngine {
                     author_device_id: self.device_id(),
                     blob_hash,
                     signature,
+                    team_link_seq,
                 },
             )
             .await?;
@@ -1550,14 +1737,25 @@ impl ClientEngine {
                     .read()
                     .unwrap()
                     .get(&tid)
-                    .map(|(st, _)| st.can_user_write_at_epoch(&rec.author_user_id, rec.epoch))
+                    .map(|(st, _)| {
+                        st.authorize_write_at(&rec.author_user_id, rec.epoch, rec.team_link_seq)
+                    })
                     .unwrap_or(false);
                 if !can_write {
-                    anyhow::bail!("snapshot author lacks write/admin role at epoch {}", rec.epoch);
+                    anyhow::bail!(
+                        "snapshot author lacks write/admin role at team seq {}",
+                        rec.team_link_seq
+                    );
                 }
             }
         }
-        let sig_input = snapshot_sig_input(&rec.space_id, rec.up_to_seq, rec.epoch, &rec.blob_hash);
+        let sig_input = snapshot_sig_input(
+            &rec.space_id,
+            rec.up_to_seq,
+            rec.epoch,
+            rec.team_link_seq,
+            &rec.blob_hash,
+        );
         author_pk.verify(SNAPSHOT_DOMAIN, &sig_input, &rec.signature)?;
 
         let env_bytes = self
@@ -1576,9 +1774,9 @@ impl ClientEngine {
         let root_key = self.get_space_key_for_epoch(space_id, rec.epoch).await?;
         let snap_key = root_key.derive_subkey("encollab-v1-snapshot");
         let aad = format!("snapshot:{}:{}:{}", space_id.as_str_id(), rec.epoch, rec.up_to_seq);
-        let pt = aead_decrypt(&snap_key, aad.as_bytes(), &env)?;
-        let restored_seq = self.db.import_space_snapshot_cbor(&space_id, &pt)?;
-        Ok(Some(restored_seq))
+        let _pt = aead_decrypt(&snap_key, aad.as_bytes(), &env)?;
+        // Snapshots are a cache only. Authoritative state comes from replaying signed events.
+        Ok(None)
     }
 
     /// Fetch, cryptographically verify (signature + Team SigChain write-role at epoch),
@@ -1590,11 +1788,8 @@ impl ClientEngine {
         }
 
         let mut cursor = self.db.get_sync_cursor(&space_id)?;
-        if cursor == 0 {
-            if let Ok(Some(snap_seq)) = self.restore_from_latest_snapshot(space_id).await {
-                cursor = snap_seq;
-            }
-        }
+        // Verify any advertised snapshot, but never treat it as authoritative state.
+        let _ = self.restore_from_latest_snapshot(space_id).await;
         let mut applied = 0usize;
         let mut rejected = 0usize;
 
@@ -1610,6 +1805,7 @@ impl ClientEngine {
                     },
                 )
                 .await?;
+            self.check_event_log_head(&space_id, resp.head_seq, &resp.head_event_hash, false)?;
             if resp.events.is_empty() {
                 break;
             }
@@ -1632,8 +1828,51 @@ impl ClientEngine {
                 break;
             }
         }
-
+        let last: FetchEventsResponse = self
+            .transport
+            .post_cbor(
+                "/v1/sync/fetch",
+                &FetchEventsRequest {
+                    space_id,
+                    after_seq: cursor,
+                    limit: 1,
+                },
+            )
+            .await?;
+        self.check_event_log_head(&space_id, last.head_seq, &last.head_event_hash, true)?;
         Ok((applied, rejected))
+    }
+
+    fn check_event_log_head(
+        &self,
+        space_id: &SpaceId,
+        head_seq: u64,
+        head_event_hash: &Hash32,
+        pin: bool,
+    ) -> anyhow::Result<()> {
+        if let Some((pinned_seq, pinned_hash)) = self.db.get_event_log_head(space_id)? {
+            if head_seq < pinned_seq {
+                let msg = format!(
+                    "EVENT LOG ROLLBACK: space {} shrank from seq {pinned_seq} to {head_seq}",
+                    space_id.as_str_id()
+                );
+                let _ = self.db.record_security_alert(&space_id.as_str_id(), &msg);
+                anyhow::bail!(msg);
+            }
+            if head_seq == pinned_seq && head_event_hash.to_hex() != pinned_hash {
+                let msg = format!(
+                    "EVENT LOG EQUIVOCATION: space {} head hash changed at seq {head_seq}",
+                    space_id.as_str_id()
+                );
+                let _ = self.db.record_security_alert(&space_id.as_str_id(), &msg);
+                anyhow::bail!(msg);
+            }
+        }
+        if pin && head_seq > 0 {
+            self.db
+                .pin_event_log_head(space_id, head_seq, &head_event_hash.to_hex())?;
+        }
+        Ok(())
     }
 
     /// Core client-side security gate: verifies author's User SigChain device key AND
@@ -1649,6 +1888,13 @@ impl ClientEngine {
         let space_id = ev.header.space_id;
         let author_uid = ev.header.author_user_id;
         let author_did = ev.header.author_device_id;
+
+        if hlc_too_far_ahead(&ev.header.hlc, chrono::Utc::now().timestamp_millis()) {
+            anyhow::bail!("event HLC is too far in the future");
+        }
+        if let SpaceId::Team(tid) = space_id {
+            self.refresh_team(&tid).await?;
+        }
 
         // 1. Resolve and verify author's User SigChain (re-fetch if device not yet cached)
         let mut author_sign_pk = {
@@ -1677,20 +1923,70 @@ impl ClientEngine {
                 }
             }
             SpaceId::Team(tid) => {
-                let can_write = {
-                    let tc = self.team_cache.read().unwrap();
-                    tc.get(&tid)
-                        .map(|(st, _)| st.can_user_write_at_epoch(&author_uid, ev.header.epoch))
-                        .unwrap_or(false)
+                let pinned_head = self.db.get_event_log_head(&space_id)?;
+                let is_new_after_pin = match pinned_head {
+                    Some((pinned_seq, _)) => ev.seq == 0 || ev.seq > pinned_seq,
+                    None => false,
                 };
-                if !can_write {
+                let (can_write, current_seq, current_epoch) = {
+                    let tc = self.team_cache.read().unwrap();
+                    match tc.get(&tid) {
+                        Some((st, _)) => (
+                            st.authorize_write_at(
+                                &author_uid,
+                                ev.header.epoch,
+                                ev.header.team_link_seq,
+                            ),
+                            st.head_seq,
+                            st.current_ptk_gen,
+                        ),
+                        None => (false, 0, 0),
+                    }
+                };
+                if ev.header.team_link_seq == 0 {
+                    if is_new_after_pin {
+                        anyhow::bail!("legacy team event rejected after event-log head was pinned");
+                    }
+                } else if is_new_after_pin
+                    && (ev.header.team_link_seq != current_seq || ev.header.epoch != current_epoch)
+                {
                     anyhow::bail!(
-                        "author {} lacks write/admin role in team {} at epoch {}",
-                        author_uid,
-                        tid,
-                        ev.header.epoch
+                        "new team event must use the current Team SigChain head and epoch"
                     );
                 }
+                if !can_write {
+                    anyhow::bail!(
+                        "author {} lacks write/admin role in team {} at team seq {}",
+                        author_uid,
+                        tid,
+                        ev.header.team_link_seq
+                    );
+                }
+            }
+        }
+
+        if ev.header.author_seq > 0 {
+            let last = self
+                .db
+                .get_author_seq(&space_id, &author_did.encode())?;
+            if ev.header.author_seq <= last {
+                anyhow::bail!(
+                    "author counter regression for device {} ({} <= {})",
+                    author_did,
+                    ev.header.author_seq,
+                    last
+                );
+            }
+            if last > 0 && ev.header.author_seq > last + 1 {
+                let _ = self.db.record_security_alert(
+                    &space_id.as_str_id(),
+                    &format!(
+                        "author counter gap for device {}: expected {}, got {}",
+                        author_did,
+                        last + 1,
+                        ev.header.author_seq
+                    ),
+                );
             }
         }
 
@@ -1719,7 +2015,47 @@ impl ClientEngine {
             &ev.event_hash,
             &payload,
         )?;
+        if applied && ev.header.author_seq > 0 {
+            self.db
+                .set_author_seq(&space_id, &author_did.encode(), ev.header.author_seq)?;
+        }
         Ok((applied, Some(payload)))
+    }
+
+    /// Verify an inbound ephemeral frame: signature, current write role, and current epoch.
+    pub async fn accept_ephemeral_broadcast(
+        &self,
+        team_id: TeamId,
+        epoch: u32,
+        sender_user_id: UserId,
+        sender_device_id: DeviceId,
+        envelope: &EncryptedEnvelope,
+        signature: &HybridSignature,
+    ) -> anyhow::Result<()> {
+        self.refresh_team(&team_id).await?;
+        let user_st = self.fetch_and_verify_user(&sender_user_id).await?;
+        let pk = user_st
+            .device_sign_key(&sender_device_id)
+            .ok_or_else(|| anyhow::anyhow!("ephemeral sender device not active"))?;
+        let env_cbor = to_cbor(envelope)?;
+        pk.verify(EPHEMERAL_SIG_DOMAIN, &env_cbor, signature)?;
+        let (can_write, current_epoch) = {
+            let tc = self.team_cache.read().unwrap();
+            match tc.get(&team_id) {
+                Some((st, _)) => (
+                    st.can_user_write_at_seq(&sender_user_id, st.head_seq),
+                    st.current_ptk_gen,
+                ),
+                None => (false, 0),
+            }
+        };
+        if !can_write {
+            anyhow::bail!("ephemeral sender lacks write/admin role at the current team head");
+        }
+        if epoch != current_epoch {
+            anyhow::bail!("ephemeral frame epoch does not match the current PTK generation");
+        }
+        Ok(())
     }
 
     // ========================================================================
@@ -2945,6 +3281,7 @@ impl ClientEngine {
         commit_entries: &[(String, String)],
         expected_version: u64,
     ) -> anyhow::Result<GitCasRefResponse> {
+        self.refresh_team(&team_id).await?;
         let (epoch, ptk) = self.get_space_current_key(SpaceId::Team(team_id)).await?;
         let git_wrap_key = ptk.derive_subkey("encollab-v1-git-wrap");
         let git_name_key = self
@@ -3004,13 +3341,19 @@ impl ClientEngine {
         let ref_aad = format!("git-ref:{}:{}:{}", team_id, epoch, expected_version + 1);
         let encrypted_ref_state = aead_encrypt(&git_wrap_key, ref_aad.as_bytes(), &ref_pt)?;
 
-        let mut sig_input = Vec::new();
-        sig_input.extend_from_slice(team_id.as_bytes());
-        sig_input.extend_from_slice(repo_id_hash.as_bytes());
-        sig_input.extend_from_slice(ref_name_hash.as_bytes());
-        sig_input.extend_from_slice(&(expected_version + 1).to_be_bytes());
-        sig_input.extend_from_slice(&epoch.to_be_bytes());
-        sig_input.extend_from_slice(&to_cbor(&encrypted_ref_state)?);
+        let team_link_seq = self.current_team_link_seq(SpaceId::Team(team_id));
+        let author_seq = self.next_author_seq(SpaceId::Team(team_id))?;
+        let state_cbor = to_cbor(&encrypted_ref_state)?;
+        let sig_input = git_ref_sig_input(
+            &team_id,
+            &repo_id_hash,
+            &ref_name_hash,
+            expected_version + 1,
+            epoch,
+            team_link_seq,
+            author_seq,
+            &state_cbor,
+        );
         let signature = self.device.sign.sign(GIT_REF_DOMAIN, &sig_input)?;
 
         let head = SignedGitRefHead {
@@ -3023,6 +3366,8 @@ impl ClientEngine {
             author_device_id: self.device_id(),
             encrypted_ref_state,
             signature,
+            team_link_seq,
+            author_seq,
         };
 
         let resp: GitCasRefResponse = self
@@ -3139,20 +3484,24 @@ impl ClientEngine {
                 .read()
                 .unwrap()
                 .get(&team_id)
-                .map(|(st, _)| st.can_user_write_at_epoch(&h.author_user_id, h.epoch))
+                .map(|(st, _)| st.authorize_write_at(&h.author_user_id, h.epoch, h.team_link_seq))
                 .unwrap_or(false);
             let Some(pk) = author_pk else { continue };
             if !can_write {
                 continue;
             }
 
-            let mut sig_input = Vec::new();
-            sig_input.extend_from_slice(h.team_id.as_bytes());
-            sig_input.extend_from_slice(h.repo_id_hash.as_bytes());
-            sig_input.extend_from_slice(h.ref_name_hash.as_bytes());
-            sig_input.extend_from_slice(&h.version.to_be_bytes());
-            sig_input.extend_from_slice(&h.epoch.to_be_bytes());
-            sig_input.extend_from_slice(&to_cbor(&h.encrypted_ref_state)?);
+            let state_cbor = to_cbor(&h.encrypted_ref_state)?;
+            let sig_input = git_ref_sig_input(
+                &h.team_id,
+                &h.repo_id_hash,
+                &h.ref_name_hash,
+                h.version,
+                h.epoch,
+                h.team_link_seq,
+                h.author_seq,
+                &state_cbor,
+            );
             if pk.verify(GIT_REF_DOMAIN, &sig_input, &h.signature).is_err() {
                 continue;
             }
@@ -3291,19 +3640,14 @@ impl ClientEngine {
     }
 }
 
-fn snapshot_sig_input(space_id: &SpaceId, up_to_seq: u64, epoch: u32, blob_hash: &Hash32) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(space_id.as_str_id().as_bytes());
-    out.extend_from_slice(&up_to_seq.to_be_bytes());
-    out.extend_from_slice(&epoch.to_be_bytes());
-    out.extend_from_slice(blob_hash.as_bytes());
-    out
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PendingPairingSecrets {
     user_id: UserId,
     device_secrets: DeviceSecretBytes,
+    #[serde(default)]
+    client_key_pem: String,
+    #[serde(default)]
+    server_cert_pem: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3313,6 +3657,10 @@ struct PairingRequestWire {
     prev_hash: Hash32,
     new_device: DevicePublicBundle,
     countersig: HybridSignature,
+    #[serde(default)]
+    client_csr_pem: String,
+    #[serde(default)]
+    tls_leaf_hash: Option<Hash32>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

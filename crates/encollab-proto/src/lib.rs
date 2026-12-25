@@ -35,6 +35,8 @@ mod tests {
             uid,
             &dev,
             vec![],
+            0,
+            1,
             &payload,
         )
         .unwrap();

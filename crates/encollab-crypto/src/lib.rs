@@ -281,6 +281,11 @@ mod tests {
         assert_eq!(verified_team.current_ptk_gen, 2);
         assert!(verified_team.can_user_write_at_epoch(&bob_uid, 1));
         assert!(!verified_team.can_user_write_at_epoch(&bob_uid, 2));
+        assert!(verified_team.can_user_write_at_seq(&bob_uid, 2));
+        assert!(!verified_team.can_user_write_at_seq(&bob_uid, 3));
+        assert!(verified_team.authorize_write_at(&bob_uid, 1, 2));
+        assert!(!verified_team.authorize_write_at(&bob_uid, 1, 3));
+        assert!(!verified_team.authorize_write_at(&bob_uid, 2, 2));
 
         // Alice recovers both PTK_1 (via reverse chain) and PTK_2
         let mut alice_puks = BTreeMap::new();
@@ -315,5 +320,12 @@ mod tests {
         let (parsed_uid, parsed_did) = tls::extract_identity_from_cert_der(certs[0].as_ref()).unwrap();
         assert_eq!(parsed_uid, uid);
         assert_eq!(parsed_did, did);
+
+        let (csr_pem, _key_pem) = tls::generate_client_mtls_csr().unwrap();
+        let cert_pem = ca.issue_device_cert_from_csr(&uid, &did, &csr_pem).unwrap();
+        let csr_certs = tls::parse_certs_pem(&cert_pem).unwrap();
+        let (csr_uid, csr_did) = tls::extract_identity_from_cert_der(csr_certs[0].as_ref()).unwrap();
+        assert_eq!(csr_uid, uid);
+        assert_eq!(csr_did, did);
     }
 }

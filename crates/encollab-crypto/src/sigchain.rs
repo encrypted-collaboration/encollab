@@ -670,6 +670,11 @@ pub struct VerifiedTeamState {
     pub members: BTreeMap<UserId, TeamRole>,
     /// Role snapshots keyed by PTK epoch so historical events can be verified even after role changes.
     pub roles_by_epoch: BTreeMap<u32, BTreeMap<UserId, TeamRole>>,
+    /// Role snapshots keyed by Team SigChain sequence. Used to authorize writes after promotions
+    /// and demotions that share a PTK epoch.
+    pub roles_by_seq: BTreeMap<u64, BTreeMap<UserId, TeamRole>>,
+    /// PTK generation that was current at each Team SigChain sequence.
+    pub ptk_gen_by_seq: BTreeMap<u64, u32>,
     /// Key boxes indexed by `(ptk_gen, user_id)`.
     pub key_boxes: BTreeMap<(u32, UserId), (bool, MemberKeyBox)>, // (is_genesis_aad, box)
     /// Reverse key chain: `new_ptk_gen -> Enc(PTK_{new}, PTK_{new-1})`.
@@ -755,6 +760,10 @@ impl VerifiedTeamState {
                 members.insert(body.author_user_id, TeamRole::Admin);
                 let mut roles_by_epoch = BTreeMap::new();
                 roles_by_epoch.insert(1, members.clone());
+                let mut roles_by_seq = BTreeMap::new();
+                roles_by_seq.insert(1, members.clone());
+                let mut ptk_gen_by_seq = BTreeMap::new();
+                ptk_gen_by_seq.insert(1, 1);
 
                 let mut box_map = BTreeMap::new();
                 for kb in key_boxes {
@@ -768,6 +777,8 @@ impl VerifiedTeamState {
                     current_ptk_gen: 1,
                     members,
                     roles_by_epoch,
+                    roles_by_seq,
+                    ptk_gen_by_seq,
                     key_boxes: box_map,
                     wrapped_prev_ptks: BTreeMap::new(),
                     encrypted_meta,
@@ -808,6 +819,8 @@ impl VerifiedTeamState {
                             .entry(st.current_ptk_gen)
                             .or_default()
                             .insert(target_user_id, role);
+                        st.roles_by_seq.insert(expected_seq, st.members.clone());
+                        st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         for kb in key_boxes {
                             st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
                         }
@@ -835,8 +848,13 @@ impl VerifiedTeamState {
                             st.current_ptk_gen = new_gen;
                             st.wrapped_prev_ptks.insert(new_gen, wrapped);
                         }
+                        // Keep the epoch map aligned with the generation that is current after
+                        // this link. Authorization for new writes uses roles_by_seq, so a
+                        // promotion without rotation cannot rewrite an earlier sequence.
                         st.roles_by_epoch
                             .insert(st.current_ptk_gen, st.members.clone());
+                        st.roles_by_seq.insert(expected_seq, st.members.clone());
+                        st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         for kb in key_boxes {
                             st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
                         }
@@ -867,6 +885,8 @@ impl VerifiedTeamState {
                         st.current_ptk_gen = new_ptk_gen;
                         st.roles_by_epoch
                             .insert(st.current_ptk_gen, st.members.clone());
+                        st.roles_by_seq.insert(expected_seq, st.members.clone());
+                        st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         st.wrapped_prev_ptks.insert(new_ptk_gen, wrapped_prev_ptk);
                         for kb in key_boxes {
                             st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
@@ -885,6 +905,8 @@ impl VerifiedTeamState {
                         st.current_ptk_gen = new_ptk_gen;
                         st.roles_by_epoch
                             .insert(st.current_ptk_gen, st.members.clone());
+                        st.roles_by_seq.insert(expected_seq, st.members.clone());
+                        st.ptk_gen_by_seq.insert(expected_seq, st.current_ptk_gen);
                         st.wrapped_prev_ptks.insert(new_ptk_gen, wrapped_prev_ptk);
                         for kb in key_boxes {
                             st.key_boxes.insert((kb.ptk_gen, kb.target_user_id), (false, kb));
@@ -900,12 +922,50 @@ impl VerifiedTeamState {
     }
 
     /// Check if `user_id` had write or admin permission at `epoch`.
+    /// Legacy events that lack a Team SigChain sequence still use this check.
     pub fn can_user_write_at_epoch(&self, user_id: &UserId, epoch: u32) -> bool {
         self.roles_by_epoch
             .get(&epoch)
             .and_then(|m| m.get(user_id))
             .map(|r| r.can_write())
             .unwrap_or(false)
+    }
+
+    /// Check if `user_id` had write or admin permission at Team SigChain sequence `seq`.
+    pub fn can_user_write_at_seq(&self, user_id: &UserId, seq: u64) -> bool {
+        if seq == 0 || seq > self.head_seq {
+            return false;
+        }
+        self.roles_by_seq
+            .get(&seq)
+            .and_then(|m| m.get(user_id))
+            .map(|r| r.can_write())
+            .unwrap_or(false)
+    }
+
+    /// PTK generation that was current at Team SigChain sequence `seq`.
+    pub fn ptk_gen_at_seq(&self, seq: u64) -> Option<u32> {
+        self.ptk_gen_by_seq.get(&seq).copied()
+    }
+
+    /// Authorize a team write.
+    ///
+    /// `team_link_seq == 0` is the legacy rule: fall back to the epoch role map.
+    /// New writes must name a sequence at or before the verified head, use the PTK
+    /// generation that was current at that sequence, and come from a writer at that sequence.
+    pub fn authorize_write_at(
+        &self,
+        user_id: &UserId,
+        epoch: u32,
+        team_link_seq: u64,
+    ) -> bool {
+        if team_link_seq == 0 {
+            return self.can_user_write_at_epoch(user_id, epoch);
+        }
+        match self.ptk_gen_at_seq(team_link_seq) {
+            Some(gen) if gen == epoch => self.can_user_write_at_seq(user_id, team_link_seq),
+            _ => false,
+        }
     }
 
     /// Recover all PTK generations accessible to `user_id` using their PUK secrets (by puk_gen).

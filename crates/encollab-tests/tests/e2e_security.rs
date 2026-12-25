@@ -426,6 +426,7 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
     // 2. Even if a BYZANTINE/MALICIOUS SERVER bypasses server ACLs and feeds Alice a valid
     //    signed event authored by Carol (ViewOnly), Alice MUST cryptographically reject it!
     let (epoch1, ptk1) = carol.get_space_current_key(SpaceId::Team(team_id)).await?;
+    let (carol_team, _) = carol.refresh_team(&team_id).await?;
     let forged_by_view_only = SignedEncryptedEvent::create_signed(
         SpaceId::Team(team_id),
         epoch1,
@@ -434,6 +435,8 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
         carol.user_id(),
         &carol.device,
         vec![],
+        carol_team.head_seq,
+        1,
         &EventPayload::ChatMessage {
             channel_id: "general".into(),
             message_id: "evil-1".into(),
@@ -468,7 +471,7 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
         .await?;
 
     // 5. Simulate FULL SERVER COMPROMISE: hand Bob the raw epoch-2 ciphertext event directly!
-    let (raw_events, _) = store.fetch_events(&alice.user_id(), &SpaceId::Team(team_id), 0, 100)?;
+    let (raw_events, _, _) = store.fetch_events(&alice.user_id(), &SpaceId::Team(team_id), 0, 100)?;
     let epoch2_ev = raw_events
         .iter()
         .find(|e| e.header.epoch == 2)
@@ -1019,10 +1022,10 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
         .send_chat_message(SpaceId::Team(team_id), "general", "PostSnapTailMsg", None, None)
         .await?;
 
-    // Carol joins cold (cursor=0): sync_space restores verified snapshot AND replays ONLY the tail event!
-    let (tail_applied, rejected) = carol.sync_space(SpaceId::Team(team_id)).await?;
+    // Carol joins cold: snapshots are a cache, so sync_space replays the signed event log.
+    let (replayed, rejected) = carol.sync_space(SpaceId::Team(team_id)).await?;
     assert_eq!(rejected, 0);
-    assert_eq!(tail_applied, 1, "should replay only the 1 post-snapshot tail event!");
+    assert!(replayed >= 1, "cold join must replay signed events rather than trust snapshot state");
 
     let msgs = carol.db.list_messages(&SpaceId::Team(team_id), "general", 50)?;
     assert!(msgs.iter().any(|m| m.body_md == "PreSnapMsg"));
@@ -1805,13 +1808,14 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
         dev.device_id().as_bytes(),
         &mitm_cert_hash,
     )?;
+    let (csr_mitm, _) = encollab_crypto::tls::generate_client_mtls_csr()?;
     assert!(store
-        .register_user_with_binding(&nonce, &mitm_tag, link1.clone(), true)
+        .register_user_with_binding(&nonce, &mitm_tag, link1.clone(), true, &csr_mitm)
         .is_err());
     // Even stripping tls_cert_bound=false MUST fail!
     let (_, nonce2) = store.oprf_blind_eval(&blinded)?;
     assert!(store
-        .register_user_with_binding(&nonce2, &mitm_tag, link1, false)
+        .register_user_with_binding(&nonce2, &mitm_tag, link1, false, &csr_mitm)
         .is_err());
     // Matching real cert hash succeeds
     let (oprf_st2, blinded2) = encollab_crypto::client_blind_invite(&mitm_code)?;
@@ -1833,8 +1837,9 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
         dev2.device_id().as_bytes(),
         &real_cert_hash,
     )?;
+    let (csr_ok, _) = encollab_crypto::tls::generate_client_mtls_csr()?;
     assert!(store
-        .register_user_with_binding(&nonce3, &ok_tag, link_ok, true)
+        .register_user_with_binding(&nonce3, &ok_tag, link_ok, true, &csr_ok)
         .is_ok());
 
     // 5. Device pairing works with ZERO CA file & empty passphrase!
@@ -2012,6 +2017,195 @@ async fn test_added_member_gets_live_ephemeral_without_opening_channel() -> anyh
 
     rt_alice.close();
     rt_bob.close();
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_view_only_ephemeral_and_demotion_and_promotion() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_users) = store.admin_create_invite(ServerRole::Ordinary, 2, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_users,
+        "Bob",
+        "p",
+    )
+    .await?;
+    let (carol, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("carol"),
+        &server_url,
+        &ca_pem,
+        &inv_users,
+        "Carol",
+        "p",
+    )
+    .await?;
+
+    let team_id = alice.create_team("RoleTeam", "", "ROL").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    alice
+        .add_team_member(&team_id, carol.user_id(), TeamRole::ViewOnly)
+        .await?;
+
+    alice.sync_space(SpaceId::Team(team_id)).await?;
+    bob.sync_space(SpaceId::Team(team_id)).await?;
+    carol.sync_space(SpaceId::Team(team_id)).await?;
+
+    // View-only ephemeral injection is rejected by honest clients.
+    let (epoch, ptk) = carol.get_space_current_key(SpaceId::Team(team_id)).await?;
+    let (_room_hash, envelope, signature) =
+        carol.encrypt_ephemeral_frame(team_id, "general", epoch, &ptk, "view-only ephemeral")?;
+    assert!(alice
+        .accept_ephemeral_broadcast(
+            team_id,
+            epoch,
+            carol.user_id(),
+            carol.device_id(),
+            &envelope,
+            &signature,
+        )
+        .await
+        .is_err());
+
+    // Promotion without PTK rotation authorizes later writes at the new team sequence.
+    alice
+        .change_team_member_role(&team_id, carol.user_id(), TeamRole::Write)
+        .await?;
+    carol.sync_space(SpaceId::Team(team_id)).await?;
+    carol
+        .send_chat_message(
+            SpaceId::Team(team_id),
+            "general",
+            "PromotedCarolWrite",
+            None,
+            None,
+        )
+        .await?;
+    alice.sync_space(SpaceId::Team(team_id)).await?;
+    assert!(alice
+        .db
+        .list_messages(&SpaceId::Team(team_id), "general", 50)?
+        .iter()
+        .any(|m| m.body_md == "PromotedCarolWrite"));
+
+    // Demotion: Bob writes, then is demoted. A later event claiming the old team sequence is rejected.
+    bob.send_chat_message(SpaceId::Team(team_id), "general", "BobBeforeDemote", None, None)
+        .await?;
+    alice.sync_space(SpaceId::Team(team_id)).await?;
+    let (bob_team_before, _) = bob.refresh_team(&team_id).await?;
+    let old_seq = bob_team_before.head_seq;
+    let (old_epoch, old_ptk) = bob.get_space_current_key(SpaceId::Team(team_id)).await?;
+    alice
+        .change_team_member_role(&team_id, bob.user_id(), TeamRole::ViewOnly)
+        .await?;
+    alice.sync_space(SpaceId::Team(team_id)).await?;
+    let forged_after_demote = SignedEncryptedEvent::create_signed(
+        SpaceId::Team(team_id),
+        old_epoch,
+        &old_ptk,
+        HlcTimestamp::now(&bob.device_id(), None),
+        bob.user_id(),
+        &bob.device,
+        vec![],
+        old_seq,
+        99,
+        &EventPayload::ChatMessage {
+            channel_id: "general".into(),
+            message_id: "demote-forge".into(),
+            body_md: "post-demotion old-seq write".into(),
+            reply_to: None,
+            calendar_invite: None,
+        },
+    )?;
+    assert!(alice
+        .verify_and_apply_event(&forged_after_demote)
+        .await
+        .is_err());
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_event_log_and_sigchain_rollback_detection() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let team_id = alice.create_team("RollbackTeam", "", "RBK").await?;
+    alice
+        .send_chat_message(SpaceId::Team(team_id), "general", "KeepMe", None, None)
+        .await?;
+    alice
+        .send_chat_message(SpaceId::Team(team_id), "general", "DropMe", None, None)
+        .await?;
+    alice.sync_space(SpaceId::Team(team_id)).await?;
+
+    let db_path = server_dir.join("server.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute(
+            "DELETE FROM space_events WHERE space_id = ?1 AND seq = (SELECT MAX(seq) FROM space_events WHERE space_id = ?1)",
+            rusqlite::params![SpaceId::Team(team_id).as_str_id()],
+        )?;
+    }
+    assert!(
+        alice.sync_space(SpaceId::Team(team_id)).await.is_err(),
+        "client must reject a shortened event log after pinning the head"
+    );
+
+    {
+        let conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute(
+            "DELETE FROM sigchain_links WHERE entity_kind = 'team' AND entity_id = ?1 AND seq = (SELECT MAX(seq) FROM sigchain_links WHERE entity_kind = 'team' AND entity_id = ?1)",
+            rusqlite::params![team_id.encode()],
+        )?;
+    }
+    assert!(
+        alice.refresh_team(&team_id).await.is_err(),
+        "client must reject a truncated team SigChain after pinning the head"
+    );
+
     running.shutdown();
     Ok(())
 }

@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSupportedAlgorithms};
@@ -110,6 +110,56 @@ impl ClusterCa {
             key_pem: key.serialize_pem(),
         })
     }
+
+    /// Certify a client-generated mTLS public key. CSR identity fields are ignored;
+    /// the issued certificate carries only the UserId and DeviceId already on the SigChain.
+    pub fn issue_device_cert_from_csr(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        csr_pem: &str,
+    ) -> Result<String> {
+        if csr_pem.trim().is_empty() {
+            return Err(CryptoError::Tls("missing client CSR".into()));
+        }
+        let csr = CertificateSigningRequestParams::from_pem(csr_pem)
+            .map_err(|e| CryptoError::Tls(format!("csr parse: {e}")))?;
+        let ca_key = KeyPair::from_pem(&self.ca_key_pem)
+            .map_err(|e| CryptoError::Tls(format!("ca key parse: {e}")))?;
+        let ca_params = CertificateParams::from_ca_cert_pem(&self.ca_cert_pem)
+            .map_err(|e| CryptoError::Tls(format!("ca cert parse: {e}")))?;
+        let ca_cert = ca_params
+            .self_signed(&ca_key)
+            .map_err(|e| CryptoError::Tls(format!("ca rebuild: {e}")))?;
+
+        let uri = format!("urn:encollab:user:{}:device:{}", user_id, device_id);
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, &uri);
+        params.subject_alt_names = vec![SanType::URI(
+            uri.as_str()
+                .try_into()
+                .map_err(|e| CryptoError::Tls(format!("san uri: {e}")))?,
+        )];
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params
+            .signed_by(&csr.public_key, &ca_cert, &ca_key)
+            .map_err(|e| CryptoError::Tls(format!("csr sign: {e}")))?;
+        Ok(cert.pem())
+    }
+}
+
+/// Generate a client-held mTLS key and CSR. The private key never leaves the client.
+pub fn generate_client_mtls_csr() -> Result<(String, String)> {
+    let key = KeyPair::generate().map_err(|e| CryptoError::Tls(format!("client keygen: {e}")))?;
+    let mut params = CertificateParams::default();
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let csr = params
+        .serialize_request(&key)
+        .map_err(|e| CryptoError::Tls(format!("csr serialize: {e}")))?;
+    let csr_pem = csr
+        .pem()
+        .map_err(|e| CryptoError::Tls(format!("csr pem: {e}")))?;
+    Ok((csr_pem, key.serialize_pem()))
 }
 
 /// Extract `(UserId, DeviceId)` from a verified client X.509 certificate DER.
