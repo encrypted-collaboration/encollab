@@ -53,7 +53,11 @@ impl KeystorePlaintext {
         self.puks.get(&self.current_puk_gen())
     }
 
-    pub fn save_encrypted(&self, path: &Path, passphrase: &str) -> Result<([u8; 16], encollab_crypto::SymKey), anyhow::Error> {
+    pub fn save_encrypted(
+        &self,
+        path: &Path,
+        passphrase: &str,
+    ) -> Result<([u8; 16], encollab_crypto::SymKey), anyhow::Error> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -87,7 +91,10 @@ impl KeystorePlaintext {
         Ok(())
     }
 
-    pub fn load_encrypted(path: &Path, passphrase: &str) -> Result<(Self, [u8; 16], encollab_crypto::SymKey), anyhow::Error> {
+    pub fn load_encrypted(
+        path: &Path,
+        passphrase: &str,
+    ) -> Result<(Self, [u8; 16], encollab_crypto::SymKey), anyhow::Error> {
         let bytes = fs::read(path)?;
         let file: EncryptedKeystoreFile = from_cbor(&bytes)?;
         let salt: [u8; 16] = file
@@ -127,7 +134,10 @@ struct AutoUnlockFile {
     key_bytes: Vec<u8>,
 }
 
-pub fn save_autounlock_key(path: &Path, key: &encollab_crypto::SymKey) -> Result<(), anyhow::Error> {
+pub fn save_autounlock_key(
+    path: &Path,
+    key: &encollab_crypto::SymKey,
+) -> Result<(), anyhow::Error> {
     let mut rec = AutoUnlockFile {
         version: 1,
         key_bytes: key.as_bytes().to_vec(),

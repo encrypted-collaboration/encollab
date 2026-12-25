@@ -38,22 +38,31 @@ impl HlcTimestamp {
         }
     }
 
-    pub fn observe(local_last: Option<HlcTimestamp>, remote: HlcTimestamp, device_id: &DeviceId) -> Self {
+    pub fn observe(
+        local_last: Option<HlcTimestamp>,
+        remote: HlcTimestamp,
+        device_id: &DeviceId,
+    ) -> Self {
         let wall = chrono::Utc::now().timestamp_millis();
         let b = device_id.as_bytes();
         let node_id = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
         let max_wall = wall
             .max(remote.wall_ms)
             .max(local_last.map(|l| l.wall_ms).unwrap_or(i64::MIN));
-        let logical = if Some(max_wall) == local_last.map(|l| l.wall_ms) && max_wall == remote.wall_ms {
-            local_last.unwrap().logical.max(remote.logical).saturating_add(1)
-        } else if Some(max_wall) == local_last.map(|l| l.wall_ms) {
-            local_last.unwrap().logical.saturating_add(1)
-        } else if max_wall == remote.wall_ms {
-            remote.logical.saturating_add(1)
-        } else {
-            0
-        };
+        let logical =
+            if Some(max_wall) == local_last.map(|l| l.wall_ms) && max_wall == remote.wall_ms {
+                local_last
+                    .unwrap()
+                    .logical
+                    .max(remote.logical)
+                    .saturating_add(1)
+            } else if Some(max_wall) == local_last.map(|l| l.wall_ms) {
+                local_last.unwrap().logical.saturating_add(1)
+            } else if max_wall == remote.wall_ms {
+                remote.logical.saturating_add(1)
+            } else {
+                0
+            };
         Self {
             wall_ms: max_wall,
             logical,
@@ -150,7 +159,12 @@ impl SignedEncryptedEvent {
     ) -> Result<Self, CryptoError> {
         let event_key = epoch_root_key.derive_subkey("encollab-v1-event-log");
         let plaintext = to_cbor(payload)?;
-        let aad = event_aad(&space_id, epoch, &author_user_id, &author_device.device_id());
+        let aad = event_aad(
+            &space_id,
+            epoch,
+            &author_user_id,
+            &author_device.device_id(),
+        );
         let envelope = aead_encrypt(&event_key, &aad, &plaintext)?;
         let env_cbor = to_cbor(&envelope)?;
         let envelope_hash = Hash32::hash_domain("encollab-v1-event-env", &env_cbor);

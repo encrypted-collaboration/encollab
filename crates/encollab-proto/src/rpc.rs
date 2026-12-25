@@ -267,10 +267,20 @@ pub struct InboxMessage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RealtimeClientFrame {
-    SubscribeSpace { space_id: SpaceId },
-    UnsubscribeSpace { space_id: SpaceId },
-    JoinEphemeralRoom { team_id: TeamId, room_hash: Hash32 },
-    LeaveEphemeralRoom { team_id: TeamId, room_hash: Hash32 },
+    SubscribeSpace {
+        space_id: SpaceId,
+    },
+    UnsubscribeSpace {
+        space_id: SpaceId,
+    },
+    JoinEphemeralRoom {
+        team_id: TeamId,
+        room_hash: Hash32,
+    },
+    LeaveEphemeralRoom {
+        team_id: TeamId,
+        room_hash: Hash32,
+    },
     EphemeralMessage {
         team_id: TeamId,
         room_hash: Hash32,

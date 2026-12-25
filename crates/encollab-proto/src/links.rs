@@ -143,7 +143,9 @@ impl UniversalLink {
 /// Extract issue keys (e.g. `ENG-123` or `#/<team>/issue/ENG-123`) referenced in a commit message or text.
 pub fn extract_issue_keys(text: &str) -> Vec<String> {
     let mut keys = Vec::new();
-    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '#' && c != '/') {
+    for token in
+        text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '#' && c != '/')
+    {
         if let Some(UniversalLink::TeamIssue { issue_key, .. }) = UniversalLink::parse(token) {
             if !keys.contains(&issue_key) {
                 keys.push(issue_key);
@@ -178,11 +180,22 @@ pub fn extract_closing_issue_keys(text: &str) -> Vec<String> {
             .to_ascii_lowercase();
         if matches!(
             w.as_str(),
-            "fix" | "fixes" | "fixed" | "close" | "closes" | "closed" | "resolve" | "resolves" | "resolved"
+            "fix"
+                | "fixes"
+                | "fixed"
+                | "close"
+                | "closes"
+                | "closed"
+                | "resolve"
+                | "resolves"
+                | "resolved"
         ) {
             if let Some(next_raw) = raw_words.get(i + 1) {
-                let tok = next_raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '#' && c != '/');
-                if let Some(UniversalLink::TeamIssue { issue_key, .. }) = UniversalLink::parse(tok) {
+                let tok = next_raw.trim_matches(|c: char| {
+                    !c.is_ascii_alphanumeric() && c != '-' && c != '#' && c != '/'
+                });
+                if let Some(UniversalLink::TeamIssue { issue_key, .. }) = UniversalLink::parse(tok)
+                {
                     let up = issue_key.to_ascii_uppercase();
                     if !keys.contains(&up) {
                         keys.push(up);

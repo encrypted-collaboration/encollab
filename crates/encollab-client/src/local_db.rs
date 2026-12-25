@@ -278,7 +278,10 @@ impl LocalDb {
         Ok(())
     }
 
-    pub fn get_event_log_head(&self, space_id: &SpaceId) -> rusqlite::Result<Option<(u64, String)>> {
+    pub fn get_event_log_head(
+        &self,
+        space_id: &SpaceId,
+    ) -> rusqlite::Result<Option<(u64, String)>> {
         let conn = self.conn.lock().unwrap();
         let row: Option<(i64, String)> = conn
             .query_row(
@@ -750,7 +753,9 @@ impl LocalDb {
                 let (field_name, summary) = match field {
                     IssueScalarField::Title(v) => ("title", format!("Set title to \"{v}\"")),
                     IssueScalarField::Status(v) => ("status", format!("Changed status to {v}")),
-                    IssueScalarField::Priority(v) => ("priority", format!("Changed priority to {v}")),
+                    IssueScalarField::Priority(v) => {
+                        ("priority", format!("Changed priority to {v}"))
+                    }
                     IssueScalarField::Assignee(v) => (
                         "assignee",
                         match v {
@@ -1182,7 +1187,9 @@ impl LocalDb {
                     IssueLinkRelation::References => "references",
                 };
                 let (tkind, tid, tmeta) = match target {
-                    IssueLinkTarget::Issue { issue_id } => ("issue", issue_id.clone(), "{}".to_string()),
+                    IssueLinkTarget::Issue { issue_id } => {
+                        ("issue", issue_id.clone(), "{}".to_string())
+                    }
                     IssueLinkTarget::GitCommit {
                         repo_name,
                         ref_name,
@@ -1220,8 +1227,15 @@ impl LocalDb {
                 )?;
                 let target_desc = match target {
                     IssueLinkTarget::Issue { issue_id } => issue_id.clone(),
-                    IssueLinkTarget::GitCommit { repo_name, commit_oid, .. } => {
-                        format!("{repo_name}@{}", &commit_oid.chars().take(10).collect::<String>())
+                    IssueLinkTarget::GitCommit {
+                        repo_name,
+                        commit_oid,
+                        ..
+                    } => {
+                        format!(
+                            "{repo_name}@{}",
+                            &commit_oid.chars().take(10).collect::<String>()
+                        )
                     }
                     IssueLinkTarget::File { path } => path.clone(),
                     IssueLinkTarget::CalendarEvent { event_id } => event_id.clone(),
@@ -1262,13 +1276,15 @@ impl LocalDb {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        Ok(row.map(|(name, description, issue_prefix, cols)| WorkspaceView {
-            space_id: space_id.as_str_id(),
-            name,
-            description,
-            issue_prefix,
-            kanban_columns: serde_json::from_str(&cols).unwrap_or_default(),
-        }))
+        Ok(
+            row.map(|(name, description, issue_prefix, cols)| WorkspaceView {
+                space_id: space_id.as_str_id(),
+                name,
+                description,
+                issue_prefix,
+                kanban_columns: serde_json::from_str(&cols).unwrap_or_default(),
+            }),
+        )
     }
 
     pub fn replace_team_memberships(
@@ -1425,7 +1441,18 @@ impl LocalDb {
         drop(stmt);
 
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (message_id, author_id, body_md, reply_to, inv_json, timestamp_ms, edited_at_ms, pinned, also_in_channel) in raw_rows {
+        for (
+            message_id,
+            author_id,
+            body_md,
+            reply_to,
+            inv_json,
+            timestamp_ms,
+            edited_at_ms,
+            pinned,
+            also_in_channel,
+        ) in raw_rows
+        {
             let calendar_invite = inv_json.and_then(|s| serde_json::from_str(&s).ok());
             let reactions = load_chat_reactions(&conn, &space_key, &message_id)?;
             out.push(ChatMessageView {
@@ -1490,7 +1517,19 @@ impl LocalDb {
         drop(stmt);
 
         let mut out = Vec::with_capacity(raw_rows.len());
-        for (channel_id, message_id, author_id, body_md, reply_to, inv_json, timestamp_ms, edited_at_ms, pinned, also_in_channel) in raw_rows {
+        for (
+            channel_id,
+            message_id,
+            author_id,
+            body_md,
+            reply_to,
+            inv_json,
+            timestamp_ms,
+            edited_at_ms,
+            pinned,
+            also_in_channel,
+        ) in raw_rows
+        {
             let calendar_invite = inv_json.and_then(|s| serde_json::from_str(&s).ok());
             let reactions = load_chat_reactions(&conn, &space_key, &message_id)?;
             out.push(ChatMessageView {
@@ -1538,7 +1577,18 @@ impl LocalDb {
                 },
             )
             .optional()?;
-        let Some((issue_key, title, description_md, status, priority, reporter_id, assignee_id, created_at_ms, updated_at_ms)) = row else {
+        let Some((
+            issue_key,
+            title,
+            description_md,
+            status,
+            priority,
+            reporter_id,
+            assignee_id,
+            created_at_ms,
+            updated_at_ms,
+        )) = row
+        else {
             return Ok(None);
         };
         let tags = load_issue_tags(&conn, &space_key, issue_id)?;
@@ -1589,7 +1639,11 @@ impl LocalDb {
         self.advanced_search_issues(space_id, &IssueSearchFilter::default())
     }
 
-    pub fn search_issues(&self, space_id: &SpaceId, fts_query: &str) -> rusqlite::Result<Vec<IssueView>> {
+    pub fn search_issues(
+        &self,
+        space_id: &SpaceId,
+        fts_query: &str,
+    ) -> rusqlite::Result<Vec<IssueView>> {
         self.advanced_search_issues(
             space_id,
             &IssueSearchFilter {
@@ -1608,65 +1662,107 @@ impl LocalDb {
         let space_key = space_id.as_str_id();
         let q_opt = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-        let base_rows: Vec<(String, String, String, String, String, String, String, Option<String>, i64, i64)> =
-            if let Some(fts_q) = q_opt {
-                let mut stmt = conn.prepare(
+        let base_rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        )> = if let Some(fts_q) = q_opt {
+            let mut stmt = conn.prepare(
                     "SELECT i.issue_id, i.issue_key, i.title, i.description_md, i.status, i.priority, i.reporter_id, i.assignee_id, i.created_at_ms, i.updated_at_ms
                      FROM issues_fts f
                      JOIN issues i ON i.space_id = f.space_id AND i.issue_id = f.issue_id
                      WHERE f.space_id = ?1 AND i.deleted = 0 AND issues_fts MATCH ?2
                      ORDER BY i.updated_at_ms DESC",
                 )?;
-                let rows = stmt
-                    .query_map(params![space_key, fts_q], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            } else {
-                let mut stmt = conn.prepare(
+            let rows = stmt
+                .query_map(params![space_key, fts_q], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            let mut stmt = conn.prepare(
                     "SELECT issue_id, issue_key, title, description_md, status, priority, reporter_id, assignee_id, created_at_ms, updated_at_ms
                      FROM issues WHERE space_id = ?1 AND deleted = 0 ORDER BY updated_at_ms DESC",
                 )?;
-                let rows = stmt
-                    .query_map(params![space_key], |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                            r.get(9)?,
-                        ))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            };
+            let rows = stmt
+                .query_map(params![space_key], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
 
-        let status_f = filter.status.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let prio_f = filter.priority.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let ass_f = filter.assignee_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let rep_f = filter.reporter_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        let tag_f = filter.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let status_f = filter
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let prio_f = filter
+            .priority
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ass_f = filter
+            .assignee_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let rep_f = filter
+            .reporter_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let tag_f = filter
+            .tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let use_created = filter.date_field.as_deref() == Some("created");
 
         let mut out = Vec::new();
-        for (issue_id, issue_key, title, description_md, status, priority, reporter_id, assignee_id, created_at_ms, updated_at_ms) in base_rows {
+        for (
+            issue_id,
+            issue_key,
+            title,
+            description_md,
+            status,
+            priority,
+            reporter_id,
+            assignee_id,
+            created_at_ms,
+            updated_at_ms,
+        ) in base_rows
+        {
             if let Some(sf) = status_f {
                 if status != sf {
                     continue;
@@ -1798,7 +1894,21 @@ impl LocalDb {
         drop(stmt);
 
         let mut out = Vec::new();
-        for (space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, reminder_minutes, location, description, organizer_id) in rows {
+        for (
+            space_id,
+            event_id,
+            invite_uid,
+            title,
+            start_ms,
+            end_ms,
+            timezone,
+            rrule,
+            reminder_minutes,
+            location,
+            description,
+            organizer_id,
+        ) in rows
+        {
             if !enabled_spaces.is_empty() && !enabled_spaces.contains(&space_id) {
                 continue;
             }
@@ -2021,7 +2131,10 @@ impl LocalDb {
                 }
                 "git_commit" => {
                     let v: serde_json::Value = serde_json::from_str(&tmeta).unwrap_or_default();
-                    let repo = v.get("repo_name").and_then(|x| x.as_str()).unwrap_or("repo");
+                    let repo = v
+                        .get("repo_name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("repo");
                     let rref = v.get("ref_name").and_then(|x| x.as_str()).unwrap_or("");
                     let short_oid: String = tid.chars().take(10).collect();
                     (format!("{repo} @ {short_oid}"), rref.to_string())
@@ -2069,7 +2182,14 @@ impl LocalDb {
         )?;
         let incoming: Vec<(String, String, String, String, String, String)> = stmt
             .query_map(params![space_key, issue_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
@@ -2131,7 +2251,22 @@ impl LocalDb {
         drop(stmt);
 
         let mut out = Vec::new();
-        for (pr_id, pr_number, pr_key, rname, title, description_md, source_branch, target_branch, author_id, state_s, merged_commit_oid, created_at_ms, updated_at_ms) in rows {
+        for (
+            pr_id,
+            pr_number,
+            pr_key,
+            rname,
+            title,
+            description_md,
+            source_branch,
+            target_branch,
+            author_id,
+            state_s,
+            merged_commit_oid,
+            created_at_ms,
+            updated_at_ms,
+        ) in rows
+        {
             if let Some(rn) = repo_name {
                 if rname != rn {
                     continue;
@@ -2219,9 +2354,12 @@ impl LocalDb {
             )
             .optional()?;
 
-        let mut stmt = conn.prepare("SELECT channel_id, name, topic FROM channels WHERE space_id = ?1")?;
+        let mut stmt =
+            conn.prepare("SELECT channel_id, name, topic FROM channels WHERE space_id = ?1")?;
         let channels: Vec<(String, String, String)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -2229,10 +2367,28 @@ impl LocalDb {
             "SELECT channel_id, message_id, author_id, body_md, reply_to, calendar_invite_json, wall_ms, logical, node_id
              FROM chat_messages WHERE space_id = ?1",
         )?;
-        let messages: Vec<(String, String, String, String, Option<String>, Option<String>, i64, i64, i64)> = stmt
+        let messages: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+        )> = stmt
             .query_map(params![space_key], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2242,10 +2398,34 @@ impl LocalDb {
             "SELECT issue_id, issue_key, title, description_md, description_crdt, status, priority, reporter_id, assignee_id, created_at_ms, updated_at_ms, deleted
              FROM issues WHERE space_id = ?1",
         )?;
-        let issues: Vec<(String, String, String, String, Vec<u8>, String, String, String, Option<String>, i64, i64, i64)> = stmt
+        let issues: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Vec<u8>,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+        )> = stmt
             .query_map(params![space_key], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2257,15 +2437,21 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        let mut stmt = conn.prepare("SELECT issue_id, field_name, field_value FROM issue_custom_fields WHERE space_id = ?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT issue_id, field_name, field_value FROM issue_custom_fields WHERE space_id = ?1",
+        )?;
         let issue_cfs: Vec<(String, String, String)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
         let mut stmt = conn.prepare("SELECT issue_id, comment_id, author_id, body_md, timestamp_ms FROM issue_comments WHERE space_id = ?1")?;
         let issue_comments: Vec<(String, String, String, String, i64)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -2273,10 +2459,32 @@ impl LocalDb {
             "SELECT event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, location, description, organizer_id, deleted
              FROM calendar_events WHERE space_id = ?1",
         )?;
-        let cal_events: Vec<(String, Option<String>, String, i64, i64, String, Option<String>, String, String, String, i64)> = stmt
+        let cal_events: Vec<(
+            String,
+            Option<String>,
+            String,
+            i64,
+            i64,
+            String,
+            Option<String>,
+            String,
+            String,
+            String,
+            i64,
+        )> = stmt
             .query_map(params![space_key], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2290,9 +2498,12 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        let mut stmt = conn.prepare("SELECT event_id, user_id, status FROM calendar_rsvps WHERE space_id = ?1")?;
+        let mut stmt = conn
+            .prepare("SELECT event_id, user_id, status FROM calendar_rsvps WHERE space_id = ?1")?;
         let cal_rsvps: Vec<(String, String, String)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -2300,10 +2511,32 @@ impl LocalDb {
             "SELECT path, version_id, mime_type, total_size, wrapped_fek_cbor, chunks_json, epoch, is_live_doc, updated_at_ms, author_id, deleted
              FROM files WHERE space_id = ?1",
         )?;
-        let files: Vec<(String, String, String, i64, Vec<u8>, String, i64, i64, i64, String, i64)> = stmt
+        let files: Vec<(
+            String,
+            String,
+            String,
+            i64,
+            Vec<u8>,
+            String,
+            i64,
+            i64,
+            i64,
+            String,
+            i64,
+        )> = stmt
             .query_map(params![space_key], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2311,13 +2544,17 @@ impl LocalDb {
 
         let mut stmt = conn.prepare("SELECT doc_path, crdt_state, rendered_md, updated_at_ms FROM live_doc_crdt WHERE space_id = ?1")?;
         let live_docs: Vec<(String, Vec<u8>, String, i64)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
         let mut stmt = conn.prepare("SELECT repo_id, repo_name, description, default_branch FROM git_repos WHERE space_id = ?1")?;
         let git_repos: Vec<(String, String, String, String)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -2326,7 +2563,14 @@ impl LocalDb {
         )?;
         let lww_clocks: Vec<(String, String, i64, i64, i64, String)> = stmt
             .query_map(params![format!("%:{space_key}%")], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
@@ -2335,10 +2579,36 @@ impl LocalDb {
             "SELECT pr_id, pr_number, pr_key, repo_name, title, description_md, source_branch, target_branch, author_id, state, merged_commit_oid, created_at_ms, updated_at_ms
              FROM pull_requests WHERE space_id = ?1",
         )?;
-        let pull_requests: Vec<(String, i64, String, String, String, String, String, String, String, String, Option<String>, i64, i64)> = stmt
+        let pull_requests: Vec<(
+            String,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+        )> = stmt
             .query_map(params![space_key], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2350,16 +2620,24 @@ impl LocalDb {
         )?;
         let pull_request_reviews: Vec<(String, String, String, String, String, i64)> = stmt
             .query_map(params![space_key], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        let mut stmt = conn.prepare(
-            "SELECT message_id, user_id, emoji FROM chat_reactions WHERE space_id = ?1",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT message_id, user_id, emoji FROM chat_reactions WHERE space_id = ?1")?;
         let chat_reactions: Vec<(String, String, String)> = stmt
-            .query_map(params![space_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![space_key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
@@ -2378,7 +2656,14 @@ impl LocalDb {
         let issue_links: Vec<(String, String, String, String, String, String, String, i64)> = stmt
             .query_map(params![space_key], |r| {
                 Ok((
-                    r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2410,7 +2695,11 @@ impl LocalDb {
     }
 
     /// Restore a verified & decrypted compaction snapshot into local SQLite and advance `sync_cursors`.
-    pub fn import_space_snapshot_cbor(&self, space_id: &SpaceId, cbor_bytes: &[u8]) -> anyhow::Result<u64> {
+    pub fn import_space_snapshot_cbor(
+        &self,
+        space_id: &SpaceId,
+        cbor_bytes: &[u8],
+    ) -> anyhow::Result<u64> {
         let snap: SpaceSnapshotPayload = encollab_crypto::from_cbor(cbor_bytes)?;
         let conn = self.conn.lock().unwrap();
         let space_key = space_id.as_str_id();
@@ -2524,7 +2813,9 @@ impl LocalDb {
                 params![ek, fnm, wall, log, node, eh],
             )?;
         }
-        for (pid, pnum, pkey, rname, title, desc, src, dst, auth, st, moid, crt, upd) in snap.pull_requests {
+        for (pid, pnum, pkey, rname, title, desc, src, dst, auth, st, moid, crt, upd) in
+            snap.pull_requests
+        {
             conn.execute(
                 "INSERT OR REPLACE INTO pull_requests (space_id, pr_id, pr_number, pr_key, repo_name, title, description_md, source_branch, target_branch, author_id, state, merged_commit_oid, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
@@ -2573,21 +2864,82 @@ struct SpaceSnapshotPayload {
     up_to_seq: u64,
     workspace: Option<(String, String, String, String)>,
     channels: Vec<(String, String, String)>,
-    messages: Vec<(String, String, String, String, Option<String>, Option<String>, i64, i64, i64)>,
-    issues: Vec<(String, String, String, String, Vec<u8>, String, String, String, Option<String>, i64, i64, i64)>,
+    messages: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+    )>,
+    issues: Vec<(
+        String,
+        String,
+        String,
+        String,
+        Vec<u8>,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+    )>,
     issue_tags: Vec<(String, String)>,
     issue_cfs: Vec<(String, String, String)>,
     issue_comments: Vec<(String, String, String, String, i64)>,
-    cal_events: Vec<(String, Option<String>, String, i64, i64, String, Option<String>, String, String, String, i64)>,
+    cal_events: Vec<(
+        String,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        i64,
+    )>,
     #[serde(default)]
     cal_event_reminders: Vec<(String, i32)>,
     cal_rsvps: Vec<(String, String, String)>,
-    files: Vec<(String, String, String, i64, Vec<u8>, String, i64, i64, i64, String, i64)>,
+    files: Vec<(
+        String,
+        String,
+        String,
+        i64,
+        Vec<u8>,
+        String,
+        i64,
+        i64,
+        i64,
+        String,
+        i64,
+    )>,
     live_docs: Vec<(String, Vec<u8>, String, i64)>,
     git_repos: Vec<(String, String, String, String)>,
     lww_clocks: Vec<(String, String, i64, i64, i64, String)>,
     #[serde(default)]
-    pull_requests: Vec<(String, i64, String, String, String, String, String, String, String, String, Option<String>, i64, i64)>,
+    pull_requests: Vec<(
+        String,
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        i64,
+        i64,
+    )>,
     #[serde(default)]
     pull_request_reviews: Vec<(String, String, String, String, String, i64)>,
     #[serde(default)]
@@ -2603,7 +2955,10 @@ pub fn decode_chunks_json(json: &str) -> anyhow::Result<Vec<FileChunkRef>> {
 }
 
 /// Merge a `yrs` CRDT v1 update into an existing state blob and return `(new_state_bytes, rendered_text)`.
-pub fn merge_yrs_text(existing_state: &[u8], incoming_update: &[u8]) -> anyhow::Result<(Vec<u8>, String)> {
+pub fn merge_yrs_text(
+    existing_state: &[u8],
+    incoming_update: &[u8],
+) -> anyhow::Result<(Vec<u8>, String)> {
     let doc = Doc::new();
     let text = doc.get_or_insert_text("content");
     {
@@ -2641,7 +2996,12 @@ fn lww_accept(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let incoming_tuple = (hlc.wall_ms, hlc.logical as i64, hlc.node_id as i64, event_hash.to_string());
+    let incoming_tuple = (
+        hlc.wall_ms,
+        hlc.logical as i64,
+        hlc.node_id as i64,
+        event_hash.to_string(),
+    );
     if let Some(cur) = existing {
         if incoming_tuple < cur {
             return Ok(false);
@@ -2683,7 +3043,11 @@ fn record_activity(
     Ok(())
 }
 
-fn load_issue_tags(conn: &Connection, space_key: &str, issue_id: &str) -> rusqlite::Result<Vec<String>> {
+fn load_issue_tags(
+    conn: &Connection,
+    space_key: &str,
+    issue_id: &str,
+) -> rusqlite::Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT tag FROM issue_tags WHERE space_id = ?1 AND issue_id = ?2 ORDER BY tag ASC",
     )?;
@@ -2726,9 +3090,8 @@ fn reindex_issue_fts(conn: &Connection, space_key: &str, issue_id: &str) -> rusq
             .map(|(k, v)| format!("{k}:{v}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut cstmt = conn.prepare(
-            "SELECT body_md FROM issue_comments WHERE space_id = ?1 AND issue_id = ?2",
-        )?;
+        let mut cstmt = conn
+            .prepare("SELECT body_md FROM issue_comments WHERE space_id = ?1 AND issue_id = ?2")?;
         let comments = cstmt
             .query_map(params![space_key, issue_id], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?
@@ -3025,13 +3388,34 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
         );",
     );
     // Safe forward migrations for existing local.sqlite databases
-    let _ = conn.execute("ALTER TABLE issues ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE issues ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("UPDATE issues SET created_at_ms = updated_at_ms WHERE created_at_ms = 0", []);
-    let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN edited_at_ms INTEGER", []);
-    let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", []);
-    let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN also_in_channel INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute(
+        "ALTER TABLE issues ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE issues ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE issues SET created_at_ms = updated_at_ms WHERE created_at_ms = 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE chat_messages ADD COLUMN edited_at_ms INTEGER",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE chat_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE chat_messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE chat_messages ADD COLUMN also_in_channel INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     let _ = conn.execute(
         "ALTER TABLE calendar_events ADD COLUMN reminder_minutes INTEGER NOT NULL DEFAULT 30",
         [],
@@ -3052,9 +3436,12 @@ fn load_chat_reactions(
         "SELECT emoji, user_id FROM chat_reactions WHERE space_id = ?1 AND message_id = ?2 ORDER BY emoji ASC, user_id ASC",
     )?;
     let rows: Vec<(String, String)> = stmt
-        .query_map(params![space_key, message_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![space_key, message_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<Vec<_>, _>>()?;
-    let mut map: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let mut map: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
     for (emoji, uid) in rows {
         map.entry(emoji).or_default().push(uid);
     }

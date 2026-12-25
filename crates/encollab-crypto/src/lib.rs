@@ -7,7 +7,10 @@ pub mod oprf;
 pub mod sigchain;
 pub mod tls;
 
-pub use aead::{aead_decrypt, aead_encrypt, derive_key_from_passphrase, EncryptedEnvelope, SymKey, SUITE_VERSION_V1};
+pub use aead::{
+    aead_decrypt, aead_encrypt, derive_key_from_passphrase, EncryptedEnvelope, SymKey,
+    SUITE_VERSION_V1,
+};
 pub use error::{CryptoError, Result};
 pub use hybrid::{
     open_box, seal_box, DeviceKeypair, DevicePublicBundle, DeviceSecretBytes, HybridKemCiphertext,
@@ -15,7 +18,9 @@ pub use hybrid::{
     PaperKey, SealedBox,
 };
 pub use ids::{DeviceId, Hash32, TeamId, UserId};
-pub use merkle::{verify_consistency, verify_inclusion, ConsistencyProof, InclusionProof, MerkleLog, MerkleRoot};
+pub use merkle::{
+    verify_consistency, verify_inclusion, ConsistencyProof, InclusionProof, MerkleLog, MerkleRoot,
+};
 pub use oprf::{
     client_blind_invite, generate_invite_code, verify_invite_challenge_tag,
     verify_invite_challenge_tag_bound, BlindedInviteRequest, BlindedInviteResponse,
@@ -73,20 +78,31 @@ mod tests {
     fn test_pq_hybrid_signatures_require_both() {
         let kp = HybridSignKeypair::generate().unwrap();
         let sig = kp.sign("test-domain", b"hello world").unwrap();
-        kp.public.verify("test-domain", b"hello world", &sig).unwrap();
+        kp.public
+            .verify("test-domain", b"hello world", &sig)
+            .unwrap();
 
         // Wrong domain fails
-        assert!(kp.public.verify("other-domain", b"hello world", &sig).is_err());
+        assert!(kp
+            .public
+            .verify("other-domain", b"hello world", &sig)
+            .is_err());
 
         // Corrupting Ed25519 half alone fails
         let mut bad_ed = sig.clone();
         bad_ed.ed25519_sig[0] ^= 1;
-        assert!(kp.public.verify("test-domain", b"hello world", &bad_ed).is_err());
+        assert!(kp
+            .public
+            .verify("test-domain", b"hello world", &bad_ed)
+            .is_err());
 
         // Corrupting ML-DSA-65 half alone fails
         let mut bad_pq = sig.clone();
         bad_pq.ml_dsa_65_sig[10] ^= 1;
-        assert!(kp.public.verify("test-domain", b"hello world", &bad_pq).is_err());
+        assert!(kp
+            .public
+            .verify("test-domain", b"hello world", &bad_pq)
+            .is_err());
     }
 
     #[test]
@@ -97,7 +113,10 @@ mod tests {
         let pk2 = PaperKey::from_phrase(&phrase).unwrap();
         assert_eq!(pk1.sign.public, pk2.sign.public);
         let sig = pk2.sign.sign("recovery", b"recover").unwrap();
-        pk1.sign.public.verify("recovery", b"recover", &sig).unwrap();
+        pk1.sign
+            .public
+            .verify("recovery", b"recover", &sig)
+            .unwrap();
     }
 
     #[test]
@@ -202,17 +221,26 @@ mod tests {
         let alice_dev = DeviceKeypair::generate().unwrap();
         let alice_paper = PaperKey::generate().unwrap();
         let (alice_puk1, alice_puk1_pub) = PukSecretPayload::generate(1).unwrap();
-        let (alice_uid, alice_link1) =
-            SignedUserLink::create_eldest(&alice_dev, alice_paper.sign.public.clone(), alice_puk1_pub.clone(), 1000)
-                .unwrap();
-        let alice_state = VerifiedUserState::verify_chain(Some(&alice_uid), &[alice_link1]).unwrap();
+        let (alice_uid, alice_link1) = SignedUserLink::create_eldest(
+            &alice_dev,
+            alice_paper.sign.public.clone(),
+            alice_puk1_pub.clone(),
+            1000,
+        )
+        .unwrap();
+        let alice_state =
+            VerifiedUserState::verify_chain(Some(&alice_uid), &[alice_link1]).unwrap();
 
         let bob_dev = DeviceKeypair::generate().unwrap();
         let bob_paper = PaperKey::generate().unwrap();
         let (bob_puk1, bob_puk1_pub) = PukSecretPayload::generate(1).unwrap();
-        let (bob_uid, bob_link1) =
-            SignedUserLink::create_eldest(&bob_dev, bob_paper.sign.public.clone(), bob_puk1_pub.clone(), 1001)
-                .unwrap();
+        let (bob_uid, bob_link1) = SignedUserLink::create_eldest(
+            &bob_dev,
+            bob_paper.sign.public.clone(),
+            bob_puk1_pub.clone(),
+            1001,
+        )
+        .unwrap();
         let bob_state = VerifiedUserState::verify_chain(Some(&bob_uid), &[bob_link1]).unwrap();
 
         let mut users = BTreeMap::new();
@@ -220,18 +248,13 @@ mod tests {
         users.insert(bob_uid, bob_state);
 
         // Alice creates team (PTK_1)
-        let (team_id, ptk_1, team_link1) = SignedTeamLink::create_genesis(
-            alice_uid,
-            &alice_dev,
-            1,
-            &alice_puk1_pub,
-            None,
-            2000,
-        )
-        .unwrap();
+        let (team_id, ptk_1, team_link1) =
+            SignedTeamLink::create_genesis(alice_uid, &alice_dev, 1, &alice_puk1_pub, None, 2000)
+                .unwrap();
 
         // Alice adds Bob as Write (gives Bob PTK_1)
-        let bob_box_1 = wrap_ptk_for_member(&team_id, bob_uid, 1, &bob_puk1_pub, 1, &ptk_1).unwrap();
+        let bob_box_1 =
+            wrap_ptk_for_member(&team_id, bob_uid, 1, &bob_puk1_pub, 1, &ptk_1).unwrap();
         let team_link2 = SignedTeamLink::sign_next(
             TeamSigChainBody {
                 seq: 2,
@@ -251,7 +274,8 @@ mod tests {
 
         // Alice removes Bob and rotates to PTK_2
         let ptk_2 = SymKey::random();
-        let alice_box_2 = wrap_ptk_for_member(&team_id, alice_uid, 1, &alice_puk1_pub, 2, &ptk_2).unwrap();
+        let alice_box_2 =
+            wrap_ptk_for_member(&team_id, alice_uid, 1, &alice_puk1_pub, 2, &ptk_2).unwrap();
         let wrapped_ptk1 = wrap_prev_ptk(&team_id, 2, &ptk_2, 1, &ptk_1).unwrap();
         let team_link3 = SignedTeamLink::sign_next(
             TeamSigChainBody {
@@ -290,7 +314,9 @@ mod tests {
         // Alice recovers both PTK_1 (via reverse chain) and PTK_2
         let mut alice_puks = BTreeMap::new();
         alice_puks.insert(1, alice_puk1);
-        let alice_ring = verified_team.recover_ptk_ring(&alice_uid, &alice_puks).unwrap();
+        let alice_ring = verified_team
+            .recover_ptk_ring(&alice_uid, &alice_puks)
+            .unwrap();
         assert_eq!(alice_ring.get(&1).unwrap().as_bytes(), ptk_1.as_bytes());
         assert_eq!(alice_ring.get(&2).unwrap().as_bytes(), ptk_2.as_bytes());
 
@@ -317,14 +343,16 @@ mod tests {
         let did = DeviceId::derive_from_bytes(b"alice-laptop");
         let issued = ca.issue_device_cert(&uid, &did).unwrap();
         let certs = tls::parse_certs_pem(&issued.cert_pem).unwrap();
-        let (parsed_uid, parsed_did) = tls::extract_identity_from_cert_der(certs[0].as_ref()).unwrap();
+        let (parsed_uid, parsed_did) =
+            tls::extract_identity_from_cert_der(certs[0].as_ref()).unwrap();
         assert_eq!(parsed_uid, uid);
         assert_eq!(parsed_did, did);
 
         let (csr_pem, _key_pem) = tls::generate_client_mtls_csr().unwrap();
         let cert_pem = ca.issue_device_cert_from_csr(&uid, &did, &csr_pem).unwrap();
         let csr_certs = tls::parse_certs_pem(&cert_pem).unwrap();
-        let (csr_uid, csr_did) = tls::extract_identity_from_cert_der(csr_certs[0].as_ref()).unwrap();
+        let (csr_uid, csr_did) =
+            tls::extract_identity_from_cert_der(csr_certs[0].as_ref()).unwrap();
         assert_eq!(csr_uid, uid);
         assert_eq!(csr_did, did);
     }

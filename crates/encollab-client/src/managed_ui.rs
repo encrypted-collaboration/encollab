@@ -59,7 +59,9 @@ impl ManagedState {
             let mut teams = engine.cached_my_teams().unwrap_or_default();
             if let Ok(fresh) = engine.list_my_teams().await {
                 if fresh.len() != teams.len()
-                    || fresh.iter().any(|m| !teams.iter().any(|c| c.team_id == m.team_id))
+                    || fresh
+                        .iter()
+                        .any(|m| !teams.iter().any(|c| c.team_id == m.team_id))
                 {
                     engine.notify_ui("membership_changed", &engine.user_id().encode());
                 }
@@ -180,9 +182,8 @@ async fn probe_existing_ui(bind_addr: SocketAddr) -> bool {
     let Ok(mut stream) = tokio::net::TcpStream::connect(connect_addr).await else {
         return false;
     };
-    let req = format!(
-        "GET /setup/status HTTP/1.1\r\nHost: {connect_addr}\r\nConnection: close\r\n\r\n"
-    );
+    let req =
+        format!("GET /setup/status HTTP/1.1\r\nHost: {connect_addr}\r\nConnection: close\r\n\r\n");
     if stream.write_all(req.as_bytes()).await.is_err() {
         return false;
     }
@@ -422,7 +423,9 @@ async fn setup_lock(State(st): State<ManagedState>) -> Response {
         StatusCode::NO_CONTENT,
         [(
             header::SET_COOKIE,
-            axum::http::HeaderValue::from_static("encollab_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"),
+            axum::http::HeaderValue::from_static(
+                "encollab_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
+            ),
         )],
     )
         .into_response()
@@ -484,7 +487,12 @@ async fn setup_pair_request(
         uid,
     )
     .await
-    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Pairing request failed: {e}")))?;
+    .map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Pairing request failed: {e}"),
+        )
+    })?;
     Ok(Json(
         serde_json::json!({ "request_b64": request_b64, "sas_code": sas_code }),
     ))

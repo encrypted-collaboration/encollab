@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{info, warn, debug};
+use tracing::{debug, info, warn};
 
 use encollab_crypto::{aead_decrypt, from_cbor, to_cbor, Hash32, TeamId};
 use encollab_proto::{RealtimeClientFrame, RealtimeServerFrame, SpaceId};
@@ -99,11 +99,7 @@ impl RealtimeHandle {
                                     {
                                         if let SpaceId::Team(team_id) = event.header.space_id {
                                             let _ = join_one_channel(
-                                                &tx_sub,
-                                                &rooms_rx,
-                                                &engine_rx,
-                                                team_id,
-                                                channel_id,
+                                                &tx_sub, &rooms_rx, &engine_rx, team_id, channel_id,
                                             )
                                             .await;
                                         }
@@ -171,9 +167,13 @@ impl RealtimeHandle {
                     }
                     RealtimeServerFrame::TeamMembershipChanged { team_id, .. } => {
                         let space = SpaceId::Team(team_id);
-                        let _ = tx_sub.send(RealtimeClientFrame::SubscribeSpace { space_id: space });
+                        let _ =
+                            tx_sub.send(RealtimeClientFrame::SubscribeSpace { space_id: space });
                         if let Err(e) = engine_rx.sync_space(space).await {
-                            warn!("failed to auto-sync team {} after membership change: {}", team_id, e);
+                            warn!(
+                                "failed to auto-sync team {} after membership change: {}",
+                                team_id, e
+                            );
                             let _ = engine_rx.refresh_team(&team_id).await;
                         }
                         join_team_channels_now(&tx_sub, &rooms_rx, &engine_rx, team_id).await;
@@ -208,11 +208,8 @@ impl RealtimeHandle {
                         envelope,
                         signature,
                     } => {
-                        let room_name = rooms_rx
-                            .lock()
-                            .unwrap()
-                            .get(&(team_id, room_hash))
-                            .cloned();
+                        let room_name =
+                            rooms_rx.lock().unwrap().get(&(team_id, room_hash)).cloned();
                         let Some(room_name) = room_name else { continue };
 
                         if engine_rx
@@ -300,7 +297,9 @@ impl RealtimeHandle {
     }
 
     pub fn subscribe_space(&self, space_id: SpaceId) {
-        let _ = self.tx.send(RealtimeClientFrame::SubscribeSpace { space_id });
+        let _ = self
+            .tx
+            .send(RealtimeClientFrame::SubscribeSpace { space_id });
     }
 
     /// Subscribe to a team and join every known ephemeral chat room so live

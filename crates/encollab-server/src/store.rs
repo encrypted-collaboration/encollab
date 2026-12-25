@@ -88,7 +88,8 @@ impl ServerStore {
             load_or_init_secrets(&conn, dns_names)?;
 
         // Rebuild in-memory MerkleLog from persisted leaf hashes.
-        let mut stmt = conn.prepare("SELECT leaf_hash FROM merkle_leaves ORDER BY leaf_index ASC")?;
+        let mut stmt =
+            conn.prepare("SELECT leaf_hash FROM merkle_leaves ORDER BY leaf_index ASC")?;
         let leaf_hashes: Vec<Hash32> = stmt
             .query_map([], |row| {
                 let bytes: Vec<u8> = row.get(0)?;
@@ -186,7 +187,10 @@ impl ServerStore {
     pub fn admin_disable_invites(&self, invite_id: Option<&str>) -> StoreResult<usize> {
         let conn = self.conn.lock().unwrap();
         let affected = match invite_id {
-            Some(id) => conn.execute("UPDATE invites SET disabled = 1 WHERE invite_id = ?1", params![id])?,
+            Some(id) => conn.execute(
+                "UPDATE invites SET disabled = 1 WHERE invite_id = ?1",
+                params![id],
+            )?,
             None => conn.execute("UPDATE invites SET disabled = 1 WHERE disabled = 0", [])?,
         };
         Ok(affected)
@@ -213,7 +217,15 @@ impl ServerStore {
         challenge_nonce: &[u8],
         invite_proof_tag: &[u8],
         link1: SignedUserLink,
-    ) -> StoreResult<(UserId, DeviceId, ServerRole, String, String, MerkleRoot, u64)> {
+    ) -> StoreResult<(
+        UserId,
+        DeviceId,
+        ServerRole,
+        String,
+        String,
+        MerkleRoot,
+        u64,
+    )> {
         let (csr, _) = encollab_crypto::tls::generate_client_mtls_csr()?;
         self.register_user_with_binding(challenge_nonce, invite_proof_tag, link1, false, &csr)
     }
@@ -225,7 +237,15 @@ impl ServerStore {
         link1: SignedUserLink,
         tls_cert_bound: bool,
         client_csr_pem: &str,
-    ) -> StoreResult<(UserId, DeviceId, ServerRole, String, String, MerkleRoot, u64)> {
+    ) -> StoreResult<(
+        UserId,
+        DeviceId,
+        ServerRole,
+        String,
+        String,
+        MerkleRoot,
+        u64,
+    )> {
         let nonce_arr: [u8; 32] = challenge_nonce
             .try_into()
             .map_err(|_| StoreError::BadRequest("invalid challenge_nonce length".into()))?;
@@ -237,9 +257,9 @@ impl ServerStore {
         let now = Utc::now().timestamp_millis();
         {
             let mut ch = self.challenges.lock().unwrap();
-            let pending = ch
-                .remove(&nonce_arr)
-                .ok_or_else(|| StoreError::Unauthorized("invalid or expired challenge nonce".into()))?;
+            let pending = ch.remove(&nonce_arr).ok_or_else(|| {
+                StoreError::Unauthorized("invalid or expired challenge nonce".into())
+            })?;
             if now - pending.created_at_ms > 300_000 {
                 return Err(StoreError::Unauthorized("challenge nonce expired".into()));
             }
@@ -301,8 +321,8 @@ impl ServerStore {
             }
         }
 
-        let (matched_invite_id, server_role) =
-            matched.ok_or_else(|| StoreError::Unauthorized("invalid or expired invite code".into()))?;
+        let (matched_invite_id, server_role) = matched
+            .ok_or_else(|| StoreError::Unauthorized("invalid or expired invite code".into()))?;
 
         // Ensure user doesn't already exist
         let exists: Option<String> = conn
@@ -323,7 +343,8 @@ impl ServerStore {
         )?;
 
         let link_bytes = to_cbor(&link1)?;
-        let (merkle_root, leaf_idx) = self.append_merkle_leaf_locked(&conn, link1.link_hash.as_bytes())?;
+        let (merkle_root, leaf_idx) =
+            self.append_merkle_leaf_locked(&conn, link1.link_hash.as_bytes())?;
 
         conn.execute(
             "INSERT INTO users (user_id, server_role, created_at_ms, bytes_used, sigchain_head_seq, sigchain_head_hash, deleted)
@@ -439,9 +460,9 @@ impl ServerStore {
             "INSERT OR IGNORE INTO devices (device_id, user_id, revoked) VALUES (?1, ?2, 0)",
             params![new_device_id.encode(), user_id.encode()],
         )?;
-        let cert_pem = self
-            .ca
-            .issue_device_cert_from_csr(user_id, &new_device_id, client_csr_pem)?;
+        let cert_pem =
+            self.ca
+                .issue_device_cert_from_csr(user_id, &new_device_id, client_csr_pem)?;
         Ok((
             str_to_role(&role_s),
             merkle_root,
@@ -455,7 +476,11 @@ impl ServerStore {
     // Identity & Auth Helpers
     // ========================================================================
 
-    pub fn verify_active_device(&self, user_id: &UserId, device_id: &DeviceId) -> StoreResult<ServerRole> {
+    pub fn verify_active_device(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> StoreResult<ServerRole> {
         let conn = self.conn.lock().unwrap();
         let row: Option<(String, i64, i64)> = conn
             .query_row(
@@ -467,8 +492,12 @@ impl ServerStore {
             )
             .optional()?;
         match row {
-            Some((role_s, deleted, revoked)) if deleted == 0 && revoked == 0 => Ok(str_to_role(&role_s)),
-            _ => Err(StoreError::Unauthorized("user or device revoked/deleted".into())),
+            Some((role_s, deleted, revoked)) if deleted == 0 && revoked == 0 => {
+                Ok(str_to_role(&role_s))
+            }
+            _ => Err(StoreError::Unauthorized(
+                "user or device revoked/deleted".into(),
+            )),
         }
     }
 
@@ -510,7 +539,9 @@ impl ServerStore {
         client_csr_pem: Option<&str>,
     ) -> StoreResult<(MerkleRoot, u64, Option<(String, String)>)> {
         if caller_user_id != target_user_id {
-            return Err(StoreError::Forbidden("cannot mutate another user's sigchain".into()));
+            return Err(StoreError::Forbidden(
+                "cannot mutate another user's sigchain".into(),
+            ));
         }
         let conn = self.conn.lock().unwrap();
         let mut links = load_user_links_locked(&conn, target_user_id)?;
@@ -518,7 +549,8 @@ impl ServerStore {
         let verified = VerifiedUserState::verify_chain(Some(target_user_id), &links)?;
 
         let link_bytes = to_cbor(&link)?;
-        let (merkle_root, leaf_idx) = self.append_merkle_leaf_locked(&conn, link.link_hash.as_bytes())?;
+        let (merkle_root, leaf_idx) =
+            self.append_merkle_leaf_locked(&conn, link.link_hash.as_bytes())?;
 
         conn.execute(
             "INSERT INTO sigchain_links (entity_kind, entity_id, seq, link_hash, raw_link, merkle_leaf_index)
@@ -591,7 +623,13 @@ impl ServerStore {
             .query_map([], |r| {
                 let uid_s: String = r.get(0)?;
                 let role_s: String = r.get(1)?;
-                Ok((uid_s, role_s, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?))
+                Ok((
+                    uid_s,
+                    role_s,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
@@ -713,7 +751,8 @@ impl ServerStore {
 
         let link_bytes = to_cbor(&link1)?;
         let now = Utc::now().timestamp_millis();
-        let (merkle_root, leaf_idx) = self.append_merkle_leaf_locked(&conn, link1.link_hash.as_bytes())?;
+        let (merkle_root, leaf_idx) =
+            self.append_merkle_leaf_locked(&conn, link1.link_hash.as_bytes())?;
 
         conn.execute(
             "INSERT INTO teams (team_id, created_by_user_id, created_at_ms, bytes_used, sigchain_head_seq, sigchain_head_hash, current_epoch, event_seq_counter, issue_seq_counter, deleted)
@@ -768,9 +807,10 @@ impl ServerStore {
         author_ids.push(body.author_user_id);
         let user_states = load_user_states_for_ids_locked(&conn, &author_ids)?;
 
-        let prev_state = VerifiedTeamState::verify_chain(Some(team_id), &existing_links, |uid, did| {
-            user_states.get(uid).and_then(|u| u.device_sign_key(did))
-        })?;
+        let prev_state =
+            VerifiedTeamState::verify_chain(Some(team_id), &existing_links, |uid, did| {
+                user_states.get(uid).and_then(|u| u.device_sign_key(did))
+            })?;
 
         let mut all_links = existing_links;
         all_links.push(link.clone());
@@ -787,7 +827,8 @@ impl ServerStore {
 
         let link_bytes = to_cbor(&link)?;
         let now = Utc::now().timestamp_millis();
-        let (merkle_root, leaf_idx) = self.append_merkle_leaf_locked(&conn, link.link_hash.as_bytes())?;
+        let (merkle_root, leaf_idx) =
+            self.append_merkle_leaf_locked(&conn, link.link_hash.as_bytes())?;
 
         conn.execute(
             "INSERT INTO sigchain_links (entity_kind, entity_id, seq, link_hash, raw_link, merkle_leaf_index)
@@ -813,7 +854,10 @@ impl ServerStore {
         )?;
 
         // Rebuild team_members index to match verified SigChain exactly
-        conn.execute("DELETE FROM team_members WHERE team_id = ?1", params![team_id.encode()])?;
+        conn.execute(
+            "DELETE FROM team_members WHERE team_id = ?1",
+            params![team_id.encode()],
+        )?;
         for (uid, role) in &next_state.members {
             conn.execute(
                 "INSERT INTO team_members (team_id, user_id, role, added_at_ms) VALUES (?1, ?2, ?3, ?4)",
@@ -829,7 +873,12 @@ impl ServerStore {
         caller_user_id: &UserId,
         caller_server_role: ServerRole,
         team_id: &TeamId,
-    ) -> StoreResult<(Vec<SignedTeamLink>, MerkleRoot, Vec<u64>, Vec<InclusionProof>)> {
+    ) -> StoreResult<(
+        Vec<SignedTeamLink>,
+        MerkleRoot,
+        Vec<u64>,
+        Vec<InclusionProof>,
+    )> {
         let conn = self.conn.lock().unwrap();
         let deleted: Option<i64> = conn
             .query_row(
@@ -861,7 +910,11 @@ impl ServerStore {
         )?;
         let rows = stmt
             .query_map(params![user_id.encode()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
@@ -1175,7 +1228,9 @@ impl ServerStore {
             });
         }
         if req.new_head.version != current_ver + 1 {
-            return Err(StoreError::BadRequest("new_head.version must be expected_version + 1".into()));
+            return Err(StoreError::BadRequest(
+                "new_head.version must be expected_version + 1".into(),
+            ));
         }
         self.verify_git_ref_locked(&conn, &req.new_head)?;
 
@@ -1252,7 +1307,11 @@ impl ServerStore {
         )?;
         let rows = stmt
             .query_map(params![recipient.encode()], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(rows.len());
@@ -1295,7 +1354,9 @@ impl ServerStore {
             _ => None,
         };
         let consistency = match from_size {
-            Some(m) if m > 0 && m <= root.tree_size => Some(log.consistency_proof(m, root.tree_size)?),
+            Some(m) if m > 0 && m <= root.tree_size => {
+                Some(log.consistency_proof(m, root.tree_size)?)
+            }
             _ => None,
         };
         Ok((root, inclusion, consistency))
@@ -1344,9 +1405,15 @@ impl ServerStore {
     ) -> StoreResult<()> {
         let now = Utc::now().timestamp_millis();
         if hlc_too_far_ahead(&ev.header.hlc, now) {
-            return Err(StoreError::BadRequest("event HLC is too far in the future".into()));
+            return Err(StoreError::BadRequest(
+                "event HLC is too far in the future".into(),
+            ));
         }
-        let pk = Self::author_sign_key_locked(conn, &ev.header.author_user_id, &ev.header.author_device_id)?;
+        let pk = Self::author_sign_key_locked(
+            conn,
+            &ev.header.author_user_id,
+            &ev.header.author_device_id,
+        )?;
         ev.verify_signature_only(&pk)
             .map_err(|e| StoreError::BadRequest(format!("event signature rejected: {e}")))?;
         if let SpaceId::Team(team_id) = space_id {
@@ -1549,7 +1616,10 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             created_at_ms INTEGER NOT NULL
         );",
     )?;
-    let _ = conn.execute("ALTER TABLE teams ADD COLUMN pr_seq_counter INTEGER NOT NULL DEFAULT 0", []);
+    let _ = conn.execute(
+        "ALTER TABLE teams ADD COLUMN pr_seq_counter INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     Ok(())
 }
 
@@ -1558,9 +1628,11 @@ fn load_or_init_secrets(
     dns_names: &[String],
 ) -> StoreResult<(InviteOprfServerKey, ClusterCa, String, String)> {
     let get_secret = |k: &str| -> rusqlite::Result<Option<Vec<u8>>> {
-        conn.query_row("SELECT val FROM server_secrets WHERE key = ?1", params![k], |r| {
-            r.get(0)
-        })
+        conn.query_row(
+            "SELECT val FROM server_secrets WHERE key = ?1",
+            params![k],
+            |r| r.get(0),
+        )
         .optional()
     };
 
@@ -1600,25 +1672,27 @@ fn load_or_init_secrets(
         }
     };
 
-    let (server_cert_pem, server_key_pem) =
-        match (get_secret("server_cert_pem")?, get_secret("server_key_pem")?) {
-            (Some(c), Some(k)) => (
-                String::from_utf8_lossy(&c).into_owned(),
-                String::from_utf8_lossy(&k).into_owned(),
-            ),
-            _ => {
-                let issued = ca.issue_server_cert(dns_names)?;
-                conn.execute(
-                    "INSERT INTO server_secrets (key, val) VALUES ('server_cert_pem', ?1)",
-                    params![issued.cert_pem.as_bytes()],
-                )?;
-                conn.execute(
-                    "INSERT INTO server_secrets (key, val) VALUES ('server_key_pem', ?1)",
-                    params![issued.key_pem.as_bytes()],
-                )?;
-                (issued.cert_pem, issued.key_pem)
-            }
-        };
+    let (server_cert_pem, server_key_pem) = match (
+        get_secret("server_cert_pem")?,
+        get_secret("server_key_pem")?,
+    ) {
+        (Some(c), Some(k)) => (
+            String::from_utf8_lossy(&c).into_owned(),
+            String::from_utf8_lossy(&k).into_owned(),
+        ),
+        _ => {
+            let issued = ca.issue_server_cert(dns_names)?;
+            conn.execute(
+                "INSERT INTO server_secrets (key, val) VALUES ('server_cert_pem', ?1)",
+                params![issued.cert_pem.as_bytes()],
+            )?;
+            conn.execute(
+                "INSERT INTO server_secrets (key, val) VALUES ('server_key_pem', ?1)",
+                params![issued.key_pem.as_bytes()],
+            )?;
+            (issued.cert_pem, issued.key_pem)
+        }
+    };
 
     Ok((oprf_key, ca, server_cert_pem, server_key_pem))
 }

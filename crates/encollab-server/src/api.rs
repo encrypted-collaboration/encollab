@@ -74,9 +74,11 @@ fn require_auth(
     state: &AppState,
     peer: &PeerCertIdentity,
 ) -> Result<(UserId, DeviceId, ServerRole), ApiError> {
-    let (uid, did) = peer
-        .0
-        .ok_or_else(|| ApiError(StoreError::Unauthorized("mTLS client certificate required".into())))?;
+    let (uid, did) = peer.0.ok_or_else(|| {
+        ApiError(StoreError::Unauthorized(
+            "mTLS client certificate required".into(),
+        ))
+    })?;
     let role = state.store.verify_active_device(&uid, &did)?;
     Ok((uid, did, role))
 }
@@ -160,10 +162,7 @@ async fn get_ca_pem(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
-async fn auth_oprf_eval(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, ApiError> {
+async fn auth_oprf_eval(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let req: OprfEvalRequest = decode_cbor(&body)?;
     let (eval, nonce) = state.store.oprf_blind_eval(&req.blinded_element)?;
     cbor_resp(&OprfEvalResponse {
@@ -172,10 +171,7 @@ async fn auth_oprf_eval(
     })
 }
 
-async fn auth_register(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, ApiError> {
+async fn auth_register(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let req: RegisterRequest = decode_cbor(&body)?;
     let (user_id, device_id, server_role, cert_pem, key_pem, merkle_root, leaf_idx) =
         state.store.register_user_with_binding(
@@ -215,10 +211,7 @@ async fn auth_sigchain_get(
     })
 }
 
-async fn auth_recover(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, ApiError> {
+async fn auth_recover(State(state): State<AppState>, body: Bytes) -> Result<Response, ApiError> {
     let req: CommitUserLinkRequest = decode_cbor(&body)?;
     let device_id = req
         .issue_cert_for_device
@@ -247,16 +240,13 @@ async fn user_sigchain_commit(
 ) -> Result<Response, ApiError> {
     let (uid, _did, _role) = require_auth(&state, &peer)?;
     let req: CommitUserLinkRequest = decode_cbor(&body)?;
-    let (merkle_root, leaf_idx, issued) =
-        state
-            .store
-            .commit_user_link(
-                &uid,
-                &req.user_id,
-                req.link,
-                req.issue_cert_for_device,
-                req.client_csr_pem.as_deref(),
-            )?;
+    let (merkle_root, leaf_idx, issued) = state.store.commit_user_link(
+        &uid,
+        &req.user_id,
+        req.link,
+        req.issue_cert_for_device,
+        req.client_csr_pem.as_deref(),
+    )?;
     let (issued_cert_pem, issued_key_pem) = match issued {
         Some((c, k)) => (Some(c), Some(k)),
         None => (None, None),
@@ -303,7 +293,9 @@ async fn admin_list_users(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let users = state.store.admin_list_users()?;
     cbor_resp(&users)
@@ -315,7 +307,9 @@ async fn admin_list_teams(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let teams = state.store.admin_list_teams()?;
     cbor_resp(&teams)
@@ -328,7 +322,9 @@ async fn admin_set_role(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let req: SetUserRoleRequest = decode_cbor(&body)?;
     state
@@ -344,7 +340,9 @@ async fn admin_delete_user(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let target = UserId::decode(&uid_str).map_err(StoreError::Crypto)?;
     state.store.admin_delete_user(&target)?;
@@ -358,7 +356,9 @@ async fn admin_delete_team(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let target = TeamId::decode(&tid_str).map_err(StoreError::Crypto)?;
     state.store.admin_delete_team(&target)?;
@@ -371,7 +371,9 @@ async fn admin_list_invites(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let invites: Vec<AdminInviteSummary> = state
         .store
@@ -396,7 +398,9 @@ async fn admin_create_invite(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     let req: CreateInviteRequest = decode_cbor(&body)?;
     if req.target_role == ServerRole::Owner {
@@ -432,7 +436,9 @@ async fn admin_disable_invite(
 ) -> Result<Response, ApiError> {
     let (_, _, role) = require_auth(&state, &peer)?;
     if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
     }
     state.store.admin_disable_invites(Some(&invite_id))?;
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -462,7 +468,8 @@ async fn team_sigchain_commit(
     let req: CommitTeamLinkRequest = decode_cbor(&body)?;
     let mut added_users = Vec::new();
     if let Ok(link_body) = req.link.decode_body() {
-        if let encollab_crypto::TeamLinkPayload::AddMember { target_user_id, .. } = link_body.payload
+        if let encollab_crypto::TeamLinkPayload::AddMember { target_user_id, .. } =
+            link_body.payload
         {
             added_users.push(target_user_id);
         }
@@ -658,7 +665,9 @@ async fn inbox_send(
 ) -> Result<Response, ApiError> {
     let _ = require_auth(&state, &peer)?;
     let req: InboxSendRequest = decode_cbor(&body)?;
-    let msg_id = state.store.inbox_send(&req.recipient_user_id, &req.sealed)?;
+    let msg_id = state
+        .store
+        .inbox_send(&req.recipient_user_id, &req.sealed)?;
     state.hub.notify_inbox(&req.recipient_user_id, msg_id);
     cbor_resp(&msg_id)
 }
@@ -739,7 +748,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
             if let Ok(frame) = from_cbor::<RealtimeClientFrame>(&data) {
                 match frame {
                     RealtimeClientFrame::SubscribeSpace { space_id } => {
-                        if state.store.check_space_access(&user_id, &space_id, false).is_ok() {
+                        if state
+                            .store
+                            .check_space_access(&user_id, &space_id, false)
+                            .is_ok()
+                        {
                             state.hub.subscribe_space(conn_id, space_id);
                         }
                     }

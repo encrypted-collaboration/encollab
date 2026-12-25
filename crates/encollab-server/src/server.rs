@@ -62,7 +62,10 @@ pub async fn spawn_server(
     let connections_accepted = Arc::new(AtomicU64::new(0));
     let connections_accepted_loop = connections_accepted.clone();
 
-    info!("encollab-server listening on https://{} (TLS 1.3 PQ-hybrid + mTLS)", local_addr);
+    info!(
+        "encollab-server listening on https://{} (TLS 1.3 PQ-hybrid + mTLS)",
+        local_addr
+    );
 
     tokio::spawn(async move {
         loop {

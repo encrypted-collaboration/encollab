@@ -74,11 +74,17 @@ impl<'de> Deserialize<'de> for Hash32 {
                 f.write_str("a 32-byte array or 64-char hex string")
             }
 
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            fn visit_str<E: serde::de::Error>(
+                self,
+                v: &str,
+            ) -> std::result::Result<Self::Value, E> {
                 Hash32::from_hex(v).map_err(E::custom)
             }
 
-            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+            fn visit_bytes<E: serde::de::Error>(
+                self,
+                v: &[u8],
+            ) -> std::result::Result<Self::Value, E> {
                 let arr: [u8; 32] = v
                     .try_into()
                     .map_err(|_| E::custom("expected 32 bytes for Hash32"))?;
@@ -205,9 +211,8 @@ macro_rules! define_bech32_id {
                         self,
                         v: &[u8],
                     ) -> std::result::Result<Self::Value, E> {
-                        let arr: [u8; 32] = v
-                            .try_into()
-                            .map_err(|_| E::custom("expected 32 bytes"))?;
+                        let arr: [u8; 32] =
+                            v.try_into().map_err(|_| E::custom("expected 32 bytes"))?;
                         Ok($name(arr))
                     }
 

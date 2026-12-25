@@ -14,7 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tracing::{debug,trace};
+use tracing::{debug, trace};
 
 use encollab_crypto::{DeviceId, ServerRole, TeamId, TeamRole, UserId};
 use encollab_proto::{
@@ -145,7 +145,10 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/spaces/{space_id}/workspace",
             get(api_get_workspace).post(api_update_workspace),
         )
-        .route("/api/teams/{team_id}/members/add", post(api_add_team_member))
+        .route(
+            "/api/teams/{team_id}/members/add",
+            post(api_add_team_member),
+        )
         .route(
             "/api/teams/{team_id}/members/role",
             post(api_change_team_member_role),
@@ -210,10 +213,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/spaces/{space_id}/issues",
             get(api_list_issues).post(api_create_issue),
         )
-        .route(
-            "/api/spaces/{space_id}/issues/bulk",
-            post(api_bulk_issues),
-        )
+        .route("/api/spaces/{space_id}/issues/bulk", post(api_bulk_issues))
         .route(
             "/api/spaces/{space_id}/issues/{issue_id}",
             get(api_get_issue_detail).delete(api_delete_issue),
@@ -372,15 +372,15 @@ pub async fn csp_middleware(req: Request, next: Next) -> Response {
             HeaderValue::from_static(STRICT_CSP),
         );
     }
-    trace!("{} completed in {} ms",resp.status(), now.elapsed().as_millis());
+    trace!(
+        "{} completed in {} ms",
+        resp.status(),
+        now.elapsed().as_millis()
+    );
     resp
 }
 
-async fn local_auth_middleware(
-    State(st): State<WebUiState>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn local_auth_middleware(State(st): State<WebUiState>, req: Request, next: Next) -> Response {
     if !st.require_auth {
         return next.run(req).await;
     }
@@ -388,7 +388,11 @@ async fn local_auth_middleware(
     let mut authorized = false;
 
     // 1. Check HttpOnly SameSite=Strict session cookie
-    if let Some(cookie_hdr) = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+    if let Some(cookie_hdr) = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+    {
         for part in cookie_hdr.split(';') {
             if let Some(val) = part.trim().strip_prefix("encollab_session=") {
                 if val.as_bytes().ct_eq(expected.as_bytes()).into() {
@@ -743,7 +747,10 @@ async fn api_call_signal(
     let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Some(rt) = st.get_realtime() {
         let _ = rt.join_ephemeral_room(&st.engine, tid, &body.room).await;
-        let payload = format!("::webrtc::{}", serde_json::to_string(&body.signal).unwrap_or_default());
+        let payload = format!(
+            "::webrtc::{}",
+            serde_json::to_string(&body.signal).unwrap_or_default()
+        );
         rt.send_ephemeral_message(&st.engine, tid, &body.room, &payload)
             .await
             .map_err(internal_err)?;
@@ -759,9 +766,7 @@ struct TeamListItem {
     name: Option<String>,
 }
 
-fn team_list_from_cache(
-    engine: &ClientEngine,
-) -> Result<Vec<TeamListItem>, (StatusCode, String)> {
+fn team_list_from_cache(engine: &ClientEngine) -> Result<Vec<TeamListItem>, (StatusCode, String)> {
     let memberships = engine.cached_my_teams().map_err(internal_err)?;
     let mut out = Vec::new();
     for m in memberships {
@@ -806,13 +811,7 @@ fn spawn_teams_refresh(st: WebUiState) {
                         rt.subscribe_space(space);
                     }
                     let cursor = st.engine.db.get_sync_cursor(&space).unwrap_or(0);
-                    let has_ws = st
-                        .engine
-                        .db
-                        .get_workspace(&space)
-                        .ok()
-                        .flatten()
-                        .is_some();
+                    let has_ws = st.engine.db.get_workspace(&space).ok().flatten().is_some();
                     if cursor == 0 || !has_ws {
                         if let Err(e) = st.engine.sync_space(space).await {
                             tracing::warn!("auto-sync failed for team {}: {}", m.team_id, e);
@@ -873,8 +872,7 @@ async fn api_create_team(
     if let Some(rt) = st.get_realtime() {
         rt.watch_team(&st.engine, tid).await;
     }
-    st.engine
-        .notify_ui("membership_changed", &tid.encode());
+    st.engine.notify_ui("membership_changed", &tid.encode());
     Ok(Json(serde_json::json!({ "team_id": tid.encode() })))
 }
 
@@ -1002,7 +1000,8 @@ async fn api_add_team_member(
     Json(body): Json<AddMemberBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let uid = UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid =
+        UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     st.engine
         .add_team_member(&tid, uid, body.role)
         .await
@@ -1021,7 +1020,8 @@ async fn api_remove_team_member(
     Json(body): Json<RemoveMemberBody>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let uid = UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid =
+        UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let new_epoch = st
         .engine
         .remove_team_member(&tid, uid)
@@ -1036,7 +1036,8 @@ async fn api_change_team_member_role(
     Json(body): Json<AddMemberBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let uid = UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid =
+        UserId::decode(&body.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     st.engine
         .change_team_member_role(&tid, uid, body.role)
         .await
@@ -1082,7 +1083,8 @@ fn pending_contact_target(
     st: &WebUiState,
     target_user_id: &str,
 ) -> Result<UserId, (StatusCode, String)> {
-    let uid = UserId::decode(target_user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let uid =
+        UserId::decode(target_user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if uid == st.engine.user_id() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -1155,9 +1157,7 @@ async fn api_send_contact_request(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn api_pull_inbox(
-    State(st): State<WebUiState>,
-) -> Result<Json<usize>, (StatusCode, String)> {
+async fn api_pull_inbox(State(st): State<WebUiState>) -> Result<Json<usize>, (StatusCode, String)> {
     let msgs = st.engine.pull_inbox().await.map_err(internal_err)?;
     Ok(Json(msgs.len()))
 }
@@ -1356,7 +1356,13 @@ async fn api_react_message(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
     st.engine
-        .react_chat_message(space, &body.channel_id, &message_id, &body.emoji, body.added)
+        .react_chat_message(
+            space,
+            &body.channel_id,
+            &message_id,
+            &body.emoji,
+            body.added,
+        )
         .await
         .map_err(internal_err)?;
     Ok(StatusCode::NO_CONTENT)
@@ -1495,7 +1501,11 @@ async fn api_bulk_issues(
         match &body.op {
             BulkIssueAction::SetStatus { status } => {
                 st.engine
-                    .update_issue_field_in_space(space, iid, IssueScalarField::Status(status.clone()))
+                    .update_issue_field_in_space(
+                        space,
+                        iid,
+                        IssueScalarField::Status(status.clone()),
+                    )
                     .await
                     .map_err(internal_err)?;
             }
@@ -1560,7 +1570,12 @@ async fn api_get_issue_detail(
     Path((space_str, issue_id)): Path<(String, String)>,
 ) -> Result<Json<IssueDetailResp>, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    let issue = match st.engine.db.get_issue(&space, &issue_id).map_err(internal_err)? {
+    let issue = match st
+        .engine
+        .db
+        .get_issue(&space, &issue_id)
+        .map_err(internal_err)?
+    {
         Some(v) => v,
         None => st
             .engine
@@ -1651,7 +1666,9 @@ async fn api_create_issue(
         )
         .await
         .map_err(internal_err)?;
-    Ok(Json(serde_json::json!({ "issue_id": id, "issue_key": key })))
+    Ok(Json(
+        serde_json::json!({ "issue_id": id, "issue_key": key }),
+    ))
 }
 
 async fn api_update_issue_field(
@@ -1743,14 +1760,23 @@ async fn api_add_issue_link(
     let (rel, target) = match body.relation.as_str() {
         "child_of" => {
             if body.target_kind != "issue" {
-                return Err((StatusCode::BAD_REQUEST, "child_of only applies to issues".into()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "child_of only applies to issues".into(),
+                ));
             }
             let target_issue = st
                 .engine
                 .db
                 .get_issue(&space, &body.target_id)
                 .map_err(internal_err)?
-                .or_else(|| st.engine.db.get_issue_by_key(&space, &body.target_id).ok().flatten())
+                .or_else(|| {
+                    st.engine
+                        .db
+                        .get_issue_by_key(&space, &body.target_id)
+                        .ok()
+                        .flatten()
+                })
                 .ok_or_else(|| (StatusCode::NOT_FOUND, "target issue not found".into()))?;
             source_id = target_issue.issue_id;
             (
@@ -1760,14 +1786,23 @@ async fn api_add_issue_link(
         }
         "blocked_by" => {
             if body.target_kind != "issue" {
-                return Err((StatusCode::BAD_REQUEST, "blocked_by only applies to issues".into()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "blocked_by only applies to issues".into(),
+                ));
             }
             let target_issue = st
                 .engine
                 .db
                 .get_issue(&space, &body.target_id)
                 .map_err(internal_err)?
-                .or_else(|| st.engine.db.get_issue_by_key(&space, &body.target_id).ok().flatten())
+                .or_else(|| {
+                    st.engine
+                        .db
+                        .get_issue_by_key(&space, &body.target_id)
+                        .ok()
+                        .flatten()
+                })
                 .ok_or_else(|| (StatusCode::NOT_FOUND, "target issue not found".into()))?;
             source_id = target_issue.issue_id;
             (
@@ -1788,7 +1823,13 @@ async fn api_add_issue_link(
                         .db
                         .get_issue(&space, &body.target_id)
                         .map_err(internal_err)?
-                        .or_else(|| st.engine.db.get_issue_by_key(&space, &body.target_id).ok().flatten())
+                        .or_else(|| {
+                            st.engine
+                                .db
+                                .get_issue_by_key(&space, &body.target_id)
+                                .ok()
+                                .flatten()
+                        })
                         .ok_or_else(|| (StatusCode::NOT_FOUND, "target issue not found".into()))?;
                     IssueLinkTarget::Issue {
                         issue_id: target_issue.issue_id,
@@ -2036,7 +2077,9 @@ async fn api_get_live_doc(
             }
         }
     };
-    Ok(Json(serde_json::json!({ "path": q.path, "content": content })))
+    Ok(Json(
+        serde_json::json!({ "path": q.path, "content": content }),
+    ))
 }
 
 async fn api_create_live_doc(
@@ -2238,7 +2281,9 @@ async fn api_git_commits(
     if paged {
         Ok(Json(serde_json::to_value(page).map_err(internal_err)?))
     } else {
-        Ok(Json(serde_json::to_value(page.commits).map_err(internal_err)?))
+        Ok(Json(
+            serde_json::to_value(page.commits).map_err(internal_err)?,
+        ))
     }
 }
 
@@ -2355,7 +2400,9 @@ async fn api_create_pr(
         )
         .await
         .map_err(internal_err)?;
-    Ok(Json(serde_json::json!({ "pr_id": pr_id, "pr_key": pr_key })))
+    Ok(Json(
+        serde_json::json!({ "pr_id": pr_id, "pr_key": pr_key }),
+    ))
 }
 
 #[derive(Serialize)]

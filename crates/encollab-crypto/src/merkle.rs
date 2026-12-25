@@ -90,7 +90,9 @@ impl MerkleLog {
     pub fn root_at(&self, tree_size: u64) -> Result<MerkleRoot> {
         let n = tree_size as usize;
         if n > self.leaves.len() {
-            return Err(CryptoError::Merkle("requested tree_size exceeds log".into()));
+            return Err(CryptoError::Merkle(
+                "requested tree_size exceeds log".into(),
+            ));
         }
         Ok(MerkleRoot {
             tree_size,
@@ -127,13 +129,7 @@ impl MerkleLog {
         })
     }
 
-    fn build_inclusion_path(
-        &self,
-        index: usize,
-        start: usize,
-        end: usize,
-        path: &mut Vec<Hash32>,
-    ) {
+    fn build_inclusion_path(&self, index: usize, start: usize, end: usize, path: &mut Vec<Hash32>) {
         let len = end - start;
         if len <= 1 {
             return;
@@ -152,7 +148,9 @@ impl MerkleLog {
         let m = first_size as usize;
         let n = second_size as usize;
         if m == 0 || m > n || n > self.leaves.len() {
-            return Err(CryptoError::Merkle("invalid consistency proof range".into()));
+            return Err(CryptoError::Merkle(
+                "invalid consistency proof range".into(),
+            ));
         }
         let mut hashes = Vec::new();
         if m < n {

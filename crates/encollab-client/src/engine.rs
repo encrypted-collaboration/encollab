@@ -18,18 +18,19 @@ use encollab_crypto::{
     UserSigChainBody, VerifiedTeamState, VerifiedUserState, DEVICE_PROVISION_COUNTERSIG_DOMAIN,
 };
 use encollab_proto::{
-    extract_closing_issue_keys, extract_issue_keys, AdminInviteSummary, AdminTeamSummary,
-    AdminUserSummary, AllocateIssueSeqRequest, AllocateIssueSeqResponse, AppendEventsRequest,
-    AppendEventsResponse, CalendarInviteDetails, CommitTeamLinkRequest, CommitTeamLinkResponse,
-    CommitUserLinkRequest, CommitUserLinkResponse, CreateInviteRequest, CreateInviteResponse,
-    CreateTeamRequest, CreateTeamResponse, EncryptedPackRef, EventPayload, FetchEventsRequest,
-    FetchEventsResponse, FileChunkRef, GitCasRefRequest, GitCasRefResponse, GitRefPlaintextState,
-    HlcTimestamp, InboxMessage, InboxSendRequest, IssueLinkRelation, IssueLinkTarget,
-    IssueScalarField, MerkleProofResponse, OprfEvalRequest, OprfEvalResponse, PrReviewVerdict,
-    PrState, RegisterRequest, RegisterResponse, RsvpStatus, SealedContactRequestBody,
-    SetUserRoleRequest, SignedEncryptedEvent, SignedGitRefHead, SnapshotRecord, SpaceId,
-    TeamSigChainResponse, UploadSnapshotRequest, UserSigChainResponse, UserTeamMembership,
-    git_ref_sig_input, hlc_too_far_ahead, snapshot_sig_input, GIT_REF_DOMAIN, SNAPSHOT_DOMAIN,
+    extract_closing_issue_keys, extract_issue_keys, git_ref_sig_input, hlc_too_far_ahead,
+    snapshot_sig_input, AdminInviteSummary, AdminTeamSummary, AdminUserSummary,
+    AllocateIssueSeqRequest, AllocateIssueSeqResponse, AppendEventsRequest, AppendEventsResponse,
+    CalendarInviteDetails, CommitTeamLinkRequest, CommitTeamLinkResponse, CommitUserLinkRequest,
+    CommitUserLinkResponse, CreateInviteRequest, CreateInviteResponse, CreateTeamRequest,
+    CreateTeamResponse, EncryptedPackRef, EventPayload, FetchEventsRequest, FetchEventsResponse,
+    FileChunkRef, GitCasRefRequest, GitCasRefResponse, GitRefPlaintextState, HlcTimestamp,
+    InboxMessage, InboxSendRequest, IssueLinkRelation, IssueLinkTarget, IssueScalarField,
+    MerkleProofResponse, OprfEvalRequest, OprfEvalResponse, PrReviewVerdict, PrState,
+    RegisterRequest, RegisterResponse, RsvpStatus, SealedContactRequestBody, SetUserRoleRequest,
+    SignedEncryptedEvent, SignedGitRefHead, SnapshotRecord, SpaceId, TeamSigChainResponse,
+    UploadSnapshotRequest, UserSigChainResponse, UserTeamMembership, GIT_REF_DOMAIN,
+    SNAPSHOT_DOMAIN,
 };
 
 use crate::keystore::KeystorePlaintext;
@@ -218,11 +219,10 @@ impl ClientEngine {
         // Step 2: Unblind & bind proof tag to (challenge_nonce, link1_hash, device_id[, tls_leaf_hash])
         let (reg_client, pinned_leaf_pem, proof_tag, tls_cert_bound) = match cap_slot {
             Some(slot) => {
-                let leaf_der = slot
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("failed to capture server TLS certificate"))?;
+                let leaf_der =
+                    slot.lock().unwrap().clone().ok_or_else(|| {
+                        anyhow::anyhow!("failed to capture server TLS certificate")
+                    })?;
                 let leaf_hash = *blake3::hash(&leaf_der).as_bytes();
                 let leaf_pem = encollab_crypto::tls::cert_der_to_pem(&leaf_der);
                 let tag = oprf_state.finalize_proof_bound(
@@ -329,7 +329,9 @@ impl ClientEngine {
                 },
             )
             .await?;
-        engine.verify_merkle_consistency(&commit2.merkle_root).await?;
+        engine
+            .verify_merkle_consistency(&commit2.merkle_root)
+            .await?;
 
         // Record own contact entry so display name resolves locally
         engine
@@ -479,7 +481,10 @@ impl ClientEngine {
     // Merkle Transparency Log Consistency Verification (Anti-Rollback)
     // ========================================================================
 
-    pub async fn verify_merkle_consistency(&self, observed_root: &MerkleRoot) -> anyhow::Result<()> {
+    pub async fn verify_merkle_consistency(
+        &self,
+        observed_root: &MerkleRoot,
+    ) -> anyhow::Result<()> {
         let pinned = self.ks.read().unwrap().pinned_merkle_root.clone();
         if let Some(prev) = pinned {
             if observed_root.tree_size < prev.tree_size {
@@ -490,7 +495,8 @@ impl ClientEngine {
                 let _ = self.db.record_security_alert("merkle", &msg);
                 anyhow::bail!(msg);
             }
-            if observed_root.tree_size == prev.tree_size && observed_root.root_hash != prev.root_hash
+            if observed_root.tree_size == prev.tree_size
+                && observed_root.root_hash != prev.root_hash
             {
                 let msg = "SERVER EQUIVOCATION DETECTED: merkle root changed at same tree_size";
                 let _ = self.db.record_security_alert("merkle", msg);
@@ -512,7 +518,8 @@ impl ClientEngine {
                 if proof_resp.root.tree_size != observed_root.tree_size
                     || proof_resp.root.root_hash != observed_root.root_hash
                 {
-                    let msg = "MERKLE ROOT MISMATCH: consistency proof root does not equal observed root";
+                    let msg =
+                        "MERKLE ROOT MISMATCH: consistency proof root does not equal observed root";
                     let _ = self.db.record_security_alert("merkle", msg);
                     anyhow::bail!(msg);
                 }
@@ -553,7 +560,9 @@ impl ClientEngine {
         head_seq: u64,
         head_hash: &Hash32,
     ) -> anyhow::Result<()> {
-        if let Some((pinned_seq, pinned_hash)) = self.db.get_sigchain_head(entity_kind, entity_id)? {
+        if let Some((pinned_seq, pinned_hash)) =
+            self.db.get_sigchain_head(entity_kind, entity_id)?
+        {
             if head_seq < pinned_seq {
                 let msg = format!(
                     "SIGCHAIN ROLLBACK: {entity_kind} {entity_id} shrank from seq {pinned_seq} to {head_seq}"
@@ -609,7 +618,8 @@ impl ClientEngine {
         let new_dev = DeviceKeypair::generate()?;
         let new_dev_id = new_dev.device_id();
         let next_seq = state.head_seq + 1;
-        let (client_csr_pem, new_client_key_pem) = encollab_crypto::tls::generate_client_mtls_csr()?;
+        let (client_csr_pem, new_client_key_pem) =
+            encollab_crypto::tls::generate_client_mtls_csr()?;
 
         // New device countersigns (user_id, seq, prev_hash, new_device_id)
         let mut cs_msg = Vec::new();
@@ -741,11 +751,10 @@ impl ClientEngine {
             .await?;
         let pinned_leaf_pem = match cap_slot {
             Some(slot) => {
-                let leaf_der = slot
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("failed to capture server TLS certificate"))?;
+                let leaf_der =
+                    slot.lock().unwrap().clone().ok_or_else(|| {
+                        anyhow::anyhow!("failed to capture server TLS certificate")
+                    })?;
                 Some(encollab_crypto::tls::cert_der_to_pem(&leaf_der))
             }
             None => None,
@@ -917,11 +926,10 @@ impl ClientEngine {
         }
         let pinned_leaf_pem = match cap_slot {
             Some(slot) => {
-                let leaf_der = slot
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or_else(|| anyhow::anyhow!("failed to capture server TLS certificate"))?;
+                let leaf_der =
+                    slot.lock().unwrap().clone().ok_or_else(|| {
+                        anyhow::anyhow!("failed to capture server TLS certificate")
+                    })?;
                 Some(encollab_crypto::tls::cert_der_to_pem(&leaf_der))
             }
             None => None,
@@ -998,8 +1006,12 @@ impl ClientEngine {
             .current_puk()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("missing current PUK"))?;
-        let puk_box =
-            wrap_puk_for_device(&self.user_id(), new_dev_id, &req.new_device.kem, &current_puk)?;
+        let puk_box = wrap_puk_for_device(
+            &self.user_id(),
+            new_dev_id,
+            &req.new_device.kem,
+            &current_puk,
+        )?;
 
         let link = SignedUserLink::sign_next(
             UserSigChainBody {
@@ -1106,10 +1118,7 @@ impl ClientEngine {
             server_role: payload.server_role,
             server_url: server_url.to_string(),
             server_ca_pem,
-            server_cert_pem: pending
-                .server_cert_pem
-                .clone()
-                .or(payload.server_cert_pem),
+            server_cert_pem: pending.server_cert_pem.clone().or(payload.server_cert_pem),
             client_cert_pem: payload.client_cert_pem,
             client_key_pem: if pending.client_key_pem.is_empty() {
                 payload.client_key_pem
@@ -1231,7 +1240,10 @@ impl ClientEngine {
     // User & Team SigChain Resolution + Team Management
     // ========================================================================
 
-    pub async fn fetch_and_verify_user(&self, user_id: &UserId) -> anyhow::Result<VerifiedUserState> {
+    pub async fn fetch_and_verify_user(
+        &self,
+        user_id: &UserId,
+    ) -> anyhow::Result<VerifiedUserState> {
         let resp: UserSigChainResponse = self
             .transport
             .get_cbor(&format!("/v1/user/{}/sigchain", user_id.encode()))
@@ -1251,7 +1263,10 @@ impl ClientEngine {
             verified.head_seq,
             &verified.head_hash,
         )?;
-        self.user_cache.write().unwrap().insert(*user_id, verified.clone());
+        self.user_cache
+            .write()
+            .unwrap()
+            .insert(*user_id, verified.clone());
         Ok(verified)
     }
 
@@ -1279,7 +1294,13 @@ impl ClientEngine {
     fn store_my_teams(&self, teams: &[UserTeamMembership]) -> anyhow::Result<()> {
         let rows: Vec<(String, String, u32)> = teams
             .iter()
-            .map(|m| (m.team_id.encode(), team_role_str(m.role).to_string(), m.current_epoch))
+            .map(|m| {
+                (
+                    m.team_id.encode(),
+                    team_role_str(m.role).to_string(),
+                    m.current_epoch,
+                )
+            })
             .collect();
         self.db.replace_team_memberships(&rows)?;
         Ok(())
@@ -1342,7 +1363,9 @@ impl ClientEngine {
                     engine.notify_ui("event", &space_id.as_str_id());
                 }
                 Ok(_) => {}
-                Err(e) => tracing::warn!("background sync failed for {}: {}", space_id.as_str_id(), e),
+                Err(e) => {
+                    tracing::warn!("background sync failed for {}: {}", space_id.as_str_id(), e)
+                }
             }
         });
     }
@@ -1444,7 +1467,12 @@ impl ClientEngine {
         // Fetch & verify all user sigchains referenced as link authors
         for link in &resp.links {
             let body = link.decode_body()?;
-            if !self.user_cache.read().unwrap().contains_key(&body.author_user_id) {
+            if !self
+                .user_cache
+                .read()
+                .unwrap()
+                .contains_key(&body.author_user_id)
+            {
                 self.fetch_and_verify_user(&body.author_user_id).await?;
             }
         }
@@ -1620,7 +1648,9 @@ impl ClientEngine {
 
         let (rotated_ptk_gen, key_boxes, wrapped_prev_ptk) = if demoting {
             let prev_gen = team_state.current_ptk_gen;
-            let prev_ptk = ring.get(&prev_gen).ok_or_else(|| anyhow::anyhow!("missing PTK"))?;
+            let prev_ptk = ring
+                .get(&prev_gen)
+                .ok_or_else(|| anyhow::anyhow!("missing PTK"))?;
             let new_gen = prev_gen + 1;
             let new_ptk = SymKey::random();
             let mut boxes = Vec::new();
@@ -1840,7 +1870,10 @@ impl ClientEngine {
 
     /// Fetch, cryptographically verify (author User SigChain + Team write role + PQ-hybrid signature
     /// + blob hash), decrypt, and restore the latest snapshot for `space_id`.
-    pub async fn restore_from_latest_snapshot(&self, space_id: SpaceId) -> anyhow::Result<Option<u64>> {
+    pub async fn restore_from_latest_snapshot(
+        &self,
+        space_id: SpaceId,
+    ) -> anyhow::Result<Option<u64>> {
         if let SpaceId::Team(tid) = space_id {
             self.refresh_team(&tid).await?;
         }
@@ -1908,7 +1941,12 @@ impl ClientEngine {
         let env: EncryptedEnvelope = from_cbor(&env_bytes)?;
         let root_key = self.get_space_key_for_epoch(space_id, rec.epoch).await?;
         let snap_key = root_key.derive_subkey("encollab-v1-snapshot");
-        let aad = format!("snapshot:{}:{}:{}", space_id.as_str_id(), rec.epoch, rec.up_to_seq);
+        let aad = format!(
+            "snapshot:{}:{}:{}",
+            space_id.as_str_id(),
+            rec.epoch,
+            rec.up_to_seq
+        );
         let _pt = aead_decrypt(&snap_key, aad.as_bytes(), &env)?;
         // Snapshots are a cache only. Authoritative state comes from replaying signed events.
         Ok(None)
@@ -2047,8 +2085,9 @@ impl ClientEngine {
                     .cloned()
             };
         }
-        let author_sign_pk = author_sign_pk
-            .ok_or_else(|| anyhow::anyhow!("author device {} not active in user sigchain", author_did))?;
+        let author_sign_pk = author_sign_pk.ok_or_else(|| {
+            anyhow::anyhow!("author device {} not active in user sigchain", author_did)
+        })?;
 
         // Live delivery can apply an event before sync_space re-fetches it.
         // Replaying the same hash is a duplicate, not an author-counter regression.
@@ -2107,9 +2146,7 @@ impl ClientEngine {
         }
 
         if ev.header.author_seq > 0 {
-            let last = self
-                .db
-                .get_author_seq(&space_id, &author_did.encode())?;
+            let last = self.db.get_author_seq(&space_id, &author_did.encode())?;
             if ev.header.author_seq <= last {
                 anyhow::bail!(
                     "author counter regression for device {} ({} <= {})",
@@ -2449,7 +2486,8 @@ impl ClientEngine {
         ptk: &SymKey,
         plaintext_body: &str,
     ) -> anyhow::Result<(Hash32, EncryptedEnvelope, encollab_crypto::HybridSignature)> {
-        let room_key = ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
+        let room_key =
+            ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
         let room_hash = Hash32::hash_domain("encollab-v1-room-hash", room_key.as_bytes());
         let aad = format!("eph:{}:{}:{}", team_id, room_hash, epoch);
         let env = aead_encrypt(&room_key, aad.as_bytes(), plaintext_body.as_bytes())?;
@@ -2493,7 +2531,11 @@ impl ClientEngine {
         Ok(())
     }
 
-    pub fn list_ephemeral_in_ram(&self, team_id: TeamId, room_name: &str) -> Vec<EphemeralMessageView> {
+    pub fn list_ephemeral_in_ram(
+        &self,
+        team_id: TeamId,
+        room_name: &str,
+    ) -> Vec<EphemeralMessageView> {
         self.ephemeral_buf
             .lock()
             .unwrap()
@@ -2553,10 +2595,7 @@ impl ClientEngine {
             SpaceId::Team(team_id) => {
                 let seq_resp: AllocateIssueSeqResponse = self
                     .transport
-                    .post_cbor(
-                        "/v1/sync/issue_seq",
-                        &AllocateIssueSeqRequest { team_id },
-                    )
+                    .post_cbor("/v1/sync/issue_seq", &AllocateIssueSeqRequest { team_id })
                     .await?;
                 let pfx = self
                     .db
@@ -3008,7 +3047,11 @@ impl ClientEngine {
                 "reminder_minutes": due.reminder_minutes,
                 "is_ephemeral": true,
             });
-            self.notify_ui_payload("calendar_reminder", &due.space_id, Some(payload.to_string()));
+            self.notify_ui_payload(
+                "calendar_reminder",
+                &due.space_id,
+                Some(payload.to_string()),
+            );
             fired += 1;
         }
         Ok(fired)
@@ -3294,11 +3337,7 @@ impl ClientEngine {
         let fek_bytes = match aead_decrypt(&file_wrap_key, fek_aad.as_bytes(), &wrapped_fek) {
             Ok(b) => b,
             Err(_) => {
-                let orig_path = rec
-                    .path
-                    .split(".conflict-")
-                    .next()
-                    .unwrap_or(&rec.path);
+                let orig_path = rec.path.split(".conflict-").next().unwrap_or(&rec.path);
                 let orig_aad = format!(
                     "fek:{}:{}:{}",
                     space_id.as_str_id(),
@@ -3329,12 +3368,7 @@ impl ClientEngine {
             if actual != ch.blob_hash {
                 anyhow::bail!("blob integrity mismatch for chunk {idx}");
             }
-            let chunk_aad = format!(
-                "chunk:{}:{}:{}",
-                space_id.as_str_id(),
-                rec.version_id,
-                idx
-            );
+            let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), rec.version_id, idx);
             let pt = aead_decrypt(
                 &fek,
                 chunk_aad.as_bytes(),
@@ -3564,12 +3598,10 @@ impl ClientEngine {
             pack_key.as_bytes(),
         )?;
 
-        let repo_id_hash = Hash32(
-            *blake3::keyed_hash(git_name_key.as_bytes(), repo_name.as_bytes()).as_bytes(),
-        );
-        let ref_name_hash = Hash32(
-            *blake3::keyed_hash(git_name_key.as_bytes(), ref_name.as_bytes()).as_bytes(),
-        );
+        let repo_id_hash =
+            Hash32(*blake3::keyed_hash(git_name_key.as_bytes(), repo_name.as_bytes()).as_bytes());
+        let ref_name_hash =
+            Hash32(*blake3::keyed_hash(git_name_key.as_bytes(), ref_name.as_bytes()).as_bytes());
 
         // Preserve prior packs for this ref so clones receive full object history
         let mut pack_blobs = self
