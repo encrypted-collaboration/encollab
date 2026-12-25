@@ -43,7 +43,7 @@ aside {
 .brand h3 { margin: 0; font-size: 16px; letter-spacing: -0.02em; }
 .brand-ver { font-size: 11px; }
 .hidden { display: none !important; }
-.hidden-inline { display: none; margin-left: 4px; }
+.hidden-inline { display: none !important; margin-left: 4px; }
 .u-hidden-block { display: none; }
 .u-row-between { display: flex; justify-content: space-between; }
 .u-mt-14 { margin-top: 14px; }

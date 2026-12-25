@@ -214,6 +214,16 @@ user-controlled channel, not by scraping this field.
         "group": "Teams, contacts, and sync",
         "doc": "Body `{ target_user_id, display_name }`. `204`.",
     },
+    "/api/contacts/ignore": {
+        "methods": ["POST"],
+        "group": "Teams, contacts, and sync",
+        "doc": "Body `{ target_user_id }`. Dismisses a pending incoming contact request without accepting it. `204`.",
+    },
+    "/api/contacts/delete": {
+        "methods": ["POST"],
+        "group": "Teams, contacts, and sync",
+        "doc": "Body `{ target_user_id }`. Removes a pending contact request. `204`.",
+    },
     "/api/inbox/pull": {
         "methods": ["POST"],
         "group": "Teams, contacts, and sync",

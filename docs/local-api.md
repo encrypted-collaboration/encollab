@@ -81,6 +81,8 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/contacts` |
 | `POST` | `/api/contacts/request` |
 | `POST` | `/api/contacts/accept` |
+| `POST` | `/api/contacts/ignore` |
+| `POST` | `/api/contacts/delete` |
 | `POST` | `/api/inbox/pull` |
 | `GET` | `/api/alerts` |
 | `POST` | `/api/sync/{space_id}` |
@@ -278,6 +280,14 @@ Body `{ target_user_id, note }`. `204`.
 #### `POST` `/api/contacts/accept`
 
 Body `{ target_user_id, display_name }`. `204`.
+
+#### `POST` `/api/contacts/ignore`
+
+Body `{ target_user_id }`. Dismisses a pending incoming contact request without accepting it. `204`.
+
+#### `POST` `/api/contacts/delete`
+
+Body `{ target_user_id }`. Removes a pending contact request. `204`.
 
 #### `POST` `/api/inbox/pull`
 

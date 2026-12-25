@@ -384,11 +384,15 @@ async function ensureOsNotificationPermission() {
   }
 }
 
-function showOsNotification(title, body, tag) {
+function showOsNotification(title, body, tag, onClick) {
   if (!osNotificationsEnabled() || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   try {
     const n = new Notification(title, { body, tag, silent: false });
-    n.onclick = () => { window.focus(); n.close(); };
+    n.onclick = () => {
+      window.focus();
+      n.close();
+      if (typeof onClick === 'function') onClick();
+    };
   } catch (_) {}
 }
 
@@ -1001,7 +1005,7 @@ function connectLocalWs() {
             showOsNotification('Added to team', added.name || added.team_id, `team:${added.team_id}`);
           }
         } else if (msg.kind === 'inbox') {
-          showOsNotification('New sealed message', 'A contact request or sealed note arrived.', 'inbox');
+          handleIncomingInboxNotification();
         }
       } else if (msg.kind === 'event' && state.teams.some(t => !t.name && t.team_id === msg.space_id)) {
         await refreshSpaces();
@@ -1076,19 +1080,28 @@ function handleCalendarReminder(spaceId, data) {
   toast(body);
 }
 
+function setNotifCount(el, count) {
+  if (!el) return;
+  el.textContent = count > 99 ? '99+' : String(count);
+  el.classList.toggle('hidden-inline', count <= 0);
+}
+
+function pendingContactRequests() {
+  if (!state.me) return [];
+  return (state.contacts || []).filter(c => !c.accepted && c.user_id !== state.me.user_id);
+}
+
+function updateContactsNavBadge() {
+  setNotifCount(document.getElementById('contactsNavBadge'), pendingContactRequests().length);
+}
+
 function updateChatNotifBadges(pulse = false) {
   const unread = state.chatNotifications.filter(n => n.unread).length;
   const btn = document.getElementById('chatNotifBtn');
   const cnt = document.getElementById('chatNotifCount');
   const navB = document.getElementById('chatNavBadge');
-  if (cnt) {
-    cnt.textContent = unread > 99 ? '99+' : String(unread);
-    cnt.style.display = unread > 0 ? 'inline-flex' : 'none';
-  }
-  if (navB) {
-    navB.textContent = unread > 99 ? '99+' : String(unread);
-    navB.style.display = unread > 0 ? 'inline-flex' : 'none';
-  }
+  setNotifCount(cnt, unread);
+  setNotifCount(navB, unread);
   if (btn) {
     btn.classList.toggle('has-unread', unread > 0);
     if (pulse) {
@@ -1099,6 +1112,53 @@ function updateChatNotifBadges(pulse = false) {
   }
   const pop = document.getElementById('chatNotifPopover');
   if (pop && !pop.classList.contains('hidden')) renderChatNotifPopover();
+}
+
+async function openContactsPage() {
+  if (!(await flushPendingDocSave())) return;
+  const popup = document.getElementById('chatNotifPopup');
+  if (popup) popup.classList.add('hidden');
+  popHideNotifs();
+  state.tab = 'contacts';
+  closeNav();
+  await render();
+}
+
+function handleIncomingInboxNotification() {
+  updateContactsNavBadge();
+  const pending = pendingContactRequests();
+  const latest = pending.slice().sort((a, b) => (b.updated_at_ms || 0) - (a.updated_at_ms || 0))[0];
+  const title = pending.length ? 'New contact request' : 'New sealed message';
+  const body = latest
+    ? `${latest.display_name} sent a contact request.`
+    : 'A contact request or sealed note arrived.';
+  showOsNotification(title, body, 'inbox', () => { openContactsPage(); });
+  showInboxNotifPopup(title, body);
+}
+
+function showInboxNotifPopup(title, body) {
+  const el = document.getElementById('chatNotifPopup');
+  if (!el) return;
+  el.innerHTML = `
+    <div class="row u-row-between u-mb-4">
+      <div class="row u-minw-0">
+        <span>🔔</span>
+        <b class="u-ellipsis">${esc(title)}</b>
+      </div>
+      <button class="sm u-pad-xs" data-ui-click="[&quot;uiHideChatPopup&quot;]" data-ui-stop="1">×</button>
+    </div>
+    <div class="muted u-fs-11-5">Contacts &amp; Teams</div>
+    <div class="u-fs-12-5 u-ellipsis">${esc(body)}</div>`;
+  el.onclick = (ev) => {
+    if (ev.target.closest('[data-ui-stop]')) return;
+    el.classList.add('hidden');
+    openContactsPage();
+  };
+  el.classList.remove('hidden');
+  clearTimeout(window._chatNotifPopupTimer);
+  window._chatNotifPopupTimer = setTimeout(() => {
+    if (el) el.classList.add('hidden');
+  }, 7000);
 }
 
 function showChatNotifPopup(notif) {
@@ -1372,6 +1432,8 @@ async function init() {
     `<button class="sm u-mt-6" title="Copy UserID" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(state.me.user_id)}&quot;,&quot;Copied UserID&quot;]">Copy ID</button>`;
   if (state.me.server_role === 'owner') document.getElementById('adminNav').classList.remove('hidden');
   await refreshSpaces();
+  updateChatNotifBadges(false);
+  updateContactsNavBadge();
   loadIssuePrefs();
   await refreshAllRefs();
   connectLocalWs();
@@ -1383,6 +1445,7 @@ async function init() {
 async function refreshSpaces() {
   state.teams = await api('/api/teams');
   state.contacts = await api('/api/contacts');
+  updateContactsNavBadge();
   const sel = document.getElementById('spaceSelect');
   sel.innerHTML =
     `<option value="${esc(state.me.user_id)}">Personal (#/me)</option>` +
@@ -4606,7 +4669,7 @@ async function renderContacts(el) {
             <td class="mono">${esc(c.user_id)}</td>
             <td><span class="pill ${c.accepted ? 'ok' : 'warn'}">${c.accepted ? 'accepted' : 'pending'}</span></td>
             <td>${esc(c.note)}</td>
-            <td>${(!c.accepted && c.user_id !== state.me.user_id) ? `<button class="sm primary" data-ui-click="[&quot;acceptContactReqById&quot;,&quot;${esc(c.user_id)}&quot;]">Accept</button>` : '—'}</td>
+            <td>${(!c.accepted && c.user_id !== state.me.user_id) ? `<div class="row-wrap"><button class="sm primary" data-ui-click="[&quot;acceptContactReqById&quot;,&quot;${esc(c.user_id)}&quot;]">Accept</button><button class="sm" data-ui-click="[&quot;ignoreContactReqById&quot;,&quot;${esc(c.user_id)}&quot;]">Ignore</button><button class="sm danger" data-ui-click="[&quot;deleteContactReqById&quot;,&quot;${esc(c.user_id)}&quot;]">Delete</button></div>` : '—'}</td>
           </tr>`).join('')}</tbody>
       </table>
     </div>`;
@@ -4660,6 +4723,22 @@ async function acceptContactReqById(uid) {
   try {
     await api('/api/contacts/accept', { method: 'POST', body: JSON.stringify({ target_user_id: uid, display_name: displayName }) });
     await refreshSpaces(); render(); toast(`Accepted ${displayName}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function ignoreContactReqById(uid) {
+  const c = state.contacts.find(x => x.user_id === uid);
+  const displayName = c ? c.display_name : uid;
+  try {
+    await api('/api/contacts/ignore', { method: 'POST', body: JSON.stringify({ target_user_id: uid }) });
+    await refreshSpaces(); render(); toast(`Ignored ${displayName}`);
+  } catch (e) { toast(e.message, true); }
+}
+async function deleteContactReqById(uid) {
+  const c = state.contacts.find(x => x.user_id === uid);
+  const displayName = c ? c.display_name : uid;
+  try {
+    await api('/api/contacts/delete', { method: 'POST', body: JSON.stringify({ target_user_id: uid }) });
+    await refreshSpaces(); render(); toast(`Deleted contact request from ${displayName}`);
   } catch (e) { toast(e.message, true); }
 }
 async function createTeam() {

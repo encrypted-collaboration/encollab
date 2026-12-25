@@ -105,7 +105,7 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 ## 6. Daily Collaboration Workflows
 
 - **Universal Links & `#` Autocomplete:** Type **`#`** in any text field (Chat, Calendar, Issues, Pull Requests, Docs) to select and link an Issue (`#ENG-1`) or Pull Request (`#PR-1`). Every page updates the URL `#/...` hash so you can bookmark views and use browser Back/Forward.
-- **Teams & Contacts:** Share your `u1...` UserID from **Contacts & Teams**. Send/accept sealed contact requests, create teams (`super`/`owner` roles), manage member roles (`view_only` / `write` / `admin`), and rotate team keys (`PTK`) automatically on member removal.
+- **Teams & Contacts:** Share your `u1...` UserID from **Contacts & Teams**. Send sealed contact requests; pending requests can be accepted, ignored, or deleted. Create teams (`super`/`owner` roles), manage member roles (`view_only` / `write` / `admin`), and rotate team keys (`PTK`) automatically on member removal.
 - **Chat, Ephemeral & Calls:** Persistent E2EE channels with FTS5 search, quoted replies, calendar invite cards (`Accept`/`Tentative`/`Decline`), RAM-only never-stored Ephemeral Chat, and P2P WebRTC Audio/Video calls.
 - **Task Tracker:** Drag-and-drop Kanban board (customizable columns under Team Settings), full Issue Detail editor (`yrs` CRDT descriptions, tags, custom fields, comments, linked Git commits), and **Advanced Search & Bulk Edit** (filter by date range, assignee, status, priority, tags, and FTS5).
 - **Calendar:** Month & proportional 24-hour Week timeline merging Personal + Team calendars, per-calendar toggles, recurring events (`Daily`/`Weekly`/`Monthly`), `#` issue linking, and remind-me alerts (default 30 minutes before each occurrence) shown in-app as ephemeral messages and as OS notifications.

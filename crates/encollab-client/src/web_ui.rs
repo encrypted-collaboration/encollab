@@ -154,6 +154,8 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/contacts", get(api_list_contacts))
         .route("/api/contacts/request", post(api_send_contact_request))
         .route("/api/contacts/accept", post(api_accept_contact_request))
+        .route("/api/contacts/ignore", post(api_ignore_contact_request))
+        .route("/api/contacts/delete", post(api_delete_contact_request))
         .route("/api/inbox/pull", post(api_pull_inbox))
         .route("/api/alerts", get(api_alerts))
         .route("/api/sync/{space_id}", post(api_sync_space))
@@ -976,6 +978,69 @@ async fn api_list_contacts(
     State(st): State<WebUiState>,
 ) -> Result<Json<Vec<crate::local_db::ContactView>>, (StatusCode, String)> {
     Ok(Json(st.engine.db.list_contacts().map_err(internal_err)?))
+}
+
+#[derive(Deserialize)]
+struct ContactTargetBody {
+    target_user_id: String,
+}
+
+fn pending_contact_target(
+    st: &WebUiState,
+    target_user_id: &str,
+) -> Result<UserId, (StatusCode, String)> {
+    let uid = UserId::decode(target_user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if uid == st.engine.user_id() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "cannot ignore or delete your own contact entry".into(),
+        ));
+    }
+    let contact = st
+        .engine
+        .db
+        .get_contact(&uid)
+        .map_err(internal_err)?
+        .ok_or((StatusCode::NOT_FOUND, "contact request not found".into()))?;
+    if contact.accepted {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "only a pending contact request can be ignored or deleted".into(),
+        ));
+    }
+    Ok(uid)
+}
+
+async fn api_ignore_contact_request(
+    State(st): State<WebUiState>,
+    Json(body): Json<ContactTargetBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uid = pending_contact_target(&st, &body.target_user_id)?;
+    let updated = st
+        .engine
+        .db
+        .ignore_pending_contact(&uid)
+        .map_err(internal_err)?;
+    if !updated {
+        return Err((StatusCode::NOT_FOUND, "contact request not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_delete_contact_request(
+    State(st): State<WebUiState>,
+    Json(body): Json<ContactTargetBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let uid = pending_contact_target(&st, &body.target_user_id)?;
+    let deleted = st
+        .engine
+        .db
+        .delete_pending_contact(&uid)
+        .map_err(internal_err)?;
+    if !deleted {
+        return Err((StatusCode::NOT_FOUND, "contact request not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

@@ -370,11 +370,12 @@ impl LocalDb {
     ) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO contacts (user_id, display_name, accepted, note, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO contacts (user_id, display_name, accepted, ignored, note, updated_at_ms)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5)
              ON CONFLICT(user_id) DO UPDATE SET
                 display_name = excluded.display_name,
                 accepted = MAX(accepted, excluded.accepted),
+                ignored = 0,
                 note = excluded.note,
                 updated_at_ms = excluded.updated_at_ms",
             params![
@@ -391,7 +392,7 @@ impl LocalDb {
     pub fn list_contacts(&self) -> rusqlite::Result<Vec<ContactView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT user_id, display_name, accepted, note, updated_at_ms FROM contacts ORDER BY display_name ASC",
+            "SELECT user_id, display_name, accepted, note, updated_at_ms FROM contacts WHERE ignored = 0 ORDER BY display_name ASC",
         )?;
         let rows = stmt
             .query_map([], |r| {
@@ -405,6 +406,44 @@ impl LocalDb {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn get_contact(&self, user_id: &UserId) -> rusqlite::Result<Option<ContactView>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT user_id, display_name, accepted, note, updated_at_ms FROM contacts WHERE user_id = ?1",
+            params![user_id.encode()],
+            |r| {
+                Ok(ContactView {
+                    user_id: r.get(0)?,
+                    display_name: r.get(1)?,
+                    accepted: r.get::<_, i64>(2)? != 0,
+                    note: r.get(3)?,
+                    updated_at_ms: r.get(4)?,
+                })
+            },
+        )
+        .optional()
+    }
+
+    /// Dismiss a pending incoming contact request without accepting it.
+    pub fn ignore_pending_contact(&self, user_id: &UserId) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE contacts SET ignored = 1, updated_at_ms = ?2 WHERE user_id = ?1 AND accepted = 0",
+            params![user_id.encode(), chrono::Utc::now().timestamp_millis()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remove a pending contact request from the local contacts table.
+    pub fn delete_pending_contact(&self, user_id: &UserId) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM contacts WHERE user_id = ?1 AND accepted = 0",
+            params![user_id.encode()],
+        )?;
+        Ok(n > 0)
     }
 
     /// Deterministically apply a cryptographically verified & decrypted event to local SQLite.
@@ -2621,6 +2660,7 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             user_id TEXT PRIMARY KEY,
             display_name TEXT NOT NULL,
             accepted INTEGER NOT NULL DEFAULT 0,
+            ignored INTEGER NOT NULL DEFAULT 0,
             note TEXT NOT NULL,
             updated_at_ms INTEGER NOT NULL
         );
@@ -2847,6 +2887,10 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
     let _ = conn.execute("ALTER TABLE chat_messages ADD COLUMN also_in_channel INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute(
         "ALTER TABLE calendar_events ADD COLUMN reminder_minutes INTEGER NOT NULL DEFAULT 30",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE contacts ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0",
         [],
     );
     Ok(())
