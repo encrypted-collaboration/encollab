@@ -109,10 +109,21 @@ fn save_keystore_with_optional_passphrase(
         let key = SymKey::random();
         ks.save_with_derived_key(keystore_path, &salt, &key)?;
         crate::keystore::save_autounlock_key(&data_dir.join("autounlock.key"), &key)?;
+        std::fs::write(data_dir.join("nopassphrase"), b"1")?;
         Ok((salt, key))
     } else {
-        ks.save_encrypted(keystore_path, passphrase)
+        let saved = ks.save_encrypted(keystore_path, passphrase)?;
+        let marker = data_dir.join("nopassphrase");
+        if marker.exists() {
+            let _ = std::fs::remove_file(marker);
+        }
+        Ok(saved)
     }
+}
+
+/// True when this data dir was created without a local keystore passphrase.
+pub fn keystore_has_no_passphrase(data_dir: &Path) -> bool {
+    data_dir.join("nopassphrase").exists()
 }
 
 impl ClientEngine {
@@ -326,6 +337,9 @@ impl ClientEngine {
     }
 
     pub fn disable_autounlock(&self) -> anyhow::Result<()> {
+        if keystore_has_no_passphrase(&self.data_dir) {
+            anyhow::bail!("this device has no passphrase, so auto-unlock must stay enabled");
+        }
         let p = self.data_dir.join("autounlock.key");
         if p.exists() {
             std::fs::remove_file(p)?;

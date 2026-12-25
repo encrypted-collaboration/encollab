@@ -9,15 +9,23 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 use encollab_crypto::UserId;
 use encollab_proto::SpaceId;
 
-use crate::engine::ClientEngine;
+use crate::engine::{keystore_has_no_passphrase, ClientEngine};
 use crate::realtime_client::RealtimeHandle;
 use crate::web_ui::{build_web_ui_router_with_state, WebAssets, WebUiState};
+
+#[derive(Clone)]
+struct PendingPaperKey {
+    user_id: String,
+    server_role: String,
+    paper_key: String,
+}
 
 #[derive(Clone)]
 struct ManagedState {
@@ -27,6 +35,7 @@ struct ManagedState {
     assets: WebAssets,
     inner: Arc<RwLock<Option<(ClientEngine, Router, Arc<RwLock<Option<RealtimeHandle>>>)>>>,
     session: Arc<AtomicU64>,
+    pending_paper: Arc<RwLock<Option<PendingPaperKey>>>,
 }
 
 impl ManagedState {
@@ -81,6 +90,12 @@ impl ManagedState {
 struct SetupStatus {
     unlocked: bool,
     has_keystore: bool,
+    needs_passphrase: bool,
+    autounlock_enabled: bool,
+    paper_key_pending: bool,
+    paper_key: Option<String>,
+    paper_user_id: Option<String>,
+    paper_role: Option<String>,
     default_server_url: Option<String>,
     version: String,
 }
@@ -109,6 +124,86 @@ struct RegisterResp {
     paper_key: String,
 }
 
+fn ui_url(addr: SocketAddr) -> String {
+    let host = if addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        addr.ip().to_string()
+    };
+    format!("http://{host}:{}", addr.port())
+}
+
+fn browser_open_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+fn open_browser(url: &str) {
+    if !browser_open_supported() {
+        tracing::info!("Skipping browser open (no graphical display)");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let result = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let result = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let result = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = result {
+        tracing::warn!("Could not open the browser automatically: {e}");
+    }
+}
+
+async fn probe_existing_ui(bind_addr: SocketAddr) -> bool {
+    let connect_addr = if bind_addr.ip().is_unspecified() {
+        SocketAddr::from(([127, 0, 0, 1], bind_addr.port()))
+    } else {
+        bind_addr
+    };
+    let Ok(mut stream) = tokio::net::TcpStream::connect(connect_addr).await else {
+        return false;
+    };
+    let req = format!(
+        "GET /setup/status HTTP/1.1\r\nHost: {connect_addr}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut buf = vec![0u8; 2048];
+    let Ok(n) = stream.read(&mut buf).await else {
+        return false;
+    };
+    let body = String::from_utf8_lossy(&buf[..n]);
+    body.contains("\"has_keystore\"") && body.contains("\"version\"")
+}
+
+fn unlock_engine(data_dir: &PathBuf, passphrase: &str) -> anyhow::Result<ClientEngine> {
+    if !passphrase.is_empty() {
+        return ClientEngine::open_existing(data_dir, passphrase);
+    }
+    if data_dir.join("autounlock.key").exists() {
+        return ClientEngine::open_autounlock(data_dir);
+    }
+    ClientEngine::open_existing(data_dir, passphrase)
+}
+
+fn unlock_error_message(err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    if raw.to_lowercase().contains("aead") || raw.to_lowercase().contains("decrypt") {
+        "Could not unlock this device. Check the passphrase, or recover with your 24-word paper key.".into()
+    } else {
+        format!("Could not unlock this device: {raw}")
+    }
+}
+
 pub async fn serve_managed_web_ui(
     data_dir: PathBuf,
     bind_addr: SocketAddr,
@@ -116,6 +211,7 @@ pub async fn serve_managed_web_ui(
     ca_cert_pem: Option<String>,
     initial_passphrase: Option<String>,
     web_dir: Option<PathBuf>,
+    open_browser_on_start: bool,
 ) -> anyhow::Result<()> {
     std::fs::create_dir_all(&data_dir)?;
     let state = ManagedState {
@@ -127,6 +223,7 @@ pub async fn serve_managed_web_ui(
         },
         inner: Arc::new(RwLock::new(None)),
         session: Arc::new(AtomicU64::new(0)),
+        pending_paper: Arc::new(RwLock::new(None)),
     };
 
     if let Some(pass) = initial_passphrase {
@@ -154,16 +251,35 @@ pub async fn serve_managed_web_ui(
         .route("/setup/recover", post(setup_recover))
         .route("/setup/pair/request", post(setup_pair_request))
         .route("/setup/pair/complete", post(setup_pair_complete))
+        .route("/setup/paper-key-ack", post(setup_paper_key_ack))
         .route("/favicon.svg", get(serve_favicon))
         .fallback(dispatch_to_unlocked_or_onboarding)
         .with_state(state);
 
-    let listener = TcpListener::bind(bind_addr).await?;
+    let listener = match TcpListener::bind(bind_addr).await {
+        Ok(listener) => listener,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            if probe_existing_ui(bind_addr).await {
+                let url = ui_url(bind_addr);
+                println!("encollab-client is already running at {url}");
+                if open_browser_on_start {
+                    open_browser(&url);
+                }
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let local_addr = listener.local_addr()?;
+    let url = ui_url(local_addr);
     println!(
-        "encollab-client Web UI & Git Smart HTTP bridge listening on http://{} (web_dir={:?})",
-        listener.local_addr()?,
-        web_dir
+        "encollab-client Web UI & Git Smart HTTP bridge listening on {url} (web_dir={web_dir:?})"
     );
+    println!("Open {url}");
+    if open_browser_on_start {
+        open_browser(&url);
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -178,9 +294,16 @@ async fn serve_favicon(State(st): State<ManagedState>) -> impl IntoResponse {
 async fn setup_status(State(st): State<ManagedState>) -> Json<SetupStatus> {
     let unlocked = st.inner.read().unwrap().is_some();
     let has_keystore = st.data_dir.join("keystore.enc").exists();
+    let pending = st.pending_paper.read().unwrap().clone();
     Json(SetupStatus {
         unlocked,
         has_keystore,
+        needs_passphrase: has_keystore && !keystore_has_no_passphrase(&st.data_dir),
+        autounlock_enabled: st.data_dir.join("autounlock.key").exists(),
+        paper_key_pending: pending.is_some(),
+        paper_key: pending.as_ref().map(|p| p.paper_key.clone()),
+        paper_user_id: pending.as_ref().map(|p| p.user_id.clone()),
+        paper_role: pending.as_ref().map(|p| p.server_role.clone()),
         default_server_url: st.default_server_url.clone(),
         version: crate::web_ui::APP_VERSION.to_string(),
     })
@@ -197,9 +320,11 @@ async fn setup_unlock(
     State(st): State<ManagedState>,
     Json(req): Json<UnlockReq>,
 ) -> Result<Response, (StatusCode, String)> {
-    let engine = ClientEngine::open_existing(&st.data_dir, &req.passphrase)
-        .map_err(|e| (StatusCode::UNAUTHORIZED, format!("Unlock failed: {e}")))?;
-    if let Some(rem) = req.remember_unlocked {
+    let engine = unlock_engine(&st.data_dir, &req.passphrase)
+        .map_err(|e| (StatusCode::UNAUTHORIZED, unlock_error_message(e)))?;
+    if keystore_has_no_passphrase(&st.data_dir) {
+        let _ = engine.enable_autounlock();
+    } else if let Some(rem) = req.remember_unlocked {
         if rem {
             let _ = engine.enable_autounlock();
         } else {
@@ -235,8 +360,13 @@ async fn setup_register(
         user_id: engine.user_id().encode(),
         device_id: engine.device_id().encode(),
         server_role: format!("{:?}", engine.server_role()),
-        paper_key,
+        paper_key: paper_key.clone(),
     };
+    *st.pending_paper.write().unwrap() = Some(PendingPaperKey {
+        user_id: resp.user_id.clone(),
+        server_role: resp.server_role.clone(),
+        paper_key,
+    });
     st.activate(engine).await;
     Ok((
         StatusCode::OK,
@@ -244,6 +374,11 @@ async fn setup_register(
         Json(resp),
     )
         .into_response())
+}
+
+async fn setup_paper_key_ack(State(st): State<ManagedState>) -> StatusCode {
+    *st.pending_paper.write().unwrap() = None;
+    StatusCode::NO_CONTENT
 }
 
 async fn setup_lock(State(st): State<ManagedState>) -> Response {
@@ -362,6 +497,17 @@ async fn dispatch_to_unlocked_or_onboarding(
     State(st): State<ManagedState>,
     req: axum::extract::Request,
 ) -> Response {
+    let paper_pending = st.pending_paper.read().unwrap().is_some();
+    if paper_pending {
+        return (
+            [(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'self' blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
+            )],
+            Html(st.assets.load("onboarding.html")),
+        )
+            .into_response();
+    }
     let maybe = st
         .inner
         .read()
@@ -383,7 +529,7 @@ async fn dispatch_to_unlocked_or_onboarding(
         (
             [(
                 header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'",
+                "default-src 'self' blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
             )],
             Html(st.assets.load("onboarding.html")),
         )

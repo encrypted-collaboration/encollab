@@ -45,17 +45,17 @@ Other server admin commands:
 
 ```bash
 ./target/debug/encollab-client serve \
-  --data-dir ./data/client \
-  --bind 127.0.0.1:8080 \
   --server-url https://127.0.0.1:8443 \
   --ca-cert-file ./ca.pem
 ```
 
+The client stores data in `~/.encollab_client` and opens the local UI in your browser. Pass `--no-open` to skip that, or `--data-dir` to use another folder.
+
 *(During frontend development, pass `--web-dir ./web` to hot-reload HTML/CSS/JS changes on refresh without recompiling Rust.)*
 
-1. Open **`http://127.0.0.1:8080`** in your browser.
+1. Register in the browser window that opens.
 2. On **New Account (Invite)**, enter your Server URL, OPRF Invite Code, Display Name (stored E2EE — never sent to server), and a local keystore passphrase.
-3. **Save your 24-word Backup Paper Key** (shown once) before opening the workspace.
+3. **Save your 24-word Backup Paper Key** (Copy, Download, or Print) and confirm before opening the workspace.
 
 ---
 
@@ -79,7 +79,7 @@ docker run -d --name encollab-client -p 127.0.0.1:8080:8080 \
   -v encollab_client:/data -v $(pwd)/ca.pem:/etc/encollab/ca.pem:ro \
   -e ENCOLLAB_SERVER_URL=https://<YOUR_SERVER_HOST>:8443 \
   -e ENCOLLAB_CA_CERT_FILE=/etc/encollab/ca.pem \
-  encollab-client:latest serve --data-dir /data --bind 0.0.0.0:8080
+  encollab-client:latest serve --data-dir /data --bind 0.0.0.0:8080 --no-open
 ```
 
 If accessing a remote client VM over SSH, forward port `8080` and open `http://localhost:8080`:

@@ -527,6 +527,7 @@ struct DevicesResp {
     merkle_tree_size: u64,
     merkle_root_hex: String,
     autounlock_enabled: bool,
+    passphrase_required: bool,
 }
 
 async fn api_devices(
@@ -547,6 +548,7 @@ async fn api_devices(
         merkle_tree_size: mr.as_ref().map(|r| r.tree_size).unwrap_or(0),
         merkle_root_hex: mr.map(|r| r.root_hash.to_hex()).unwrap_or_default(),
         autounlock_enabled: st.engine.is_autounlock_enabled(),
+        passphrase_required: !crate::engine::keystore_has_no_passphrase(&st.engine.data_dir),
     }))
 }
 
