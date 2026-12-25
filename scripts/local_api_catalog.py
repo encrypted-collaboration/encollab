@@ -160,7 +160,7 @@ user-controlled channel, not by scraping this field.
         "methods": ["GET", "POST"],
         "group": "Teams, contacts, and sync",
         "doc": """
-`GET` lists `{ team_id, role, current_epoch, name }`. May auto-sync a newly joined team.
+`GET` lists `{ team_id, role, current_epoch, name }` from the local cache immediately, then refreshes membership and syncs newly joined teams in the background.
 
 `POST` body `{ name, description, issue_prefix }` creates a team. Returns `{ team_id }`.
 """,
@@ -168,12 +168,12 @@ user-controlled channel, not by scraping this field.
     "/api/teams/{team_id}/members": {
         "methods": ["GET"],
         "group": "Teams, contacts, and sync",
-        "doc": "Returns `{ current_epoch, members: [{ user_id, role }] }`. `role` is `view_only`, `write`, or `admin`.",
+        "doc": "Returns `{ current_epoch, members: [{ user_id, role }] }` from the local cache when available, then refreshes the team SigChain in the background. `role` is `view_only`, `write`, or `admin`.",
     },
     "/api/spaces/{space_id}/members": {
         "methods": ["GET"],
         "group": "Teams, contacts, and sync",
-        "doc": "Returns `[{ user_id, display_name, role }]`. Personal spaces return the local user as `owner`.",
+        "doc": "Returns `[{ user_id, display_name, role }]`. Personal spaces return the local user as `owner`. Team spaces return cached members immediately when available and refresh in the background.",
     },
     "/api/spaces/{space_id}/workspace": {
         "methods": ["GET", "POST"],
@@ -233,6 +233,11 @@ user-controlled channel, not by scraping this field.
         "methods": ["GET"],
         "group": "Teams, contacts, and sync",
         "doc": "Returns local security alerts.",
+    },
+    "/api/clearalerts": {
+        "methods": ["POST"],
+        "group": "Teams, contacts, and sync",
+        "doc": "Clears local security alerts. `204` on success.",
     },
     "/api/sync/{space_id}": {
         "methods": ["POST"],
@@ -376,7 +381,7 @@ Body `{ issue_ids, action, ... }` with `action` one of `set_status` (`status`), 
     "/api/calendar/merged": {
         "methods": ["GET"],
         "group": "Calendar",
-        "doc": "Returns merged personal and team calendar events. May sync spaces that have no local cursor yet.",
+        "doc": "Returns merged personal and team calendar events from local storage immediately, then syncs spaces in the background and pushes UI updates.",
     },
     "/api/spaces/{space_id}/calendar": {
         "methods": ["POST"],
@@ -437,7 +442,7 @@ Live docs are `.md`, `.rdoc`, `.sheet`, and `.deck`.
     "/api/refs/all": {
         "methods": ["GET"],
         "group": "Git browse and pull requests",
-        "doc": "Returns issue and PR autocomplete refs: `{ kind, space_id, key, title, status, repo_name? }`.",
+        "doc": "Returns issue and PR autocomplete refs from local storage: `{ kind, space_id, key, title, status, repo_name? }`. Team membership is read from the local cache.",
     },
     "/api/spaces/{space_id}/git/repos": {
         "methods": ["GET", "POST"],

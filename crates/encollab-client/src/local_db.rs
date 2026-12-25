@@ -1271,6 +1271,109 @@ impl LocalDb {
         }))
     }
 
+    pub fn replace_team_memberships(
+        &self,
+        memberships: &[(String, String, u32)],
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM team_memberships", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO team_memberships (team_id, role, current_epoch) VALUES (?1, ?2, ?3)",
+            )?;
+            for (team_id, role, epoch) in memberships {
+                stmt.execute(params![team_id, role, *epoch as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_team_membership(
+        &self,
+        team_id: &str,
+        role: &str,
+        current_epoch: u32,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO team_memberships (team_id, role, current_epoch) VALUES (?1, ?2, ?3)
+             ON CONFLICT(team_id) DO UPDATE SET role = excluded.role, current_epoch = excluded.current_epoch",
+            params![team_id, role, current_epoch as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_team_memberships(&self) -> rusqlite::Result<Vec<(String, String, u32)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT team_id, role, current_epoch FROM team_memberships ORDER BY team_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? as u32,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn store_cached_team_members(
+        &self,
+        team_id: &str,
+        current_epoch: u32,
+        members: &[(String, String)],
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM cached_team_members WHERE team_id = ?1",
+            params![team_id],
+        )?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO cached_team_members (team_id, user_id, role, current_epoch)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (user_id, role) in members {
+                stmt.execute(params![team_id, user_id, role, current_epoch as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_cached_team_members(
+        &self,
+        team_id: &str,
+    ) -> rusqlite::Result<Option<(u32, Vec<(String, String)>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, role, current_epoch FROM cached_team_members WHERE team_id = ?1 ORDER BY user_id ASC",
+        )?;
+        let rows: Vec<(String, String, u32)> = stmt
+            .query_map(params![team_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)? as u32,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let epoch = rows[0].2;
+        Ok(Some((
+            epoch,
+            rows.into_iter().map(|(uid, role, _)| (uid, role)).collect(),
+        )))
+    }
+
     pub fn list_channels(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<ChannelView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2893,8 +2996,34 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             device_id TEXT NOT NULL,
             last_seq INTEGER NOT NULL,
             PRIMARY KEY (space_id, device_id)
+        );
+        CREATE TABLE IF NOT EXISTS team_memberships (
+            team_id TEXT PRIMARY KEY,
+            role TEXT NOT NULL,
+            current_epoch INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cached_team_members (
+            team_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            current_epoch INTEGER NOT NULL,
+            PRIMARY KEY (team_id, user_id)
         );",
     )?;
+    let _ = conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS team_memberships (
+            team_id TEXT PRIMARY KEY,
+            role TEXT NOT NULL,
+            current_epoch INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cached_team_members (
+            team_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            current_epoch INTEGER NOT NULL,
+            PRIMARY KEY (team_id, user_id)
+        );",
+    );
     // Safe forward migrations for existing local.sqlite databases
     let _ = conn.execute("ALTER TABLE issues ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0", []);
     let _ = conn.execute("ALTER TABLE issues ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0", []);

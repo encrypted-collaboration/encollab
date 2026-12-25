@@ -759,35 +759,14 @@ struct TeamListItem {
     name: Option<String>,
 }
 
-async fn api_list_teams(
-    State(st): State<WebUiState>,
-) -> Result<Json<Vec<TeamListItem>>, (StatusCode, String)> {
-    let memberships = st.engine.list_my_teams().await.map_err(internal_err)?;
+fn team_list_from_cache(
+    engine: &ClientEngine,
+) -> Result<Vec<TeamListItem>, (StatusCode, String)> {
+    let memberships = engine.cached_my_teams().map_err(internal_err)?;
     let mut out = Vec::new();
     for m in memberships {
         let space = SpaceId::Team(m.team_id);
-        if let Some(rt) = st.get_realtime() {
-            rt.subscribe_space(space);
-        }
-        // Automatically sync newly joined teams (no local cursor or missing workspace metadata yet)
-        let cursor = st.engine.db.get_sync_cursor(&space).unwrap_or(0);
-        let has_ws = st
-            .engine
-            .db
-            .get_workspace(&space)
-            .ok()
-            .flatten()
-            .is_some();
-        if cursor == 0 || !has_ws {
-            if let Err(e) = st.engine.sync_space(space).await {
-                tracing::warn!("auto-sync failed for team {}: {}", m.team_id, e);
-            }
-        }
-        if let Some(rt) = st.get_realtime() {
-            rt.watch_team(&st.engine, m.team_id).await;
-        }
-        let name = st
-            .engine
+        let name = engine
             .db
             .get_workspace(&space)
             .ok()
@@ -800,6 +779,78 @@ async fn api_list_teams(
             name,
         });
     }
+    Ok(out)
+}
+
+fn spawn_teams_refresh(st: WebUiState) {
+    if !st.engine.try_begin_teams_refresh() {
+        return;
+    }
+    tokio::spawn(async move {
+        let previous: Vec<String> = st
+            .engine
+            .cached_my_teams()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| m.team_id.encode())
+            .collect();
+        match st.engine.list_my_teams().await {
+            Ok(memberships) => {
+                let mut changed = memberships.len() != previous.len();
+                for m in &memberships {
+                    if !previous.iter().any(|id| id == &m.team_id.encode()) {
+                        changed = true;
+                    }
+                    let space = SpaceId::Team(m.team_id);
+                    if let Some(rt) = st.get_realtime() {
+                        rt.subscribe_space(space);
+                    }
+                    let cursor = st.engine.db.get_sync_cursor(&space).unwrap_or(0);
+                    let has_ws = st
+                        .engine
+                        .db
+                        .get_workspace(&space)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if cursor == 0 || !has_ws {
+                        if let Err(e) = st.engine.sync_space(space).await {
+                            tracing::warn!("auto-sync failed for team {}: {}", m.team_id, e);
+                        } else {
+                            changed = true;
+                        }
+                    } else {
+                        st.engine.spawn_sync_notify(space);
+                    }
+                    if let Some(rt) = st.get_realtime() {
+                        rt.watch_team(&st.engine, m.team_id).await;
+                    }
+                }
+                if changed {
+                    st.engine
+                        .notify_ui("membership_changed", &st.engine.user_id().encode());
+                }
+            }
+            Err(e) => tracing::warn!("background team refresh failed: {}", e),
+        }
+        st.engine.end_teams_refresh();
+    });
+}
+
+fn spawn_known_space_syncs(engine: &ClientEngine) {
+    engine.spawn_sync_notify(SpaceId::Personal(engine.user_id()));
+    if let Ok(teams) = engine.cached_my_teams() {
+        for m in teams {
+            engine.spawn_sync_notify(SpaceId::Team(m.team_id));
+        }
+    }
+}
+
+async fn api_list_teams(
+    State(st): State<WebUiState>,
+) -> Result<Json<Vec<TeamListItem>>, (StatusCode, String)> {
+    let out = team_list_from_cache(&st.engine)?;
+    spawn_teams_refresh(st);
     Ok(Json(out))
 }
 
@@ -822,6 +873,8 @@ async fn api_create_team(
     if let Some(rt) = st.get_realtime() {
         rt.watch_team(&st.engine, tid).await;
     }
+    st.engine
+        .notify_ui("membership_changed", &tid.encode());
     Ok(Json(serde_json::json!({ "team_id": tid.encode() })))
 }
 
@@ -842,6 +895,25 @@ async fn api_team_members(
     Path(team_str): Path<String>,
 ) -> Result<Json<TeamMembersResp>, (StatusCode, String)> {
     let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    if let Some((epoch, cached)) = st.engine.cached_team_members(&tid).map_err(internal_err)? {
+        let engine = st.engine.clone();
+        tokio::spawn(async move {
+            if engine.refresh_team(&tid).await.is_ok() {
+                engine.notify_ui("event", &tid.encode());
+            }
+        });
+        let members = cached
+            .into_iter()
+            .map(|(u, role)| TeamMemberInfo {
+                user_id: u.encode(),
+                role,
+            })
+            .collect();
+        return Ok(Json(TeamMembersResp {
+            current_epoch: epoch,
+            members,
+        }));
+    }
     let (verified, _) = st.engine.refresh_team(&tid).await.map_err(internal_err)?;
     let members = verified
         .members
@@ -888,9 +960,21 @@ async fn api_space_members(
             role: "owner".into(),
         }],
         SpaceId::Team(tid) => {
-            let (verified, _) = st.engine.refresh_team(&tid).await.map_err(internal_err)?;
-            verified
-                .members
+            let members = if let Some((_, cached)) =
+                st.engine.cached_team_members(&tid).map_err(internal_err)?
+            {
+                let engine = st.engine.clone();
+                tokio::spawn(async move {
+                    if engine.refresh_team(&tid).await.is_ok() {
+                        engine.notify_ui("event", &tid.encode());
+                    }
+                });
+                cached
+            } else {
+                let (verified, _) = st.engine.refresh_team(&tid).await.map_err(internal_err)?;
+                verified.members.into_iter().collect()
+            };
+            members
                 .into_iter()
                 .map(|(u, r)| {
                     let us = u.encode();
@@ -1109,9 +1193,9 @@ async fn api_list_channels(
     Path(space_str): Path<String>,
 ) -> Result<Json<Vec<crate::local_db::ChannelView>>, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    Ok(Json(
-        st.engine.db.list_channels(&space).map_err(internal_err)?,
-    ))
+    let channels = st.engine.db.list_channels(&space).map_err(internal_err)?;
+    st.engine.spawn_sync_notify(space);
+    Ok(Json(channels))
 }
 
 #[derive(Deserialize)]
@@ -1146,12 +1230,13 @@ async fn api_list_messages(
 ) -> Result<Json<Vec<crate::local_db::ChatMessageView>>, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
     let ch = q.channel.unwrap_or_else(|| "general".into());
-    Ok(Json(
-        st.engine
-            .db
-            .list_messages(&space, &ch, 200)
-            .map_err(internal_err)?,
-    ))
+    let messages = st
+        .engine
+        .db
+        .list_messages(&space, &ch, 200)
+        .map_err(internal_err)?;
+    st.engine.spawn_sync_notify(space);
+    Ok(Json(messages))
 }
 
 #[derive(Deserialize)]
@@ -1365,6 +1450,7 @@ async fn api_list_issues(
         .db
         .advanced_search_issues(&space, &filter)
         .map_err(internal_err)?;
+    st.engine.spawn_sync_notify(space);
     Ok(Json(issues))
 }
 
@@ -1765,24 +1851,14 @@ async fn api_save_issue_description(
 async fn api_merged_calendar(
     State(st): State<WebUiState>,
 ) -> Result<Json<Vec<crate::local_db::CalendarEventView>>, (StatusCode, String)> {
-    let personal = SpaceId::Personal(st.engine.user_id());
-    if st.engine.db.get_sync_cursor(&personal).unwrap_or(0) == 0 {
-        let _ = st.engine.sync_space(personal).await;
-    }
-    if let Ok(memberships) = st.engine.list_my_teams().await {
-        for m in memberships {
-            let space = SpaceId::Team(m.team_id);
-            if st.engine.db.get_sync_cursor(&space).unwrap_or(0) == 0 {
-                let _ = st.engine.sync_space(space).await;
-            }
-        }
-    }
-    Ok(Json(
-        st.engine
-            .db
-            .list_merged_calendar_events(&[])
-            .map_err(internal_err)?,
-    ))
+    let events = st
+        .engine
+        .db
+        .list_merged_calendar_events(&[])
+        .map_err(internal_err)?;
+    spawn_teams_refresh(st.clone());
+    spawn_known_space_syncs(&st.engine);
+    Ok(Json(events))
 }
 
 #[derive(Deserialize)]
@@ -1861,7 +1937,9 @@ async fn api_list_files(
     Path(space_str): Path<String>,
 ) -> Result<Json<Vec<crate::local_db::FileEntryView>>, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    Ok(Json(st.engine.db.list_files(&space).map_err(internal_err)?))
+    let files = st.engine.db.list_files(&space).map_err(internal_err)?;
+    st.engine.spawn_sync_notify(space);
+    Ok(Json(files))
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -2108,9 +2186,9 @@ async fn api_list_git_repos(
     Path(space_str): Path<String>,
 ) -> Result<Json<Vec<crate::local_db::GitRepoView>>, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    Ok(Json(
-        st.engine.db.list_git_repos(&space).map_err(internal_err)?,
-    ))
+    let repos = st.engine.db.list_git_repos(&space).map_err(internal_err)?;
+    st.engine.spawn_sync_notify(space);
+    Ok(Json(repos))
 }
 
 #[derive(Deserialize)]
@@ -2411,11 +2489,12 @@ async fn api_refs_all(
     State(st): State<WebUiState>,
 ) -> Result<Json<Vec<RefItem>>, (StatusCode, String)> {
     let mut spaces = vec![SpaceId::Personal(st.engine.user_id())];
-    if let Ok(teams) = st.engine.list_my_teams().await {
+    if let Ok(teams) = st.engine.cached_my_teams() {
         for t in teams {
             spaces.push(SpaceId::Team(t.team_id));
         }
     }
+    spawn_teams_refresh(st.clone());
     let mut out = Vec::new();
     for sp in spaces {
         let sp_str = sp.as_str_id();

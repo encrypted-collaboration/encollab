@@ -1431,12 +1431,12 @@ async function init() {
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
     `<button class="sm u-mt-6" title="Copy UserID" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(state.me.user_id)}&quot;,&quot;Copied UserID&quot;]">Copy ID</button>`;
   if (state.me.server_role === 'owner') document.getElementById('adminNav').classList.remove('hidden');
+  connectLocalWs();
   await refreshSpaces();
   updateChatNotifBadges(false);
   updateContactsNavBadge();
   loadIssuePrefs();
-  await refreshAllRefs();
-  connectLocalWs();
+  refreshAllRefs();
   if (osNotificationsEnabled()) ensureOsNotificationPermission();
   if (window.location.hash.startsWith('#/')) await applyHashRoute(window.location.hash);
   else await render();

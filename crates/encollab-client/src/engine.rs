@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use chrono::Utc;
@@ -76,6 +77,27 @@ pub struct ClientEngine {
     ephemeral_buf: Arc<Mutex<HashMap<(TeamId, String), VecDeque<EphemeralMessageView>>>>,
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
+    /// Spaces currently being synced in the background.
+    sync_inflight: Arc<Mutex<HashSet<String>>>,
+    /// Last completed background sync time per space, in unix ms.
+    last_sync_ms: Arc<Mutex<HashMap<String, i64>>>,
+    teams_refresh_inflight: Arc<AtomicBool>,
+}
+
+fn team_role_str(role: TeamRole) -> &'static str {
+    match role {
+        TeamRole::ViewOnly => "view_only",
+        TeamRole::Write => "write",
+        TeamRole::Admin => "admin",
+    }
+}
+
+fn parse_team_role(role: &str) -> TeamRole {
+    match role {
+        "write" => TeamRole::Write,
+        "admin" => TeamRole::Admin,
+        _ => TeamRole::ViewOnly,
+    }
 }
 
 /// Use the caller-supplied prefix when present; otherwise take the first three
@@ -382,6 +404,9 @@ impl ClientEngine {
             team_cache: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
             ui_tx,
+            sync_inflight: Arc::new(Mutex::new(HashSet::new())),
+            last_sync_ms: Arc::new(Mutex::new(HashMap::new())),
+            teams_refresh_inflight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1231,7 +1256,95 @@ impl ClientEngine {
     }
 
     pub async fn list_my_teams(&self) -> anyhow::Result<Vec<UserTeamMembership>> {
-        Ok(self.transport.get_cbor("/v1/user/me/teams").await?)
+        let teams: Vec<UserTeamMembership> = self.transport.get_cbor("/v1/user/me/teams").await?;
+        let _ = self.store_my_teams(&teams);
+        Ok(teams)
+    }
+
+    pub fn cached_my_teams(&self) -> anyhow::Result<Vec<UserTeamMembership>> {
+        let mut out = Vec::new();
+        for (team_id, role, current_epoch) in self.db.list_team_memberships()? {
+            let Ok(tid) = TeamId::decode(&team_id) else {
+                continue;
+            };
+            out.push(UserTeamMembership {
+                team_id: tid,
+                role: parse_team_role(&role),
+                current_epoch,
+            });
+        }
+        Ok(out)
+    }
+
+    fn store_my_teams(&self, teams: &[UserTeamMembership]) -> anyhow::Result<()> {
+        let rows: Vec<(String, String, u32)> = teams
+            .iter()
+            .map(|m| (m.team_id.encode(), team_role_str(m.role).to_string(), m.current_epoch))
+            .collect();
+        self.db.replace_team_memberships(&rows)?;
+        Ok(())
+    }
+
+    pub fn cached_team_members(
+        &self,
+        team_id: &TeamId,
+    ) -> anyhow::Result<Option<(u32, Vec<(UserId, TeamRole)>)>> {
+        let Some((epoch, rows)) = self.db.list_cached_team_members(&team_id.encode())? else {
+            return Ok(None);
+        };
+        let mut members = Vec::new();
+        for (uid, role) in rows {
+            let Ok(user_id) = UserId::decode(&uid) else {
+                continue;
+            };
+            members.push((user_id, parse_team_role(&role)));
+        }
+        Ok(Some((epoch, members)))
+    }
+
+    pub fn try_begin_teams_refresh(&self) -> bool {
+        self.teams_refresh_inflight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn end_teams_refresh(&self) {
+        self.teams_refresh_inflight.store(false, Ordering::SeqCst);
+    }
+
+    /// Sync `space_id` in the background and notify the local UI when new events apply.
+    pub fn spawn_sync_notify(&self, space_id: SpaceId) {
+        let key = space_id.as_str_id();
+        {
+            let now = Utc::now().timestamp_millis();
+            let last = self.last_sync_ms.lock().unwrap();
+            if last.get(&key).copied().unwrap_or(0) + 1500 > now {
+                return;
+            }
+        }
+        {
+            let mut inflight = self.sync_inflight.lock().unwrap();
+            if !inflight.insert(key.clone()) {
+                return;
+            }
+        }
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let result = engine.sync_space(space_id).await;
+            engine.sync_inflight.lock().unwrap().remove(&key);
+            engine
+                .last_sync_ms
+                .lock()
+                .unwrap()
+                .insert(key, Utc::now().timestamp_millis());
+            match result {
+                Ok((applied, _)) if applied > 0 => {
+                    engine.notify_ui("event", &space_id.as_str_id());
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("background sync failed for {}: {}", space_id.as_str_id(), e),
+            }
+        });
     }
 
     pub async fn create_team(
@@ -1297,6 +1410,17 @@ impl ClientEngine {
         )
         .await?;
 
+        let epoch = self
+            .team_cache
+            .read()
+            .unwrap()
+            .get(&team_id)
+            .map(|(state, _)| state.current_ptk_gen)
+            .unwrap_or(1);
+        let _ = self
+            .db
+            .upsert_team_membership(&team_id.encode(), "admin", epoch);
+
         Ok(team_id)
     }
 
@@ -1345,6 +1469,16 @@ impl ClientEngine {
             .write()
             .unwrap()
             .insert(*team_id, (verified.clone(), ring.clone()));
+        let members: Vec<(String, String)> = verified
+            .members
+            .iter()
+            .map(|(uid, role)| (uid.encode(), team_role_str(*role).to_string()))
+            .collect();
+        let _ = self.db.store_cached_team_members(
+            &team_id.encode(),
+            verified.current_ptk_gen,
+            &members,
+        );
         Ok((verified, ring))
     }
 

@@ -85,6 +85,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/contacts/delete` |
 | `POST` | `/api/inbox/pull` |
 | `GET` | `/api/alerts` |
+| `POST` | `/api/clearalerts` |
 | `POST` | `/api/sync/{space_id}` |
 | `POST` | `/api/spaces/{space_id}/snapshot` |
 | `GET` | `/api/spaces/{space_id}/channels` |
@@ -240,17 +241,17 @@ Body `{ enabled: bool }`. Enables or disables endpoint auto-unlock. `204` on suc
 
 #### `GET`, `POST` `/api/teams`
 
-`GET` lists `{ team_id, role, current_epoch, name }`. May auto-sync a newly joined team.
+`GET` lists `{ team_id, role, current_epoch, name }` from the local cache immediately, then refreshes membership and syncs newly joined teams in the background.
 
 `POST` body `{ name, description, issue_prefix }` creates a team. Returns `{ team_id }`.
 
 #### `GET` `/api/teams/{team_id}/members`
 
-Returns `{ current_epoch, members: [{ user_id, role }] }`. `role` is `view_only`, `write`, or `admin`.
+Returns `{ current_epoch, members: [{ user_id, role }] }` from the local cache when available, then refreshes the team SigChain in the background. `role` is `view_only`, `write`, or `admin`.
 
 #### `GET` `/api/spaces/{space_id}/members`
 
-Returns `[{ user_id, display_name, role }]`. Personal spaces return the local user as `owner`.
+Returns `[{ user_id, display_name, role }]`. Personal spaces return the local user as `owner`. Team spaces return cached members immediately when available and refresh in the background.
 
 #### `GET`, `POST` `/api/spaces/{space_id}/workspace`
 
@@ -297,6 +298,10 @@ Pulls and applies inbox messages. Returns the number of messages processed.
 #### `GET` `/api/alerts`
 
 Returns local security alerts.
+
+#### `POST` `/api/clearalerts`
+
+Clears local security alerts. `204` on success.
 
 #### `POST` `/api/sync/{space_id}`
 
@@ -410,7 +415,7 @@ Removes a link. `204`.
 
 #### `GET` `/api/calendar/merged`
 
-Returns merged personal and team calendar events. May sync spaces that have no local cursor yet.
+Returns merged personal and team calendar events from local storage immediately, then syncs spaces in the background and pushes UI updates.
 
 #### `POST` `/api/spaces/{space_id}/calendar`
 
@@ -461,7 +466,7 @@ Downloads the PII-guard `pre-commit` hook as `text/x-shellscript`.
 
 #### `GET` `/api/refs/all`
 
-Returns issue and PR autocomplete refs: `{ kind, space_id, key, title, status, repo_name? }`.
+Returns issue and PR autocomplete refs from local storage: `{ kind, space_id, key, title, status, repo_name? }`. Team membership is read from the local cache.
 
 #### `GET`, `POST` `/api/spaces/{space_id}/git/repos`
 

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use axum::Extension;
@@ -22,10 +23,15 @@ pub struct RunningServer {
     pub local_addr: SocketAddr,
     pub store: Arc<ServerStore>,
     pub hub: Arc<RealtimeHub>,
+    connections_accepted: Arc<AtomicU64>,
     shutdown_tx: tokio::sync::oneshot::Sender<()>,
 }
 
 impl RunningServer {
+    pub fn connections_accepted(&self) -> u64 {
+        self.connections_accepted.load(Ordering::SeqCst)
+    }
+
     pub fn shutdown(self) {
         let _ = self.shutdown_tx.send(());
     }
@@ -53,6 +59,8 @@ pub async fn spawn_server(
     let router = build_router(state);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let connections_accepted = Arc::new(AtomicU64::new(0));
+    let connections_accepted_loop = connections_accepted.clone();
 
     info!("encollab-server listening on https://{} (TLS 1.3 PQ-hybrid + mTLS)", local_addr);
 
@@ -71,6 +79,7 @@ pub async fn spawn_server(
                             continue;
                         }
                     };
+                    connections_accepted_loop.fetch_add(1, Ordering::SeqCst);
                     let acceptor = acceptor.clone();
                     let router = router.clone();
                     tokio::spawn(async move {
@@ -113,6 +122,7 @@ pub async fn spawn_server(
         local_addr,
         store,
         hub,
+        connections_accepted,
         shutdown_tx,
     })
 }

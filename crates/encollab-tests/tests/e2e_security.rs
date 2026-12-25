@@ -2014,9 +2014,31 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
     }
     assert!(synced_live, "Online Bob must auto-sync team name, files, and calendar immediately when added");
 
-    // 2. Cold discovery test: Carol has NO WebSocket; calling GET /api/teams auto-syncs everything!
+    // 2. Cold discovery test: Carol has NO WebSocket. GET /api/teams returns local cache
+    // immediately and discovers/syncs the new team in the background.
     alice.add_team_member(&team_id, carol.user_id(), TeamRole::Write).await?;
     let carol_app = encollab_client::build_web_ui_router(carol.clone());
+    let resp = carol_app
+        .clone()
+        .oneshot(Request::builder().uri("/api/teams").body(Body::empty())?)
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut discovered = false;
+    for _ in 0..40 {
+        if carol.db.get_workspace(&space)?.map(|w| w.name).as_deref() == Some("AlphaTeam")
+            && carol.db.list_files(&space)?.iter().any(|f| f.path == "docs/welcome.md")
+            && carol
+                .db
+                .list_merged_calendar_events(&[])?
+                .iter()
+                .any(|e| e.title == "Kickoff")
+        {
+            discovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(discovered, "GET /api/teams must discover and sync the new team in the background");
     let resp = carol_app
         .oneshot(Request::builder().uri("/api/teams").body(Body::empty())?)
         .await?;
@@ -2024,8 +2046,6 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
     let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
     let body_str = String::from_utf8_lossy(&body);
     assert!(body_str.contains("\"name\":\"AlphaTeam\""), "unexpected /api/teams body: {body_str}");
-    assert!(carol.db.list_files(&space)?.iter().any(|f| f.path == "docs/welcome.md"));
-    assert!(carol.db.list_merged_calendar_events(&[])?.iter().any(|e| e.title == "Kickoff"));
 
     rt_bob.close();
     running.shutdown();
@@ -2455,6 +2475,92 @@ async fn test_local_api_raw_file_upload_streams_past_default_body_limit() -> any
     let (mime, downloaded) = alice.download_file(space, "docs/large stream.bin").await?;
     assert_eq!(mime, "application/octet-stream");
     assert_eq!(downloaded, payload);
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_mtls_http_reuses_connection_and_calendar_returns_local_first() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv,
+        "Alice",
+        "p",
+    )
+    .await?;
+
+    let after_register = running.connections_accepted();
+    alice.list_my_teams().await?;
+    alice.list_my_teams().await?;
+    alice.list_my_teams().await?;
+    let after_reuse = running.connections_accepted();
+    assert!(
+        after_reuse <= after_register + 1,
+        "HTTP RPCs should reuse one TLS connection, accepted {after_register} -> {after_reuse}"
+    );
+
+    let team_id = alice.create_team("SpeedTeam", "Desc", "SPD").await?;
+    let space = SpaceId::Team(team_id);
+    alice
+        .upsert_calendar_event(
+            space,
+            None,
+            None,
+            "Standup",
+            1_700_000_000_000,
+            1_700_003_600_000,
+            "UTC",
+            None,
+            30,
+            "",
+            "",
+        )
+        .await?;
+
+    let app = encollab_client::build_web_ui_router(alice.clone());
+    let started = std::time::Instant::now();
+    let resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/calendar/merged").body(Body::empty())?)
+        .await?;
+    let elapsed = started.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await?;
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(body_str.contains("Standup"), "unexpected calendar body: {body_str}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(250),
+        "calendar GET should return local events immediately, took {elapsed:?}"
+    );
+
+    let teams = app
+        .oneshot(Request::builder().uri("/api/teams").body(Body::empty())?)
+        .await?;
+    assert_eq!(teams.status(), StatusCode::OK);
+    let teams_body = axum::body::to_bytes(teams.into_body(), 1024 * 1024).await?;
+    let teams_str = String::from_utf8_lossy(&teams_body);
+    assert!(
+        teams_str.contains("SpeedTeam"),
+        "unexpected /api/teams body: {teams_str}"
+    );
 
     running.shutdown();
     Ok(())

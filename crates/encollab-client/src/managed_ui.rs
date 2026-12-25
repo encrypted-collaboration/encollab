@@ -56,7 +56,15 @@ impl ManagedState {
         // Connect live PQ-hybrid mTLS WebSocket and perform initial background sync so unlock returns immediately!
         tokio::spawn(async move {
             let personal = SpaceId::Personal(engine.user_id());
-            let teams = engine.list_my_teams().await.unwrap_or_default();
+            let mut teams = engine.cached_my_teams().unwrap_or_default();
+            if let Ok(fresh) = engine.list_my_teams().await {
+                if fresh.len() != teams.len()
+                    || fresh.iter().any(|m| !teams.iter().any(|c| c.team_id == m.team_id))
+                {
+                    engine.notify_ui("membership_changed", &engine.user_id().encode());
+                }
+                teams = fresh;
+            }
 
             if let Ok(h) = RealtimeHandle::connect(engine.clone()).await {
                 h.subscribe_space(personal);
