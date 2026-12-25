@@ -3273,3 +3273,224 @@ async fn test_mtls_http_reuses_connection_and_calendar_returns_local_first() -> 
     running.shutdown();
     Ok(())
 }
+
+async fn wait_for_team_members_refresh(engine: &ClientEngine, team_id: encollab_crypto::TeamId) {
+    let started = std::time::Instant::now();
+    let mut saw_inflight = false;
+    loop {
+        let inflight = engine.team_members_refresh_in_flight(&team_id);
+        if inflight {
+            saw_inflight = true;
+        } else if saw_inflight {
+            return;
+        } else if started.elapsed() >= std::time::Duration::from_millis(400) {
+            // Refresh never appeared in-flight: it finished before we observed it,
+            // or a concurrent caller coalesced this request.
+            return;
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(3) {
+            panic!("background team members refresh did not finish");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+fn drain_ui_events(
+    rx: &mut tokio::sync::broadcast::Receiver<encollab_client::engine::UiPushEvent>,
+) -> Vec<encollab_client::engine::UiPushEvent> {
+    let mut out = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(ev) => out.push(ev),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+        }
+    }
+    out
+}
+
+fn membership_or_event_notes(
+    events: &[encollab_client::engine::UiPushEvent],
+    team_id: &str,
+) -> Vec<String> {
+    events
+        .iter()
+        .filter(|ev| {
+            ev.space_id == team_id && (ev.kind == "membership_changed" || ev.kind == "event")
+        })
+        .map(|ev| ev.kind.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_team_members_refresh_notifies_only_when_membership_or_epoch_changes(
+) -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let (_, inv_carol) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("alice"),
+        &server_url,
+        None,
+        &inv_owner,
+        "Alice",
+        "",
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("bob"),
+        &server_url,
+        None,
+        &inv_bob,
+        "Bob",
+        "",
+    )
+    .await?;
+    let (carol, _) = ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("carol"),
+        &server_url,
+        None,
+        &inv_carol,
+        "Carol",
+        "",
+    )
+    .await?;
+
+    let team_id = alice.create_team("NotifyTeam", "", "NTF").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    let team_str = team_id.encode();
+    let members_uri = format!("/api/teams/{team_str}/members");
+    let space_members_uri = format!("/api/spaces/{team_str}/members");
+
+    // Populate Bob's cache with a cold fetch (no background notify on this path).
+    let bob_app = encollab_client::build_web_ui_router(bob.clone());
+    let cold = bob_app
+        .clone()
+        .oneshot(Request::builder().uri(&members_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(cold.status(), StatusCode::OK);
+
+    let mut ui_rx = bob.subscribe_ui_events();
+
+    // Cache hit + unchanged remote state must not emit a UI notification.
+    let cached = bob_app
+        .clone()
+        .oneshot(Request::builder().uri(&members_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(cached.status(), StatusCode::OK);
+    wait_for_team_members_refresh(&bob, team_id).await;
+    let unchanged = drain_ui_events(&mut ui_rx);
+    assert!(
+        membership_or_event_notes(&unchanged, &team_str).is_empty(),
+        "unchanged team members refresh must not notify UI, got {unchanged:?}"
+    );
+
+    let space_cached = bob_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&space_members_uri)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(space_cached.status(), StatusCode::OK);
+    wait_for_team_members_refresh(&bob, team_id).await;
+    let space_unchanged = drain_ui_events(&mut ui_rx);
+    assert!(
+        membership_or_event_notes(&space_unchanged, &team_str).is_empty(),
+        "unchanged space members refresh must not notify UI, got {space_unchanged:?}"
+    );
+
+    // Concurrent members fetches for the same team should share one background refresh.
+    let first = bob_app
+        .clone()
+        .oneshot(Request::builder().uri(&members_uri).body(Body::empty())?);
+    let second = bob_app.clone().oneshot(
+        Request::builder()
+            .uri(&space_members_uri)
+            .body(Body::empty())?,
+    );
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(first?.status(), StatusCode::OK);
+    assert_eq!(second?.status(), StatusCode::OK);
+    wait_for_team_members_refresh(&bob, team_id).await;
+    let concurrent = drain_ui_events(&mut ui_rx);
+    assert!(
+        membership_or_event_notes(&concurrent, &team_str).is_empty(),
+        "coalesced unchanged refreshes must not notify UI, got {concurrent:?}"
+    );
+
+    // Membership change: Alice adds Carol. Bob's cached snapshot is stale.
+    alice
+        .add_team_member(&team_id, carol.user_id(), TeamRole::Write)
+        .await?;
+    let stale = bob_app
+        .clone()
+        .oneshot(Request::builder().uri(&members_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(stale.status(), StatusCode::OK);
+    wait_for_team_members_refresh(&bob, team_id).await;
+    let after_add = drain_ui_events(&mut ui_rx);
+    assert!(
+        after_add
+            .iter()
+            .any(|ev| ev.kind == "membership_changed" && ev.space_id == team_str),
+        "changed membership must emit membership_changed, got {after_add:?}"
+    );
+    assert!(
+        after_add.iter().all(|ev| ev.kind != "event"),
+        "members refresh must not emit generic event notifications, got {after_add:?}"
+    );
+
+    // Follow-up fetch after the cache caught up must stay quiet.
+    let caught_up = bob_app
+        .clone()
+        .oneshot(Request::builder().uri(&members_uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(caught_up.status(), StatusCode::OK);
+    wait_for_team_members_refresh(&bob, team_id).await;
+    let after_catch_up = drain_ui_events(&mut ui_rx);
+    assert!(
+        membership_or_event_notes(&after_catch_up, &team_str).is_empty(),
+        "post-change unchanged refresh must not notify UI, got {after_catch_up:?}"
+    );
+
+    // Epoch change: removing Carol rotates the team PTK.
+    alice.remove_team_member(&team_id, carol.user_id()).await?;
+    let stale_epoch = bob_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&space_members_uri)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(stale_epoch.status(), StatusCode::OK);
+    wait_for_team_members_refresh(&bob, team_id).await;
+    let after_remove = drain_ui_events(&mut ui_rx);
+    assert!(
+        after_remove
+            .iter()
+            .any(|ev| ev.kind == "membership_changed" && ev.space_id == team_str),
+        "changed epoch/membership must emit membership_changed, got {after_remove:?}"
+    );
+
+    running.shutdown();
+    Ok(())
+}

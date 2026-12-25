@@ -83,6 +83,8 @@ pub struct ClientEngine {
     /// Last completed background sync time per space, in unix ms.
     last_sync_ms: Arc<Mutex<HashMap<String, i64>>>,
     teams_refresh_inflight: Arc<AtomicBool>,
+    /// Teams whose member list is currently being refreshed in the background.
+    team_members_refresh_inflight: Arc<Mutex<HashSet<TeamId>>>,
 }
 
 fn team_role_str(role: TeamRole) -> &'static str {
@@ -409,6 +411,7 @@ impl ClientEngine {
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
             last_sync_ms: Arc::new(Mutex::new(HashMap::new())),
             teams_refresh_inflight: Arc::new(AtomicBool::new(false)),
+            team_members_refresh_inflight: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -1331,6 +1334,28 @@ impl ClientEngine {
 
     pub fn end_teams_refresh(&self) {
         self.teams_refresh_inflight.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns true if this caller should start a background members refresh for `team_id`.
+    pub fn try_begin_team_members_refresh(&self, team_id: &TeamId) -> bool {
+        self.team_members_refresh_inflight
+            .lock()
+            .unwrap()
+            .insert(*team_id)
+    }
+
+    pub fn end_team_members_refresh(&self, team_id: &TeamId) {
+        self.team_members_refresh_inflight
+            .lock()
+            .unwrap()
+            .remove(team_id);
+    }
+
+    pub fn team_members_refresh_in_flight(&self, team_id: &TeamId) -> bool {
+        self.team_members_refresh_inflight
+            .lock()
+            .unwrap()
+            .contains(team_id)
     }
 
     /// Sync `space_id` in the background and notify the local UI when new events apply.
