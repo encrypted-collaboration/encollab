@@ -243,6 +243,97 @@ impl LocalDb {
         Ok(())
     }
 
+    pub fn get_sigchain_head(
+        &self,
+        entity_kind: &str,
+        entity_id: &str,
+    ) -> rusqlite::Result<Option<(u64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT head_seq, head_hash FROM sigchain_heads WHERE entity_kind = ?1 AND entity_id = ?2",
+                params![entity_kind, entity_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(seq, hash)| (seq.max(0) as u64, hash)))
+    }
+
+    pub fn pin_sigchain_head(
+        &self,
+        entity_kind: &str,
+        entity_id: &str,
+        head_seq: u64,
+        head_hash: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sigchain_heads (entity_kind, entity_id, head_seq, head_hash)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(entity_kind, entity_id) DO UPDATE SET
+                head_seq = excluded.head_seq,
+                head_hash = excluded.head_hash",
+            params![entity_kind, entity_id, head_seq as i64, head_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_event_log_head(&self, space_id: &SpaceId) -> rusqlite::Result<Option<(u64, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT head_seq, head_hash FROM event_log_heads WHERE space_id = ?1",
+                params![space_id.as_str_id()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(seq, hash)| (seq.max(0) as u64, hash)))
+    }
+
+    pub fn pin_event_log_head(
+        &self,
+        space_id: &SpaceId,
+        head_seq: u64,
+        head_hash: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO event_log_heads (space_id, head_seq, head_hash) VALUES (?1, ?2, ?3)
+             ON CONFLICT(space_id) DO UPDATE SET
+                head_seq = excluded.head_seq,
+                head_hash = excluded.head_hash",
+            params![space_id.as_str_id(), head_seq as i64, head_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_author_seq(&self, space_id: &SpaceId, device_id: &str) -> rusqlite::Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let seq: Option<i64> = conn
+            .query_row(
+                "SELECT last_seq FROM author_seqs WHERE space_id = ?1 AND device_id = ?2",
+                params![space_id.as_str_id(), device_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(seq.unwrap_or(0).max(0) as u64)
+    }
+
+    pub fn set_author_seq(
+        &self,
+        space_id: &SpaceId,
+        device_id: &str,
+        seq: u64,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO author_seqs (space_id, device_id, last_seq) VALUES (?1, ?2, ?3)
+             ON CONFLICT(space_id, device_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)",
+            params![space_id.as_str_id(), device_id, seq as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn record_security_alert(&self, space_id: &str, message: &str) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -2726,6 +2817,24 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             space_id TEXT NOT NULL,
             message TEXT NOT NULL,
             created_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sigchain_heads (
+            entity_kind TEXT NOT NULL,
+            entity_id TEXT NOT NULL,
+            head_seq INTEGER NOT NULL,
+            head_hash TEXT NOT NULL,
+            PRIMARY KEY (entity_kind, entity_id)
+        );
+        CREATE TABLE IF NOT EXISTS event_log_heads (
+            space_id TEXT PRIMARY KEY,
+            head_seq INTEGER NOT NULL,
+            head_hash TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS author_seqs (
+            space_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            last_seq INTEGER NOT NULL,
+            PRIMARY KEY (space_id, device_id)
         );",
     )?;
     // Safe forward migrations for existing local.sqlite databases

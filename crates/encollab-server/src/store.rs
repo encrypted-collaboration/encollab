@@ -16,8 +16,9 @@ use encollab_crypto::{
     SignedUserLink, TeamId, TeamRole, UserId, VerifiedTeamState, VerifiedUserState,
 };
 use encollab_proto::{
-    AdminTeamSummary, AdminUserSummary, GitCasRefRequest, GitCasRefResponse, InboxMessage,
-    SignedEncryptedEvent, SignedGitRefHead, SnapshotRecord, SpaceId, UserTeamMembership,
+    git_ref_sig_input, hlc_too_far_ahead, snapshot_sig_input, AdminTeamSummary, AdminUserSummary,
+    GitCasRefRequest, GitCasRefResponse, InboxMessage, SignedEncryptedEvent, SignedGitRefHead,
+    SnapshotRecord, SpaceId, UserTeamMembership, GIT_REF_DOMAIN, SNAPSHOT_DOMAIN,
 };
 
 #[derive(Debug, Error)]
@@ -213,7 +214,8 @@ impl ServerStore {
         invite_proof_tag: &[u8],
         link1: SignedUserLink,
     ) -> StoreResult<(UserId, DeviceId, ServerRole, String, String, MerkleRoot, u64)> {
-        self.register_user_with_binding(challenge_nonce, invite_proof_tag, link1, false)
+        let (csr, _) = encollab_crypto::tls::generate_client_mtls_csr()?;
+        self.register_user_with_binding(challenge_nonce, invite_proof_tag, link1, false, &csr)
     }
 
     pub fn register_user_with_binding(
@@ -222,6 +224,7 @@ impl ServerStore {
         invite_proof_tag: &[u8],
         link1: SignedUserLink,
         tls_cert_bound: bool,
+        client_csr_pem: &str,
     ) -> StoreResult<(UserId, DeviceId, ServerRole, String, String, MerkleRoot, u64)> {
         let nonce_arr: [u8; 32] = challenge_nonce
             .try_into()
@@ -343,13 +346,15 @@ impl ServerStore {
             params![user_id.encode(), link1.link_hash.to_hex(), link_bytes, leaf_idx as i64],
         )?;
 
-        let issued = self.ca.issue_device_cert(&user_id, &device_id)?;
+        let cert_pem = self
+            .ca
+            .issue_device_cert_from_csr(&user_id, &device_id, client_csr_pem)?;
         Ok((
             user_id,
             device_id,
             server_role,
-            issued.cert_pem,
-            issued.key_pem,
+            cert_pem,
+            String::new(),
             merkle_root,
             leaf_idx,
         ))
@@ -362,7 +367,16 @@ impl ServerStore {
         user_id: &UserId,
         link: SignedUserLink,
         new_device_id: DeviceId,
+        client_csr_pem: &str,
+        tls_leaf_hash: Option<Hash32>,
     ) -> StoreResult<(ServerRole, MerkleRoot, u64, String, String)> {
+        if let Some(bound) = tls_leaf_hash {
+            if bound.as_bytes() != &self.server_leaf_cert_hash {
+                return Err(StoreError::Unauthorized(
+                    "recovery request is not bound to this server certificate".into(),
+                ));
+            }
+        }
         let body = link.decode_body()?;
         if !matches!(body.signer, encollab_crypto::UserLinkSigner::PaperKey) {
             return Err(StoreError::Forbidden(
@@ -425,13 +439,15 @@ impl ServerStore {
             "INSERT OR IGNORE INTO devices (device_id, user_id, revoked) VALUES (?1, ?2, 0)",
             params![new_device_id.encode(), user_id.encode()],
         )?;
-        let issued = self.ca.issue_device_cert(user_id, &new_device_id)?;
+        let cert_pem = self
+            .ca
+            .issue_device_cert_from_csr(user_id, &new_device_id, client_csr_pem)?;
         Ok((
             str_to_role(&role_s),
             merkle_root,
             leaf_idx,
-            issued.cert_pem,
-            issued.key_pem,
+            cert_pem,
+            String::new(),
         ))
     }
 
@@ -460,7 +476,16 @@ impl ServerStore {
     // User SigChain Operations (Multi-device Provision / Revoke)
     // ========================================================================
 
-    pub fn get_user_sigchain(&self, user_id: &UserId) -> StoreResult<(ServerRole, Vec<SignedUserLink>, MerkleRoot)> {
+    pub fn get_user_sigchain(
+        &self,
+        user_id: &UserId,
+    ) -> StoreResult<(
+        ServerRole,
+        Vec<SignedUserLink>,
+        MerkleRoot,
+        Vec<u64>,
+        Vec<InclusionProof>,
+    )> {
         let conn = self.conn.lock().unwrap();
         let role_s: String = conn
             .query_row(
@@ -471,8 +496,9 @@ impl ServerStore {
             .optional()?
             .ok_or_else(|| StoreError::NotFound("user not found".into()))?;
         let links = load_user_links_locked(&conn, user_id)?;
-        let root = self.merkle.lock().unwrap().root();
-        Ok((str_to_role(&role_s), links, root))
+        let leaf_indices = load_leaf_indices_locked(&conn, "user", &user_id.encode())?;
+        let (root, proofs) = self.inclusion_proofs_locked(&leaf_indices)?;
+        Ok((str_to_role(&role_s), links, root, leaf_indices, proofs))
     }
 
     pub fn commit_user_link(
@@ -481,6 +507,7 @@ impl ServerStore {
         target_user_id: &UserId,
         link: SignedUserLink,
         issue_cert_for_device: Option<DeviceId>,
+        client_csr_pem: Option<&str>,
     ) -> StoreResult<(MerkleRoot, u64, Option<(String, String)>)> {
         if caller_user_id != target_user_id {
             return Err(StoreError::Forbidden("cannot mutate another user's sigchain".into()));
@@ -535,8 +562,13 @@ impl ServerStore {
                     "requested cert for non-active device".into(),
                 ));
             }
-            let c = self.ca.issue_device_cert(target_user_id, &new_did)?;
-            Some((c.cert_pem, c.key_pem))
+            let csr = client_csr_pem.ok_or_else(|| {
+                StoreError::BadRequest("client CSR required to issue a device certificate".into())
+            })?;
+            let cert_pem = self
+                .ca
+                .issue_device_cert_from_csr(target_user_id, &new_did, csr)?;
+            Some((cert_pem, String::new()))
         } else {
             None
         };
@@ -797,7 +829,7 @@ impl ServerStore {
         caller_user_id: &UserId,
         caller_server_role: ServerRole,
         team_id: &TeamId,
-    ) -> StoreResult<(Vec<SignedTeamLink>, MerkleRoot)> {
+    ) -> StoreResult<(Vec<SignedTeamLink>, MerkleRoot, Vec<u64>, Vec<InclusionProof>)> {
         let conn = self.conn.lock().unwrap();
         let deleted: Option<i64> = conn
             .query_row(
@@ -815,8 +847,9 @@ impl ServerStore {
             return Err(StoreError::Forbidden("not a member of this team".into()));
         }
         let links = load_team_links_locked(&conn, team_id)?;
-        let root = self.merkle.lock().unwrap().root();
-        Ok((links, root))
+        let leaf_indices = load_leaf_indices_locked(&conn, "team", &team_id.encode())?;
+        let (root, proofs) = self.inclusion_proofs_locked(&leaf_indices)?;
+        Ok((links, root, leaf_indices, proofs))
     }
 
     pub fn list_user_teams(&self, user_id: &UserId) -> StoreResult<Vec<UserTeamMembership>> {
@@ -887,6 +920,7 @@ impl ServerStore {
                     "event author does not match authenticated mTLS identity".into(),
                 ));
             }
+            self.verify_event_locked(&conn, space_id, ev)?;
             head_seq += 1;
             ev.seq = head_seq;
             let raw = to_cbor(ev)?;
@@ -916,7 +950,7 @@ impl ServerStore {
         space_id: &SpaceId,
         after_seq: u64,
         limit: u32,
-    ) -> StoreResult<(Vec<SignedEncryptedEvent>, u64)> {
+    ) -> StoreResult<(Vec<SignedEncryptedEvent>, u64, Hash32)> {
         let conn = self.conn.lock().unwrap();
         check_space_access_locked(&conn, caller, space_id, false)?;
 
@@ -928,6 +962,17 @@ impl ServerStore {
                 |r| r.get::<_, i64>(0),
             )?
             .max(0) as u64;
+        let head_event_hash = if head_seq == 0 {
+            Hash32::ZERO
+        } else {
+            let raw: Vec<u8> = conn.query_row(
+                "SELECT raw_event FROM space_events WHERE space_id = ?1 AND seq = ?2",
+                params![space_key, head_seq as i64],
+                |r| r.get(0),
+            )?;
+            let head_ev: SignedEncryptedEvent = from_cbor(&raw)?;
+            head_ev.event_hash
+        };
 
         let capped = limit.clamp(1, 500) as i64;
         let mut stmt = conn.prepare(
@@ -940,7 +985,7 @@ impl ServerStore {
         for raw in raws {
             events.push(from_cbor(&raw)?);
         }
-        Ok((events, head_seq))
+        Ok((events, head_seq, head_event_hash))
     }
 
     pub fn allocate_issue_seq(&self, caller: &UserId, team_id: &TeamId) -> StoreResult<u64> {
@@ -976,6 +1021,7 @@ impl ServerStore {
     pub fn save_snapshot(&self, caller: &UserId, rec: SnapshotRecord) -> StoreResult<()> {
         let conn = self.conn.lock().unwrap();
         check_space_access_locked(&conn, caller, &rec.space_id, true)?;
+        self.verify_snapshot_locked(&conn, &rec)?;
         let raw = to_cbor(&rec)?;
         let now = Utc::now().timestamp_millis();
         conn.execute(
@@ -1131,6 +1177,7 @@ impl ServerStore {
         if req.new_head.version != current_ver + 1 {
             return Err(StoreError::BadRequest("new_head.version must be expected_version + 1".into()));
         }
+        self.verify_git_ref_locked(&conn, &req.new_head)?;
 
         let raw = to_cbor(&req.new_head)?;
         conn.execute(
@@ -1252,6 +1299,131 @@ impl ServerStore {
             _ => None,
         };
         Ok((root, inclusion, consistency))
+    }
+
+    fn inclusion_proofs_locked(
+        &self,
+        leaf_indices: &[u64],
+    ) -> StoreResult<(MerkleRoot, Vec<InclusionProof>)> {
+        let log = self.merkle.lock().unwrap();
+        let root = log.root();
+        let mut proofs = Vec::with_capacity(leaf_indices.len());
+        for idx in leaf_indices {
+            proofs.push(log.inclusion_proof(*idx, root.tree_size)?);
+        }
+        Ok((root, proofs))
+    }
+
+    fn author_sign_key_locked(
+        conn: &Connection,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> StoreResult<encollab_crypto::HybridSignPublicKey> {
+        let links = load_user_links_locked(conn, user_id)?;
+        let state = VerifiedUserState::verify_chain(Some(user_id), &links)?;
+        state
+            .device_sign_key(device_id)
+            .cloned()
+            .ok_or_else(|| StoreError::Forbidden("author device is not active".into()))
+    }
+
+    fn current_team_head_locked(conn: &Connection, team_id: &TeamId) -> StoreResult<(u64, u32)> {
+        let (seq, epoch): (i64, i64) = conn.query_row(
+            "SELECT sigchain_head_seq, current_epoch FROM teams WHERE team_id = ?1 AND deleted = 0",
+            params![team_id.encode()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((seq.max(0) as u64, epoch.max(1) as u32))
+    }
+
+    fn verify_event_locked(
+        &self,
+        conn: &Connection,
+        space_id: &SpaceId,
+        ev: &SignedEncryptedEvent,
+    ) -> StoreResult<()> {
+        let now = Utc::now().timestamp_millis();
+        if hlc_too_far_ahead(&ev.header.hlc, now) {
+            return Err(StoreError::BadRequest("event HLC is too far in the future".into()));
+        }
+        let pk = Self::author_sign_key_locked(conn, &ev.header.author_user_id, &ev.header.author_device_id)?;
+        ev.verify_signature_only(&pk)
+            .map_err(|e| StoreError::BadRequest(format!("event signature rejected: {e}")))?;
+        if let SpaceId::Team(team_id) = space_id {
+            if ev.header.team_link_seq == 0 {
+                return Err(StoreError::BadRequest(
+                    "new team events must name a Team SigChain sequence".into(),
+                ));
+            }
+            let (head_seq, epoch) = Self::current_team_head_locked(conn, team_id)?;
+            if ev.header.team_link_seq != head_seq {
+                return Err(StoreError::BadRequest(
+                    "team event must be authorized at the current Team SigChain head".into(),
+                ));
+            }
+            if ev.header.epoch != epoch {
+                return Err(StoreError::BadRequest(
+                    "team event epoch must match the current PTK generation".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_snapshot_locked(&self, conn: &Connection, rec: &SnapshotRecord) -> StoreResult<()> {
+        let pk = Self::author_sign_key_locked(conn, &rec.author_user_id, &rec.author_device_id)?;
+        let sig_input = snapshot_sig_input(
+            &rec.space_id,
+            rec.up_to_seq,
+            rec.epoch,
+            rec.team_link_seq,
+            &rec.blob_hash,
+        );
+        pk.verify(SNAPSHOT_DOMAIN, &sig_input, &rec.signature)
+            .map_err(|e| StoreError::BadRequest(format!("snapshot signature rejected: {e}")))?;
+        if let SpaceId::Team(team_id) = rec.space_id {
+            if rec.team_link_seq == 0 {
+                return Err(StoreError::BadRequest(
+                    "new team snapshots must name a Team SigChain sequence".into(),
+                ));
+            }
+            let (head_seq, epoch) = Self::current_team_head_locked(conn, &team_id)?;
+            if rec.team_link_seq != head_seq || rec.epoch != epoch {
+                return Err(StoreError::BadRequest(
+                    "snapshot must be authorized at the current team head and epoch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_git_ref_locked(&self, conn: &Connection, head: &SignedGitRefHead) -> StoreResult<()> {
+        let pk = Self::author_sign_key_locked(conn, &head.author_user_id, &head.author_device_id)?;
+        let state_cbor = to_cbor(&head.encrypted_ref_state)?;
+        let sig_input = git_ref_sig_input(
+            &head.team_id,
+            &head.repo_id_hash,
+            &head.ref_name_hash,
+            head.version,
+            head.epoch,
+            head.team_link_seq,
+            head.author_seq,
+            &state_cbor,
+        );
+        pk.verify(GIT_REF_DOMAIN, &sig_input, &head.signature)
+            .map_err(|e| StoreError::BadRequest(format!("git ref signature rejected: {e}")))?;
+        if head.team_link_seq == 0 {
+            return Err(StoreError::BadRequest(
+                "new git refs must name a Team SigChain sequence".into(),
+            ));
+        }
+        let (team_seq, epoch) = Self::current_team_head_locked(conn, &head.team_id)?;
+        if head.team_link_seq != team_seq || head.epoch != epoch {
+            return Err(StoreError::BadRequest(
+                "git ref must be authorized at the current team head and epoch".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn append_merkle_leaf_locked(
@@ -1449,6 +1621,20 @@ fn load_or_init_secrets(
         };
 
     Ok((oprf_key, ca, server_cert_pem, server_key_pem))
+}
+
+fn load_leaf_indices_locked(
+    conn: &Connection,
+    entity_kind: &str,
+    entity_id: &str,
+) -> StoreResult<Vec<u64>> {
+    let mut stmt = conn.prepare(
+        "SELECT merkle_leaf_index FROM sigchain_links WHERE entity_kind = ?1 AND entity_id = ?2 ORDER BY seq ASC",
+    )?;
+    let rows: Vec<i64> = stmt
+        .query_map(params![entity_kind, entity_id], |r| r.get(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().map(|v| v.max(0) as u64).collect())
 }
 
 fn load_user_links_locked(conn: &Connection, user_id: &UserId) -> StoreResult<Vec<SignedUserLink>> {

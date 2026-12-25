@@ -14,8 +14,6 @@ use encollab_proto::{RealtimeClientFrame, RealtimeServerFrame, SpaceId};
 
 use crate::engine::{ClientEngine, EphemeralMessageView};
 
-const EPHEMERAL_SIG_DOMAIN: &str = "encollab-v1-ephemeral-msg";
-
 /// Active PQ-hybrid mTLS WebSocket handle for realtime event push & RAM-only ephemeral chat.
 #[derive(Clone)]
 pub struct RealtimeHandle {
@@ -83,6 +81,12 @@ impl RealtimeHandle {
                     RealtimeServerFrame::NewEvent { event } => {
                         let space_str = event.header.space_id.as_str_id();
                         let author_uid = event.header.author_user_id;
+                        if let SpaceId::Team(team_id) = event.header.space_id {
+                            if let Err(e) = engine_rx.refresh_team(&team_id).await {
+                                warn!("realtime team refresh failed: {}", e);
+                                continue;
+                            }
+                        }
                         match engine_rx.verify_and_apply_event_with_payload(&event).await {
                             Ok((applied, payload_opt)) => {
                                 if applied {
@@ -149,6 +153,9 @@ impl RealtimeHandle {
                                     }
                                 }
                                 engine_rx.notify_ui("event", &space_str);
+                                if applied {
+                                    let _ = engine_rx.sync_space(event.header.space_id).await;
+                                }
                             }
                             Err(e) => {
                                 warn!("realtime rejected invalid event: {}", e);
@@ -206,17 +213,18 @@ impl RealtimeHandle {
                             .cloned();
                         let Some(room_name) = room_name else { continue };
 
-                        // Verify sender signature against User SigChain + Team write role at epoch
-                        let Ok(user_st) = engine_rx.fetch_and_verify_user(&sender_user_id).await else {
-                            continue;
-                        };
-                        let Some(pk) = user_st.device_sign_key(&sender_device_id) else {
-                            continue;
-                        };
-                        let Ok(env_cbor) = to_cbor(&envelope) else {
-                            continue;
-                        };
-                        if pk.verify(EPHEMERAL_SIG_DOMAIN, &env_cbor, &signature).is_err() {
+                        if engine_rx
+                            .accept_ephemeral_broadcast(
+                                team_id,
+                                epoch,
+                                sender_user_id,
+                                sender_device_id,
+                                &envelope,
+                                &signature,
+                            )
+                            .await
+                            .is_err()
+                        {
                             continue;
                         }
                         let Ok(ptk) = engine_rx

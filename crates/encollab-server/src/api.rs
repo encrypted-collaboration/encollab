@@ -183,6 +183,7 @@ async fn auth_register(
             &req.invite_proof_tag,
             req.link1,
             req.tls_cert_bound,
+            &req.client_csr_pem,
         )?;
     cbor_resp(&RegisterResponse {
         user_id,
@@ -202,12 +203,15 @@ async fn auth_sigchain_get(
     Path(user_id_str): Path<String>,
 ) -> Result<Response, ApiError> {
     let target = UserId::decode(&user_id_str).map_err(StoreError::Crypto)?;
-    let (server_role, links, merkle_root) = state.store.get_user_sigchain(&target)?;
+    let (server_role, links, merkle_root, leaf_indices, inclusion_proofs) =
+        state.store.get_user_sigchain(&target)?;
     cbor_resp(&UserSigChainResponse {
         user_id: target,
         server_role,
         links,
         merkle_root,
+        leaf_indices,
+        inclusion_proofs,
     })
 }
 
@@ -219,9 +223,10 @@ async fn auth_recover(
     let device_id = req
         .issue_cert_for_device
         .ok_or_else(|| ApiError(StoreError::BadRequest("missing device_id".into())))?;
+    let csr = req.client_csr_pem.clone().unwrap_or_default();
     let (server_role, merkle_root, merkle_leaf_index, cert_pem, key_pem) = state
         .store
-        .recover_user_with_paper_key(&req.user_id, req.link, device_id)?;
+        .recover_user_with_paper_key(&req.user_id, req.link, device_id, &csr, req.tls_leaf_hash)?;
     cbor_resp(&RegisterResponse {
         user_id: req.user_id,
         device_id,
@@ -245,7 +250,13 @@ async fn user_sigchain_commit(
     let (merkle_root, leaf_idx, issued) =
         state
             .store
-            .commit_user_link(&uid, &req.user_id, req.link, req.issue_cert_for_device)?;
+            .commit_user_link(
+                &uid,
+                &req.user_id,
+                req.link,
+                req.issue_cert_for_device,
+                req.client_csr_pem.as_deref(),
+            )?;
     let (issued_cert_pem, issued_key_pem) = match issued {
         Some((c, k)) => (Some(c), Some(k)),
         None => (None, None),
@@ -265,12 +276,15 @@ async fn user_sigchain_get(
 ) -> Result<Response, ApiError> {
     let _ = require_auth(&state, &peer)?;
     let target = UserId::decode(&user_id_str).map_err(StoreError::Crypto)?;
-    let (server_role, links, merkle_root) = state.store.get_user_sigchain(&target)?;
+    let (server_role, links, merkle_root, leaf_indices, inclusion_proofs) =
+        state.store.get_user_sigchain(&target)?;
     cbor_resp(&UserSigChainResponse {
         user_id: target,
         server_role,
         links,
         merkle_root,
+        leaf_indices,
+        inclusion_proofs,
     })
 }
 
@@ -475,11 +489,14 @@ async fn team_sigchain_get(
 ) -> Result<Response, ApiError> {
     let (uid, _, role) = require_auth(&state, &peer)?;
     let team_id = TeamId::decode(&tid_str).map_err(StoreError::Crypto)?;
-    let (links, merkle_root) = state.store.get_team_sigchain(&uid, role, &team_id)?;
+    let (links, merkle_root, leaf_indices, inclusion_proofs) =
+        state.store.get_team_sigchain(&uid, role, &team_id)?;
     cbor_resp(&TeamSigChainResponse {
         team_id,
         links,
         merkle_root,
+        leaf_indices,
+        inclusion_proofs,
     })
 }
 
@@ -510,11 +527,15 @@ async fn sync_fetch(
 ) -> Result<Response, ApiError> {
     let (uid, _, _) = require_auth(&state, &peer)?;
     let req: FetchEventsRequest = decode_cbor(&body)?;
-    let (events, head_seq) =
+    let (events, head_seq, head_event_hash) =
         state
             .store
             .fetch_events(&uid, &req.space_id, req.after_seq, req.limit)?;
-    cbor_resp(&FetchEventsResponse { events, head_seq })
+    cbor_resp(&FetchEventsResponse {
+        events,
+        head_seq,
+        head_event_hash,
+    })
 }
 
 async fn sync_issue_seq(
@@ -561,6 +582,7 @@ async fn sync_upload_snapshot(
             author_device_id: req.author_device_id,
             blob_hash: req.blob_hash,
             signature: req.signature,
+            team_link_seq: req.team_link_seq,
         },
     )?;
     Ok(StatusCode::NO_CONTENT.into_response())

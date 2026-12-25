@@ -94,6 +94,13 @@ impl SpaceId {
     }
 }
 
+/// Maximum allowed HLC clock skew into the future (15 minutes).
+pub const HLC_MAX_FUTURE_MS: i64 = 15 * 60 * 1000;
+
+pub fn hlc_too_far_ahead(hlc: &HlcTimestamp, now_ms: i64) -> bool {
+    hlc.wall_ms > now_ms.saturating_add(HLC_MAX_FUTURE_MS)
+}
+
 /// Metadata header of a signed encrypted event (visible to server for routing/verification,
 /// containing ZERO plaintext user/team/content metadata).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +114,12 @@ pub struct SignedEventHeader {
     pub parent_hashes: Vec<Hash32>,
     /// BLAKE3 hash of the encrypted envelope (binds signature to exact ciphertext).
     pub envelope_hash: Hash32,
+    /// Team SigChain sequence that authorized this write. `0` is the legacy rule.
+    #[serde(default)]
+    pub team_link_seq: u64,
+    /// Per-device monotonic counter signed into the header so gaps are visible.
+    #[serde(default)]
+    pub author_seq: u64,
 }
 
 /// Wire format stored on the untrusted server and fanned out over mTLS.
@@ -131,6 +144,8 @@ impl SignedEncryptedEvent {
         author_user_id: UserId,
         author_device: &DeviceKeypair,
         parent_hashes: Vec<Hash32>,
+        team_link_seq: u64,
+        author_seq: u64,
         payload: &EventPayload,
     ) -> Result<Self, CryptoError> {
         let event_key = epoch_root_key.derive_subkey("encollab-v1-event-log");
@@ -148,6 +163,8 @@ impl SignedEncryptedEvent {
             author_device_id: author_device.device_id(),
             parent_hashes,
             envelope_hash,
+            team_link_seq,
+            author_seq,
         };
         let header_cbor = to_cbor(&header)?;
         let signature = author_device.sign.sign(SIGNED_EVENT_DOMAIN, &header_cbor)?;
@@ -195,6 +212,65 @@ impl SignedEncryptedEvent {
         let plaintext = aead_decrypt(&event_key, &aad, &self.envelope)?;
         from_cbor(&plaintext)
     }
+
+    /// Verify header/envelope hashes and the author signature without decrypting.
+    pub fn verify_signature_only(
+        &self,
+        author_device_sign_pk: &HybridSignPublicKey,
+    ) -> Result<(), CryptoError> {
+        let env_cbor = to_cbor(&self.envelope)?;
+        let computed_env_hash = Hash32::hash_domain("encollab-v1-event-env", &env_cbor);
+        if computed_env_hash != self.header.envelope_hash {
+            return Err(CryptoError::Verification(
+                "event envelope_hash mismatch".into(),
+            ));
+        }
+        let header_cbor = to_cbor(&self.header)?;
+        let computed_event_hash = Hash32::hash_domain(SIGNED_EVENT_DOMAIN, &header_cbor);
+        if computed_event_hash != self.event_hash {
+            return Err(CryptoError::Verification("event_hash mismatch".into()));
+        }
+        author_device_sign_pk.verify(SIGNED_EVENT_DOMAIN, &header_cbor, &self.signature)?;
+        Ok(())
+    }
+}
+
+pub fn snapshot_sig_input(
+    space_id: &SpaceId,
+    up_to_seq: u64,
+    epoch: u32,
+    team_link_seq: u64,
+    blob_hash: &Hash32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(space_id.as_str_id().as_bytes());
+    out.extend_from_slice(&up_to_seq.to_be_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&team_link_seq.to_be_bytes());
+    out.extend_from_slice(blob_hash.as_bytes());
+    out
+}
+
+pub fn git_ref_sig_input(
+    team_id: &TeamId,
+    repo_id_hash: &Hash32,
+    ref_name_hash: &Hash32,
+    version: u64,
+    epoch: u32,
+    team_link_seq: u64,
+    author_seq: u64,
+    encrypted_ref_state_cbor: &[u8],
+) -> Vec<u8> {
+    let mut sig_input = Vec::new();
+    sig_input.extend_from_slice(team_id.as_bytes());
+    sig_input.extend_from_slice(repo_id_hash.as_bytes());
+    sig_input.extend_from_slice(ref_name_hash.as_bytes());
+    sig_input.extend_from_slice(&version.to_be_bytes());
+    sig_input.extend_from_slice(&epoch.to_be_bytes());
+    sig_input.extend_from_slice(&team_link_seq.to_be_bytes());
+    sig_input.extend_from_slice(&author_seq.to_be_bytes());
+    sig_input.extend_from_slice(encrypted_ref_state_cbor);
+    sig_input
 }
 
 fn event_aad(
@@ -525,6 +601,12 @@ pub struct SignedGitRefHead {
     /// Encrypted payload containing `{ ref_name, target_oid, pack_refs: [(blob_hash, wrapped_pack_key, size)] }`.
     pub encrypted_ref_state: EncryptedEnvelope,
     pub signature: HybridSignature,
+    /// Team SigChain sequence that authorized this ref update. `0` is the legacy rule.
+    #[serde(default)]
+    pub team_link_seq: u64,
+    /// Per-device monotonic counter signed into the ref head.
+    #[serde(default)]
+    pub author_seq: u64,
 }
 
 /// Decrypted Git ref state inside `SignedGitRefHead::encrypted_ref_state`.
