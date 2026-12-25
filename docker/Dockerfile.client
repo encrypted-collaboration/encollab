@@ -27,6 +27,7 @@ FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates git && rm -rf /var/lib/apt/lists/*
 RUN useradd -r -u 10002 -m encollab
 COPY --from=builder /src/target/release/encollab-client /usr/local/bin/encollab-client
+COPY LICENSE /usr/share/licenses/encollab/LICENSE
 RUN mkdir -p /data && chown encollab:encollab /data
 USER encollab
 EXPOSE 8080

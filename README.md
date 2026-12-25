@@ -387,3 +387,10 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 | `docs/local-api.md` | Generated unlocked-client HTTP API (`/api`, `/api/ws`, `/git`) used by the Web UI and local tools |
 | `deploy/` | Linux systemd unit (`encollab-server.service`) and install/upgrade script (`install-server.sh`) |
 | `docker/` | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client` |
+| `LICENSE` | BSD 3-Clause license |
+
+---
+
+## License
+
+This project is licensed under the BSD 3-Clause License. See [`LICENSE`](LICENSE).
