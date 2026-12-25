@@ -33,7 +33,14 @@ const EMBED_ONBOARDING_HTML: &str = include_str!("../../../web/onboarding.html")
 const EMBED_APP_CSS: &str = include_str!("../../../web/app.css");
 const EMBED_APP_JS: &str = include_str!("../../../web/app.js");
 const EMBED_SHEET_JS: &str = include_str!("../../../web/sheet.js");
+const EMBED_CSP_JS: &str = include_str!("../../../web/csp.js");
+const EMBED_ONBOARDING_CSS: &str = include_str!("../../../web/onboarding.css");
+const EMBED_ONBOARDING_JS: &str = include_str!("../../../web/onboarding.js");
 const EMBED_FAVICON_SVG: &str = include_str!("../../../web/favicon.svg");
+
+/// Strict CSP for HTML, static assets, API, Git, setup, and error responses.
+/// File preview/download handlers may set a stricter policy; middleware leaves those intact.
+pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
 
 /// Workspace crate version from Cargo.toml, injected into the served Web UI.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -77,6 +84,9 @@ impl WebAssets {
             "app.css" => EMBED_APP_CSS.to_string(),
             "app.js" => EMBED_APP_JS.to_string(),
             "sheet.js" => EMBED_SHEET_JS.to_string(),
+            "csp.js" => EMBED_CSP_JS.to_string(),
+            "onboarding.css" => EMBED_ONBOARDING_CSS.to_string(),
+            "onboarding.js" => EMBED_ONBOARDING_JS.to_string(),
             "favicon.svg" => EMBED_FAVICON_SVG.to_string(),
             _ => String::new(),
         });
@@ -336,9 +346,24 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/assets/app.css", get(serve_css))
         .route("/assets/app.js", get(serve_js))
         .route("/assets/sheet.js", get(serve_sheet_js))
+        .route("/assets/csp.js", get(serve_csp_js))
+        .route("/assets/onboarding.css", get(serve_onboarding_css))
+        .route("/assets/onboarding.js", get(serve_onboarding_js))
         .route("/favicon.svg", get(serve_favicon))
         .merge(api_router)
+        .layer(middleware::from_fn(csp_middleware))
         .with_state(state)
+}
+
+pub async fn csp_middleware(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    if !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(STRICT_CSP),
+        );
+    }
+    resp
 }
 
 async fn local_auth_middleware(
@@ -432,13 +457,7 @@ fn internal_err(e: impl std::fmt::Display) -> (StatusCode, String) {
 }
 
 async fn serve_index(State(st): State<WebUiState>) -> impl IntoResponse {
-    (
-        [(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:",
-        )],
-        Html(st.assets.load("index.html")),
-    )
+    Html(st.assets.load("index.html"))
 }
 
 async fn serve_css(State(st): State<WebUiState>) -> impl IntoResponse {
@@ -465,6 +484,33 @@ async fn serve_sheet_js(State(st): State<WebUiState>) -> impl IntoResponse {
             "application/javascript; charset=utf-8",
         )],
         st.assets.load("sheet.js"),
+    )
+}
+
+async fn serve_csp_js(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        st.assets.load("csp.js"),
+    )
+}
+
+async fn serve_onboarding_css(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        st.assets.load("onboarding.css"),
+    )
+}
+
+async fn serve_onboarding_js(State(st): State<WebUiState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        st.assets.load("onboarding.js"),
     )
 }
 

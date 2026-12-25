@@ -892,6 +892,10 @@ async fn test_web_ui_xss_sandbox_headers_on_uploaded_html_svg() -> anyhow::Resul
     assert_eq!(pdf_resp.headers().get(header::CONTENT_TYPE).unwrap(), "application/pdf");
     assert_eq!(pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(), "inline");
     assert_eq!(pdf_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(
+        pdf_resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        "frame-ancestors 'self'"
+    );
 
     running.shutdown();
     Ok(())
@@ -1191,6 +1195,96 @@ async fn test_local_api_csrf_auth_enforcement() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(r3.status(), StatusCode::OK);
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_strict_csp_on_local_ui_and_api_responses() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(&server_dir, &["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) =
+        ClientEngine::register_with_invite(&tmp.path().join("a"), &server_url, &ca_pem, &inv, "A", "p")
+            .await?;
+    let token = alice.local_api_token();
+    let app = encollab_client::web_ui::build_web_ui_router_with_state(
+        encollab_client::web_ui::WebUiState {
+            engine: alice,
+            realtime: Default::default(),
+            assets: Default::default(),
+            require_auth: true,
+        },
+    );
+
+    let expected = encollab_client::web_ui::STRICT_CSP;
+    assert!(!expected.contains("unsafe-inline"));
+    assert!(!expected.contains("unsafe-eval"));
+
+    for uri in ["/", "/assets/app.css", "/assets/app.js", "/assets/csp.js", "/favicon.svg"] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            expected,
+            "{uri}"
+        );
+    }
+
+    let unauth = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/me").body(Body::empty())?)
+        .await?;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        expected
+    );
+
+    let me = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/me")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(me.status(), StatusCode::OK);
+    assert_eq!(
+        me.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        expected
+    );
+
+    let missing = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/does-not-exist")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        missing
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        expected
+    );
 
     running.shutdown();
     Ok(())

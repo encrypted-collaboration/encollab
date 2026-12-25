@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
 use axum::http::{header, StatusCode};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -18,7 +19,7 @@ use encollab_proto::SpaceId;
 
 use crate::engine::{keystore_has_no_passphrase, ClientEngine};
 use crate::realtime_client::RealtimeHandle;
-use crate::web_ui::{build_web_ui_router_with_state, WebAssets, WebUiState};
+use crate::web_ui::{build_web_ui_router_with_state, csp_middleware, WebAssets, WebUiState};
 
 #[derive(Clone)]
 struct PendingPaperKey {
@@ -253,7 +254,10 @@ pub async fn serve_managed_web_ui(
         .route("/setup/pair/complete", post(setup_pair_complete))
         .route("/setup/paper-key-ack", post(setup_paper_key_ack))
         .route("/favicon.svg", get(serve_favicon))
+        .route("/assets/onboarding.css", get(serve_onboarding_css))
+        .route("/assets/onboarding.js", get(serve_onboarding_js))
         .fallback(dispatch_to_unlocked_or_onboarding)
+        .layer(middleware::from_fn(csp_middleware))
         .with_state(state);
 
     let listener = match TcpListener::bind(bind_addr).await {
@@ -288,6 +292,23 @@ async fn serve_favicon(State(st): State<ManagedState>) -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "image/svg+xml")],
         st.assets.load("favicon.svg"),
+    )
+}
+
+async fn serve_onboarding_css(State(st): State<ManagedState>) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+        st.assets.load("onboarding.css"),
+    )
+}
+
+async fn serve_onboarding_js(State(st): State<ManagedState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )],
+        st.assets.load("onboarding.js"),
     )
 }
 
@@ -499,14 +520,7 @@ async fn dispatch_to_unlocked_or_onboarding(
 ) -> Response {
     let paper_pending = st.pending_paper.read().unwrap().is_some();
     if paper_pending {
-        return (
-            [(
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'self' blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
-            )],
-            Html(st.assets.load("onboarding.html")),
-        )
-            .into_response();
+        return Html(st.assets.load("onboarding.html")).into_response();
     }
     let maybe = st
         .inner
@@ -526,13 +540,6 @@ async fn dispatch_to_unlocked_or_onboarding(
         }
         resp
     } else {
-        (
-            [(
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'self' blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:",
-            )],
-            Html(st.assets.load("onboarding.html")),
-        )
-            .into_response()
+        Html(st.assets.load("onboarding.html")).into_response()
     }
 }

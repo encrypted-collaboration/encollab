@@ -41,6 +41,48 @@ aside {
   flex: none;
 }
 .brand h3 { margin: 0; font-size: 16px; letter-spacing: -0.02em; }
+.brand-ver { font-size: 11px; }
+.hidden { display: none !important; }
+.hidden-inline { display: none; margin-left: 4px; }
+.u-hidden-block { display: none; }
+.u-row-between { display: flex; justify-content: space-between; }
+.u-mt-14 { margin-top: 14px; }
+.u-mt-10 { margin-top: 10px; }
+.u-mt-8 { margin-top: 8px; }
+.u-mt-6 { margin-top: 6px; }
+.u-mt-4 { margin-top: 4px; }
+.u-mt-0 { margin-top: 0; }
+.u-mb-10 { margin-bottom: 10px; }
+.u-mb-8 { margin-bottom: 8px; }
+.u-mb-4 { margin-bottom: 4px; }
+.u-m-0 { margin: 0; }
+.u-my-4 { margin: 4px 0; }
+.u-accent { color: var(--accent-hi); }
+.u-fs-11 { font-size: 11px; }
+.u-fs-11-5 { font-size: 11.5px; }
+.u-fs-12 { font-size: 12px; }
+.u-fs-12-5 { font-size: 12.5px; }
+.u-fs-16 { font-size: 16px; }
+.u-pointer { cursor: pointer; }
+.u-ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.u-pad-sm { padding: 1px 6px; }
+.u-pad-xs { padding: 0 5px; }
+.u-w-auto { width: auto; }
+.u-w-120 { width: 120px; }
+.u-w-140 { width: 140px; }
+.u-w-180 { width: 180px; }
+.u-w-220 { width: 220px; }
+.u-flex-end { display: flex; justify-content: flex-end; }
+.u-center { text-align: center; }
+.u-img-preview { max-width: 100%; max-height: 76vh; border-radius: 6px; }
+.u-pdf-frame { width: 100%; height: 76vh; border: 0; border-radius: 6px; background: #fff; }
+.u-space-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.u-nowrap { white-space: nowrap; }
+.u-gap-6 { gap: 6px; }
+.u-minw-0 { min-width: 0; }
+.u-flex-1 { flex: 1; }
+.u-max-480 { max-width: 480px; }
+.u-sheet-svg { width: 100%; height: auto; display: block; }
 .me-card {
   background: var(--panel-2);
   border: 1px solid var(--border);
@@ -830,3 +872,86 @@ a.ref-pill {
   100% { transform: scale(1); }
 }
 .notif-btn.pulse { animation: notifPulse 0.35s ease; }
+
+/* generated CSP-safe leftovers */
+.u-07834bfd { max-height:70vh }
+.u-0e0653f0 { padding:1px 5px }
+.u-14334d3d { padding:12px 4px;font-size:12.5px }
+.u-19fb48c1 { min-width:0;flex:1 }
+.u-1d906989 { height:4px }
+.u-22bf5aea { width:310px }
+.u-249d0105 { margin:0 0 12px }
+.u-264ac676 { max-height:66vh }
+.u-28c0f6ec { width:160px }
+.u-299d3b0b { justify-content:space-between;margin-top:4px }
+.u-2b8e234e { font-size:12px;margin-top:10px }
+.u-2bbf1ee7 { width:105px;padding:3px 6px;font-size:12px }
+.u-2dc1f9bf { justify-content:space-between;margin-bottom:24px }
+.u-314d1efc { justify-content:flex-end;margin-bottom:10px }
+.u-33ad0287 { font-size:12px;margin-top:3px }
+.u-391ef124 { margin-left:6px }
+.u-46cec891 { margin-left:4px }
+.u-46d6d52f { font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
+.u-4e420aff { margin-bottom:6px }
+.u-56f43562 { margin-top:12px }
+.u-59eddc67 { flex:1;min-width:0 }
+.u-5de693e6 { color:#ffa198 }
+.u-5e0faad2 { font-size:13px }
+.u-6274515c { justify-content:space-between;margin-bottom:4px;cursor:pointer }
+.u-62da0679 { flex-wrap:wrap }
+.u-6c0d09d5 { flex:1;min-width:220px }
+.u-6d000617 { margin-left:auto }
+.u-70179e30 { font-size:12px;margin-top:4px }
+.u-7382dcfc { max-height:none }
+.u-7e1da21a { white-space:pre-wrap;max-height:none }
+.u-80b3d5a0 { font-size:12px;margin:4px 0;cursor:pointer }
+.u-82ab29cf { display:none;margin-top:10px }
+.u-82b9d861 { width:32px }
+.u-8528ee66 { display:flex;align-items:flex-end;gap:6px }
+.u-8566b22b { margin-top:12px;margin-bottom:0 }
+.u-88379e94 { max-height:65vh }
+.u-8d2c7096 { font-size:12px;margin-bottom:8px }
+.u-90ef6d2b { margin-top:6px;font-size:12.5px }
+.u-97da490d { display:inline-block;padding:4px 8px;background:#1b2430;border:1px solid var(--border);border-radius:6px;font-size:12px }
+.u-98d427d5 { flex:1;display:flex;flex-direction:column;justify-content:center;max-width:960px;margin:0 auto;width:100% }
+.u-99437b17 { justify-content:space-between;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border) }
+.u-9f6abd12 { justify-content:space-between;margin-top:6px }
+.u-a53c91a1 { max-width:460px;font-weight:600;font-size:15px }
+.u-a665878d { justify-content:space-between;margin:3px 0 }
+.u-a8a66962 { justify-content:space-between;padding-bottom:6px;border-bottom:1px solid var(--border) }
+.u-a9aa07a5 { margin:0;font-size:17px }
+.u-a9b8ee5c { padding:6px 8px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px }
+.u-af43a5eb { margin-bottom:6px;cursor:pointer }
+.u-b0f7af96 { justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border) }
+.u-b44e0289 { display:flex;flex-direction:column;gap:8px;margin-bottom:10px }
+.u-b58bbda9 { margin-bottom:4px;cursor:pointer }
+.u-b59a4174 { color:inherit;text-decoration:none;flex:1;min-width:0 }
+.u-b90a9750 { font-size:12px;text-align:center;margin-top:8px }
+.u-bbd5bebc { width:120px;padding:3px 6px;font-size:12px }
+.u-bcd69d14 { display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px }
+.u-c00d3912 { margin-top:3px }
+.u-c1fafc23 { margin:6px 0 }
+.u-c6fffdfe { width:130px }
+.u-c797a7a5 { color:var(--accent-hi);cursor:pointer }
+.u-d005d945 { font-size:12px;margin-left:6px }
+.u-d287e9df { font-size:24px;line-height:1.6 }
+.u-d32a10ce { width:auto;min-width:130px;padding:3px 8px;font-size:12px }
+.u-d44f6d7d { margin-bottom:3px }
+.u-d634c3dc { color:var(--warn);font-size:12px }
+.u-d6758a1e { margin:0 0 14px }
+.u-d764ff7b { justify-content:flex-end;margin-top:6px }
+.u-dcc7e813 { font-size:48px;margin:0 0 20px }
+.u-dcd4e13b { font-size:15px;color:var(--accent-hi);margin-bottom:6px }
+.u-ddb0ba21 { font-size:15px;color:var(--accent-hi) }
+.u-de00808e { font-size:15px }
+.u-e03758f5 { min-height:110px;max-height:none }
+.u-e07e818b { margin-left:6px;font-size:16px }
+.u-e2c960fb { padding:8px }
+.u-e858d9ef { max-height:240px;margin-bottom:10px;white-space:pre-wrap }
+.u-ed72be4f { width:92px;padding:3px 6px;font-size:12px }
+.u-ee464f59 { min-height:auto;max-height:none }
+.u-efea1db0 { justify-content:space-between;margin-top:8px }
+.u-f20dcd8a { max-height:150px;margin-top:8px }
+.u-f5605611 { width:95px }
+.u-f5d531cb { font-size:11.5px;margin:4px 0 2px }
+.u-fda853c7 { font-size:12px;max-height:220px;overflow:auto }

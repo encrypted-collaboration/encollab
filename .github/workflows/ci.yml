@@ -32,6 +32,8 @@ jobs:
           node --check web/app.js
           node --check web/sheet.js
           node --check web/sheet.test.js
+          node --check web/csp.js
+          node --check web/onboarding.js
 
       - name: Check generated local API docs
         run: python3 scripts/generate_local_api_docs.py --check

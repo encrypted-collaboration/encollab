@@ -356,14 +356,14 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 
 ## Development & Testing
 
-- **Hot-reload Web UI:** pass `--web-dir ./web` to `encollab-client serve` so edits to `web/{index.html,onboarding.html,app.css,app.js,sheet.js,favicon.svg}` apply immediately on browser refresh without recompiling Rust. Release builds embed `web/` into the binary via `include_str!`.
+- **Hot-reload Web UI:** pass `--web-dir ./web` to `encollab-client serve` so edits to `web/{index.html,onboarding.html,onboarding.css,onboarding.js,app.css,app.js,sheet.js,csp.js,favicon.svg}` apply immediately on browser refresh without recompiling Rust. Release builds embed `web/` into the binary via `include_str!`.
 - **Test suite:** runs unit tests (`encollab-crypto`, `encollab-proto`) plus end-to-end security and collaboration integration tests (`encollab-tests`):
   ```bash
   cargo test --workspace
   ```
 - **JS syntax check:**
   ```bash
-  node --check web/app.js && node --check web/sheet.js
+  node --check web/app.js && node --check web/sheet.js && node --check web/csp.js && node --check web/onboarding.js
   ```
 - **Local HTTP API docs:** checked in at [`docs/local-api.md`](docs/local-api.md). They are generated from the unlocked client route definitions in `crates/encollab-client/src/web_ui.rs` plus notes in `scripts/local_api_catalog.py`:
   ```bash
@@ -383,7 +383,7 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 | `crates/encollab-server` | Zero-knowledge SQLite + blob store, OPRF invite verifier, Merkle log, Owner Admin API, RAM-only WebSocket relay & eviction |
 | `crates/encollab-client` | Keystore (Argon2id or unlocked `0600` keyfile), TLS transport, realtime client, deterministic SQLite reducer + `yrs` CRDTs, Git Smart HTTP bridge, managed onboarding/unlock router, local Web UI API |
 | `crates/encollab-tests` | End-to-end security and collaboration integration tests |
-| `web/` | Single-page Web UI (`index.html`, `onboarding.html`, `app.css`, `app.js`, `sheet.js`) |
+| `web/` | Single-page Web UI (`index.html`, `onboarding.html`, `onboarding.css`, `onboarding.js`, `app.css`, `app.js`, `sheet.js`, `csp.js`) |
 | `docs/local-api.md` | Generated unlocked-client HTTP API (`/api`, `/api/ws`, `/git`) used by the Web UI and local tools |
 | `deploy/` | Linux systemd unit (`encollab-server.service`) and install/upgrade script (`install-server.sh`) |
 | `docker/` | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client` |
