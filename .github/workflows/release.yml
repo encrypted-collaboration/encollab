@@ -95,14 +95,14 @@ jobs:
           mkdir -p dist-server dist-client stage-server stage-client
 
           cp target/x86_64-unknown-linux-musl/release/encollab-server stage-server/
-          cp README.md stage-server/
+          cp README.md LICENSE stage-server/
           cp deploy/encollab-server.service stage-server/
           cp deploy/install-server.sh stage-server/
           chmod +x stage-server/install-server.sh
           tar -C stage-server -czf "dist-server/encollab-server-${TAG}-x86_64-linux-musl.tar.gz" .
 
           cp target/x86_64-unknown-linux-musl/release/encollab-client stage-client/
-          cp README.md stage-client/
+          cp README.md LICENSE stage-client/
           tar -C stage-client -czf "dist-client/encollab-client-${TAG}-x86_64-linux-musl.tar.gz" .
 
       - name: Upload Linux server artifact
@@ -162,11 +162,11 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist-server, dist-client, stage-server, stage-client | Out-Null
 
           Copy-Item target/x86_64-pc-windows-msvc/release/encollab-server.exe stage-server/
-          Copy-Item README.md stage-server/
+          Copy-Item README.md, LICENSE stage-server/
           Compress-Archive -Path stage-server/* -DestinationPath "dist-server/encollab-server-$tag-x86_64-windows.zip" -Force
 
           Copy-Item target/x86_64-pc-windows-msvc/release/encollab-client.exe stage-client/
-          Copy-Item README.md stage-client/
+          Copy-Item README.md, LICENSE stage-client/
           Compress-Archive -Path stage-client/* -DestinationPath "dist-client/encollab-client-$tag-x86_64-windows.zip" -Force
 
       - name: Upload Windows server artifact
@@ -240,11 +240,11 @@ jobs:
           mkdir -p dist-server dist-client stage-server stage-client
 
           cp target/aarch64-apple-darwin/release/encollab-server stage-server/
-          cp README.md stage-server/
+          cp README.md LICENSE stage-server/
           tar -C stage-server -czf "dist-server/encollab-server-${TAG}-aarch64-apple-darwin.tar.gz" .
 
           cp target/aarch64-apple-darwin/release/encollab-client stage-client/
-          cp README.md stage-client/
+          cp README.md LICENSE stage-client/
           tar -C stage-client -czf "dist-client/encollab-client-${TAG}-aarch64-apple-darwin.tar.gz" .
 
       - name: Upload macOS server artifact
