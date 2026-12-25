@@ -4908,14 +4908,26 @@ async function renderAdmin(el) {
   el.innerHTML = `
     <div class="card">
       <h4>Owner Admin — Invites (Non-Owner Only; Server Stores Verifiers Only)</h4>
-      <div class="row-wrap u-mb-10">
-        <select id="invRole" class="u-w-140">
-          <option value="ordinary">ordinary</option>
-          <option value="super">super</option>
-        </select>
-        <input id="invUses" type="number" min="1" value="1" title="Max uses" placeholder="Uses" class="u-f5605611" />
-        <input id="invExp" type="number" min="1" value="24" title="Expiry hours (blank = never)" placeholder="Hours (optional)" class="u-c6fffdfe" />
-        <button class="primary" data-ui-click="[&quot;adminCreateInvite&quot;]">Create Invite</button>
+      <div class="invite-create-form u-mb-10">
+        <div class="invite-create-field">
+          <label class="field-label" for="invRole">Role</label>
+          <select id="invRole">
+            <option value="ordinary">ordinary</option>
+            <option value="super">super</option>
+          </select>
+          <div class="invite-create-help">ordinary can join. super can also create teams.</div>
+        </div>
+        <div class="invite-create-field">
+          <label class="field-label" for="invUses">Max uses</label>
+          <input id="invUses" type="number" min="1" value="1" />
+          <div class="invite-create-help">How many accounts can register with this code.</div>
+        </div>
+        <div class="invite-create-field">
+          <label class="field-label" for="invExp">Hours valid</label>
+          <input id="invExp" type="number" min="1" value="24" placeholder="Blank = never expires" />
+          <div class="invite-create-help">Leave blank so the invite never expires. Default is 24 hours.</div>
+        </div>
+        <button class="primary invite-create-submit" data-ui-click="[&quot;adminCreateInvite&quot;]">Create Invite</button>
       </div>
       <div class="muted u-8d2c7096">Owner invites can only be created via the server CLI for security.</div>
       ${newCode ? `
