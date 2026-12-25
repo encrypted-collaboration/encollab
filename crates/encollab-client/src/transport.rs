@@ -7,6 +7,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use tracing::{trace, debug};
 
 use encollab_crypto::tls::{
     build_client_tls_config_with_trust, parse_certs_pem, ServerTrust,
@@ -193,6 +194,7 @@ impl MtlsClient {
         content_type: &str,
         body: Bytes,
     ) -> TransportResult<Bytes> {
+        debug!("Sending request to server {} {}", method, path);
         let addr = format!("{}:{}", self.host, self.port);
         let tcp = TcpStream::connect(&addr).await?;
         let server_name = ServerName::try_from(self.host.clone())
@@ -226,6 +228,7 @@ impl MtlsClient {
             tokio::spawn(async move {
                 let _ = conn.await;
             });
+            trace!("handshook v2 {}", path);
             sender
                 .send_request(req)
                 .await
@@ -237,11 +240,13 @@ impl MtlsClient {
             tokio::spawn(async move {
                 let _ = conn.await;
             });
+            trace!("handshook v1 {}", path);
             sender
                 .send_request(req)
                 .await
                 .map_err(|e| TransportError::Http(format!("h1 send: {e}")))?
         };
+        trace!("Request to server completed {}", path);
 
         let status = resp.status();
         let collected = resp

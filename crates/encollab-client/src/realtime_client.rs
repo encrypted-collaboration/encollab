@@ -7,7 +7,7 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{info, warn};
+use tracing::{info, warn, debug};
 
 use encollab_crypto::{aead_decrypt, from_cbor, to_cbor, Hash32, TeamId};
 use encollab_proto::{RealtimeClientFrame, RealtimeServerFrame, SpaceId};
@@ -62,6 +62,7 @@ impl RealtimeHandle {
         let join_handle = tokio::spawn(async move {
             let writer = tokio::spawn(async move {
                 while let Some(frame) = rx.recv().await {
+                    debug!("sending frame to server");
                     if let Ok(bytes) = to_cbor(&frame) {
                         if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
                             break;
@@ -77,6 +78,7 @@ impl RealtimeHandle {
                 let Ok(frame) = from_cbor::<RealtimeServerFrame>(&data) else {
                     continue;
                 };
+                debug!("received realtime frame from server {:?}", frame);
                 match frame {
                     RealtimeServerFrame::NewEvent { event } => {
                         let space_str = event.header.space_id.as_str_id();

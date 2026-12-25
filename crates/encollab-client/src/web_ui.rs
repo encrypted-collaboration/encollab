@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -13,6 +14,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tracing::{debug,trace};
 
 use encollab_crypto::{DeviceId, ServerRole, TeamId, TeamRole, UserId};
 use encollab_proto::{
@@ -361,6 +363,8 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
 }
 
 pub async fn csp_middleware(req: Request, next: Next) -> Response {
+    debug!("{} started", req.uri());
+    let now = Instant::now();
     let mut resp = next.run(req).await;
     if !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
         resp.headers_mut().insert(
@@ -368,6 +372,7 @@ pub async fn csp_middleware(req: Request, next: Next) -> Response {
             HeaderValue::from_static(STRICT_CSP),
         );
     }
+    trace!("{} completed in {} ms",resp.status(), now.elapsed().as_millis());
     resp
 }
 
@@ -537,6 +542,7 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
     let send_task = tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
             if let Ok(txt) = serde_json::to_string(&ev) {
+                debug!("websocket send {}", txt);
                 if ws_tx.send(Message::Text(txt.into())).await.is_err() {
                     break;
                 }
