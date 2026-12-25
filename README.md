@@ -63,32 +63,26 @@ Stop or remove it later with `Stop-ScheduledTask -TaskName "encollab-server"` or
 tar -xzf encollab-client-<tag>-x86_64-linux-musl.tar.gz
 sudo install -m 0755 encollab-client /usr/local/bin/encollab-client
 
-encollab-client serve \
-  --data-dir ~/.local/share/encollab \
-  --bind 127.0.0.1:8080 \
-  --server-url https://your.server.example:8443
+encollab-client --server-url https://your.server.example:8443
 ```
 
-Open **`http://127.0.0.1:8080`**, enter your invite code and display name (passphrase is optional — leave blank to stay unlocked on a trusted device), click **Register**, and save your **24-word Backup Paper Key**.
+The client stores data in `~/.encollab_client`, starts the local UI, and opens your browser. Enter your invite code and display name (passphrase is optional — leave blank to stay unlocked on a trusted device), click **Register**, and save your **24-word Backup Paper Key**. Use `--no-open` if you do not want the browser to open automatically.
 
 ### Client — Windows x64
 
 Extract `encollab-client-<tag>-x86_64-windows.zip`, then in PowerShell:
 
 ```powershell
-.\encollab-client.exe serve `
-  --data-dir "$env:APPDATA\encollab" `
-  --bind 127.0.0.1:8080 `
-  --server-url https://your.server.example:8443
+.\encollab-client.exe --server-url https://your.server.example:8443
 ```
 
-Open **`http://127.0.0.1:8080`** to register or unlock.
+The client stores data in `%USERPROFILE%\.encollab_client`, starts the local UI, and opens your browser to register or unlock.
 
 To start automatically at logon (optional, in PowerShell):
 
 ```powershell
 $action  = New-ScheduledTaskAction -Execute "C:\encollab\encollab-client.exe" `
-  -Argument "serve --data-dir `"$env:APPDATA\encollab`" --bind 127.0.0.1:8080 --server-url https://your.server.example:8443"
+  -Argument "--server-url https://your.server.example:8443"
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName "encollab-client" -Action $action -Trigger $trigger -Settings $settings
@@ -104,13 +98,10 @@ tar -xzf encollab-client-<tag>-aarch64-apple-darwin.tar.gz
 xattr -d com.apple.quarantine encollab-client 2>/dev/null || true
 chmod +x encollab-client
 
-./encollab-client serve \
-  --data-dir "$HOME/Library/Application Support/encollab" \
-  --bind 127.0.0.1:8080 \
-  --server-url https://your.server.example:8443
+./encollab-client --server-url https://your.server.example:8443
 ```
 
-Open **`http://127.0.0.1:8080`** to register or unlock.
+The client stores data in `~/.encollab_client`, starts the local UI, and opens your browser to register or unlock.
 
 ### Server — macOS ARM64 (Apple Silicon)
 
@@ -263,25 +254,25 @@ On first run, the server generates its OPRF secret key, internal certificate aut
 
 ```bash
 ./target/debug/encollab-client serve \
-  --data-dir ./data/client \
-  --bind 127.0.0.1:8080 \
   --server-url https://127.0.0.1:8443
 ```
 
+Running `encollab-client` with no subcommand is the same as `serve`. The local UI opens in your browser unless you pass `--no-open`.
+
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--data-dir` | — | `./data/client` | Local keystore, SQLite DB, and Git cache directory |
+| `--data-dir` | — | `~/.encollab_client` | Local keystore, SQLite DB, and Git cache directory |
 | `--bind` | — | `127.0.0.1:8080` | Bind address for Web UI & Git Smart HTTP bridge |
 | `--server-url` | `ENCOLLAB_SERVER_URL` | — | Default server URL pre-filled in onboarding UI |
 | `--ca-cert-file` | `ENCOLLAB_CA_CERT_FILE` | — | Optional CA certificate PEM for explicit CA pinning |
 | `--passphrase` | `ENCOLLAB_PASSPHRASE` | — | Optional passphrase to auto-unlock at startup |
 | `--web-dir` | `ENCOLLAB_WEB_DIR` | embedded | Serve `web/` from disk for zero-rebuild UI development |
+| `--no-open` | — | off | Do not open a browser after the local UI starts |
 
 You can also register headlessly from the CLI (`--ca-cert-file` and `--passphrase` are both optional):
 
 ```bash
 ./target/debug/encollab-client register \
-  --data-dir ./data/client \
   --server-url https://127.0.0.1:8443 \
   --invite-code XXXX-XXXX-XXXX-... \
   --display-name "Alice"
@@ -289,7 +280,7 @@ You can also register headlessly from the CLI (`--ca-cert-file` and `--passphras
 
 ### 3. Onboarding in the Browser
 
-1. Open **`http://127.0.0.1:8080`**.
+1. Start the client. It opens **`http://127.0.0.1:8080`** in your browser.
 2. Choose **New Account (Invite)**, enter your **Server URL**, **Invite Code**, and **Display Name**.
 3. **Local Keystore Passphrase** is optional:
    - Enter a passphrase to protect `keystore.enc` with Argon2id.
@@ -328,7 +319,7 @@ docker run -d --name encollab-client \
   -p 127.0.0.1:8080:8080 \
   -v encollab_client:/data \
   -e ENCOLLAB_SERVER_URL=https://<YOUR_SERVER_HOST>:8443 \
-  encollab-client:latest serve --data-dir /data --bind 0.0.0.0:8080
+  encollab-client:latest serve --data-dir /data --bind 0.0.0.0:8080 --no-open
 ```
 
 If the client runs on a remote VM, forward port `8080` over SSH and open `http://localhost:8080`:

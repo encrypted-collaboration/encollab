@@ -20,10 +20,15 @@
   textarea { font-family:ui-monospace,monospace; font-size:12px; resize:vertical; }
   button.primary { margin-top:16px; width:100%; background:var(--accent); color:#fff; border:1px solid var(--accentHi); border-radius:6px; padding:10px; font-size:14.5px; font-weight:600; cursor:pointer; }
   button.primary:hover { background:#2563eb; }
+  button.primary:disabled { opacity:0.45; cursor:not-allowed; }
   .err { margin-top:12px; color:#ffa198; background:#3d1316; border:1px solid var(--danger); padding:10px; border-radius:6px; display:none; font-size:13px; }
   .paper { margin-top:14px; background:#2b2108; border:1px solid var(--warn); color:#f2cc60; padding:12px; border-radius:8px; font-family:ui-monospace,monospace; font-size:13px; word-break:break-word; }
   .sas { margin-top:10px; padding:10px; background:#132033; border:1px solid var(--accent); border-radius:6px; font-family:ui-monospace,monospace; text-align:center; font-size:18px; letter-spacing:2px; color:var(--accentHi); }
   .mono { font-family:ui-monospace,monospace; font-size:12px; color:var(--accentHi); word-break:break-all; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+  .actions button { flex:1; min-width:90px; background:var(--panel2); color:var(--text); border:1px solid var(--border); border-radius:6px; padding:8px; cursor:pointer; }
+  .confirm { display:flex; align-items:flex-start; gap:8px; margin-top:14px; color:var(--text); font-size:13px; }
+  .confirm input { width:auto; margin-top:3px; }
 </style>
 </head>
 <body>
@@ -46,13 +51,25 @@ let defaultSrv = '';
 async function loadState() {
   const res = await fetch('/setup/status');
   const st = await res.json();
-  if (st.unlocked) { window.location.reload(); return; }
   if (st.version) document.getElementById('appVersion').textContent = 'v' + st.version;
   defaultSrv = st.default_server_url || '';
   const area = document.getElementById('formArea');
+  if (st.paper_key_pending) {
+    showPaperKey({
+      user_id: st.paper_user_id || '',
+      server_role: st.paper_role || '',
+      paper_key: st.paper_key || ''
+    });
+    return;
+  }
+  if (st.unlocked) { window.location.reload(); return; }
   if (st.has_keystore) {
-    document.getElementById('subtitle').textContent = 'Encrypted local keystore detected. Enter your passphrase to unlock.';
-    area.innerHTML = `
+    if (!st.needs_passphrase) {
+      document.getElementById('subtitle').textContent = 'This device has no passphrase. Unlock to open encollab.';
+      area.innerHTML = `<button class="primary" id="unlockBtn" onclick="doUnlock()">Unlock</button>`;
+    } else {
+      document.getElementById('subtitle').textContent = 'This device is locked. Enter your passphrase to unlock.';
+      area.innerHTML = `
       <label>Keystore Passphrase</label>
       <input id="pass" type="password" placeholder="Enter local keystore passphrase" autofocus />
       <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer;color:var(--text)">
@@ -62,8 +79,9 @@ async function loadState() {
       <div id="remWarn" class="paper" style="display:none;font-family:inherit;font-size:12.5px">
         <b>Security Warning:</b> Saving auto-unlock writes the local decryption key to <code>autounlock.key</code> (mode 0600) in your client data directory. Anyone with local disk or Docker volume access can unlock your identity and decrypt all team data without your passphrase. Only enable on a trusted, disk-encrypted device.
       </div>
-      <button class="primary" id="unlockBtn" onclick="doUnlock()">Unlock Keystore</button>`;
-    document.getElementById('pass').addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
+      <button class="primary" id="unlockBtn" onclick="doUnlock()">Unlock</button>`;
+      document.getElementById('pass').addEventListener('keydown', e => { if (e.key === 'Enter') doUnlock(); });
+    }
   } else {
     document.getElementById('tabBar').style.display = 'flex';
     renderMode();
@@ -149,12 +167,49 @@ async function doUnlock() {
   const rem = !!document.getElementById('remUnlock')?.checked;
   const res = await fetch('/setup/unlock', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({ passphrase: document.getElementById('pass').value, remember_unlocked: rem })
+    body: JSON.stringify({ passphrase: document.getElementById('pass')?.value || '', remember_unlocked: rem })
   });
   if (!res.ok) {
-    if (btn) { btn.disabled = false; btn.textContent = 'Unlock Keystore'; }
+    if (btn) { btn.disabled = false; btn.textContent = 'Unlock'; }
     return showErr(await res.text());
   }
+  window.location.reload();
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function showPaperKey(data) {
+  document.getElementById('tabBar').style.display = 'none';
+  document.getElementById('subtitle').textContent = 'Identity created. Save your 24-word Backup Paper Key before continuing.';
+  document.getElementById('formArea').innerHTML = `
+    <div>UserID: <span class="mono">${escapeHtml(data.user_id)}</span></div>
+    <div>Role: <b>${escapeHtml(data.server_role)}</b></div>
+    <div class="paper" id="paperKeyText"><b>24-Word Backup Paper Key (shown until you confirm):</b><br/><br/>${escapeHtml(data.paper_key)}</div>
+    <div class="actions">
+      <button type="button" onclick="copyPaperKey()">Copy</button>
+      <button type="button" onclick="downloadPaperKey()">Download</button>
+      <button type="button" onclick="window.print()">Print</button>
+    </div>
+    <label class="confirm"><input id="paperSaved" type="checkbox" onchange="document.getElementById('paperContinue').disabled=!this.checked" /> I saved my paper key in a safe place</label>
+    <button class="primary" id="paperContinue" disabled onclick="ackPaperKey()">Open encollab</button>`;
+  window._paperKey = data.paper_key;
+}
+async function copyPaperKey() {
+  try {
+    await navigator.clipboard.writeText(window._paperKey || '');
+  } catch (_) {}
+}
+function downloadPaperKey() {
+  const blob = new Blob([window._paperKey || ''], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'encollab-paper-key.txt';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+async function ackPaperKey() {
+  const res = await fetch('/setup/paper-key-ack', { method: 'POST' });
+  if (!res.ok) return showErr(await res.text());
   window.location.reload();
 }
 async function doRegister() {
@@ -173,13 +228,7 @@ async function doRegister() {
     });
     if (!res.ok) { btn.disabled = false; btn.textContent = 'Register'; return showErr(await res.text()); }
     const data = await res.json();
-    document.getElementById('tabBar').style.display = 'none';
-    document.getElementById('subtitle').textContent = 'Identity created! Save your 24-word Backup Paper Key before continuing.';
-    document.getElementById('formArea').innerHTML = `
-      <div>UserID: <span class="mono">${data.user_id}</span></div>
-      <div>Role: <b>${data.server_role}</b></div>
-      <div class="paper"><b>24-Word Backup Paper Key (shown ONCE):</b><br/><br/>${data.paper_key}</div>
-      <button class="primary" onclick="window.location.reload()">I Saved My Paper Key — Open encollab</button>`;
+    showPaperKey(data);
   } catch (e) {
     btn.disabled = false; btn.textContent = 'Register';
     showErr(String(e));

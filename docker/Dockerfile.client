@@ -32,4 +32,4 @@ USER encollab
 EXPOSE 8080
 VOLUME ["/data"]
 ENTRYPOINT ["/usr/local/bin/encollab-client"]
-CMD ["serve", "--data-dir", "/data", "--bind", "0.0.0.0:8080"]
+CMD ["serve", "--data-dir", "/data", "--bind", "0.0.0.0:8080", "--no-open"]

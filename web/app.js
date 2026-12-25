@@ -690,9 +690,9 @@ function connectLocalWs() {
   const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
   state.ws = ws;
   const badge = document.getElementById('wsStatus');
-  ws.onopen = () => { badge.textContent = 'WS: live'; badge.style.color = '#56d364'; };
+  ws.onopen = () => { badge.textContent = 'Connected'; badge.style.color = '#56d364'; };
   ws.onclose = () => {
-    badge.textContent = 'WS: reconnecting...';
+    badge.textContent = 'Reconnecting...';
     badge.style.color = 'var(--warn)';
     setTimeout(connectLocalWs, 1800);
   };
@@ -1080,7 +1080,7 @@ async function init() {
   }
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
-    `<span title="Click to copy UserID" style="cursor:pointer" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied UserID')">${esc(state.me.user_id)}</span>`;
+    `<button class="sm" style="margin-top:6px" title="Copy UserID" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied UserID')">Copy ID</button>`;
   if (state.me.server_role === 'owner') document.getElementById('adminNav').style.display = 'block';
   await refreshSpaces();
   loadIssuePrefs();
@@ -1136,7 +1136,7 @@ async function refreshSpaces() {
   const ab = document.getElementById('alertBadge');
   if (alerts.length) {
     ab.style.color = 'var(--danger)';
-    ab.textContent = `${alerts.length} Security Alert(s)`;
+    ab.textContent = alerts.length === 1 ? '1 security alert' : `${alerts.length} security alerts`;
     ab.style.cursor = 'pointer';
     ab.onclick = () => openModal(
       `<h3>Security Alerts</h3>` +
@@ -1160,9 +1160,17 @@ async function lockKeystore() {
   window.location.reload();
 }
 
+function toggleNav() {
+  document.querySelector('aside')?.classList.toggle('open');
+}
+function closeNav() {
+  document.querySelector('aside')?.classList.remove('open');
+}
+
 async function switchTab(t) {
   if (!(await flushPendingDocSave())) return;
   state.tab = t;
+  closeNav();
   render();
 }
 
@@ -3384,6 +3392,10 @@ async function renderFiles(el) {
   const crumbs = state.activeFolder ? state.activeFolder.split('/') : [];
 
   el.innerHTML = `
+    <div class="files-browser"
+      ondragover="event.preventDefault();document.getElementById('fileDropZone')?.classList.add('drag-over')"
+      ondragleave="document.getElementById('fileDropZone')?.classList.remove('drag-over')"
+      ondrop="handleFileDropUpload(event, document.getElementById('fileDropZone'))">
     <div class="card row-wrap" style="justify-content:space-between">
       <div class="breadcrumbs">
         <span class="crumb" onclick="state.activeFolder='';render()"><b>Root</b></span>
@@ -3426,14 +3438,16 @@ async function renderFiles(el) {
       ondragover="event.preventDefault();this.classList.add('drag-over')"
       ondragleave="this.classList.remove('drag-over')"
       ondrop="handleFileDropUpload(event,this)">
-      Drop files here to encrypt &amp; upload into <code>${esc(state.activeFolder || '/')}</code>
+      Drop files here to encrypt and upload into <code>${esc(state.activeFolder || '/')}</code>
+    </div>
     </div>`;
   window._currentSpaceFiles = files;
 }
 
 async function handleFileDropUpload(ev, zoneEl) {
   ev.preventDefault();
-  zoneEl.classList.remove('drag-over');
+  ev.stopPropagation();
+  zoneEl?.classList.remove('drag-over');
   const dropped = Array.from(ev.dataTransfer?.files || []);
   if (!dropped.length) return;
   for (const f of dropped) {
@@ -3802,7 +3816,7 @@ async function loadMoreGitCommits(repoName, branch) {
 
 async function renderGit(el) {
   if (!state.space.startsWith('t1')) {
-    el.innerHTML = `<div class="card">Select or create a <b>Team</b> in the sidebar (under <b>Contacts &amp; Teams</b>) to host encrypted Git repositories.</div>`;
+    el.innerHTML = `<div class="card">Git repositories belong to a team. Open <button class="sm" onclick="switchTab('contacts')">Contacts &amp; Teams</button> to create or join a team, then switch to that team.</div>`;
     return;
   }
   const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
@@ -4434,14 +4448,20 @@ async function renderSecurity(el) {
       <h4>Endpoint Auto-Unlock (Trusted Devices Only)</h4>
       <div class="row-wrap" style="justify-content:space-between">
         <div>
-          Status: ${d.autounlock_enabled
+          Status: ${d.passphrase_required === false
+            ? '<span class="pill warn">No passphrase on this device</span>'
+            : d.autounlock_enabled
             ? '<span class="pill warn">Auto-Unlock Enabled (unattended restart)</span>'
             : '<span class="pill ok">Passphrase Required (Argon2id Protected)</span>'}
           <div class="muted" style="font-size:12px;margin-top:4px">
-            When enabled, restarts bypass the slow Argon2id passphrase check using a local <code>0600</code> keyfile. Only use on trusted, full-disk-encrypted machines.
+            ${d.passphrase_required === false
+              ? 'This device was set up without a passphrase, so it unlocks from a local keyfile. Use only on a trusted, full-disk-encrypted machine.'
+              : 'When enabled, restarts bypass the slow Argon2id passphrase check using a local <code>0600</code> keyfile. Only use on trusted, full-disk-encrypted machines.'}
           </div>
         </div>
-        ${d.autounlock_enabled
+        ${d.passphrase_required === false
+          ? ''
+          : d.autounlock_enabled
           ? `<button class="sm primary" onclick="setAutoUnlock(false)">Disable Auto-Unlock</button>`
           : `<button class="sm danger" onclick="openConfirmModal('Enable Auto-Unlock on Trusted Endpoint?','WARNING: This stores the local keystore unlock key in autounlock.key (mode 0600) in your client data directory. Anyone who can read that file or Docker volume can access your account and decrypt your data without a passphrase. Only enable on a trusted endpoint.','I Understand — Enable Auto-Unlock',()=>setAutoUnlock(true))">Enable Auto-Unlock</button>`}
       </div>

@@ -9,6 +9,7 @@
 </head>
 <body>
 <aside>
+  <button id="navClose" class="sm nav-close" onclick="closeNav()">Close menu</button>
   <div class="brand">
     <img class="brand-mark" src="/favicon.svg" width="30" height="30" alt="" />
     <div>
@@ -32,19 +33,22 @@
     <button class="nav-btn" data-tab="admin" id="adminNav" style="display:none" onclick="switchTab('admin')">Owner Admin</button>
   </nav>
   <div class="sidebar-footer">
-    <div id="wsStatus" class="mono muted">Connecting...</div>
+    <div id="wsStatus" class="muted">Connecting...</div>
     <div id="appVersion" class="mono muted">v{{ENCOLLAB_VERSION}}</div>
   </div>
 </aside>
 <main>
   <header>
-    <div id="headerTitle" class="header-title">Workspace</div>
-    <div class="row">
+    <div class="row header-left">
+      <button id="navToggle" class="sm nav-toggle" onclick="toggleNav()" aria-label="Open menu">Menu</button>
+      <div id="headerTitle" class="header-title">Workspace</div>
+    </div>
+    <div class="row header-actions">
       <button id="chatNotifBtn" class="sm notif-btn" onclick="toggleChatNotifPopover(event)" title="New chat notifications">
         🔔 <span id="chatNotifCount" class="notif-count" style="display:none">0</span>
       </button>
-      <div id="alertBadge" class="mono ok-text">Verified</div>
-      <button class="sm" onclick="lockKeystore()" title="Lock local keystore &amp; clear session">Lock</button>
+      <div id="alertBadge" class="ok-text">No alerts</div>
+      <button class="sm" onclick="lockKeystore()" title="Lock this device">Lock</button>
     </div>
   </header>
   <div id="chatNotifPopover" class="notif-popover" style="display:none"></div>
