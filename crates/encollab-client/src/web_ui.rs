@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -888,18 +889,65 @@ struct TeamMembersResp {
     members: Vec<TeamMemberInfo>,
 }
 
+/// True when a background team refresh produced a different epoch or membership
+/// set than the cached snapshot that was already returned to the UI.
+fn cached_team_members_changed(
+    cached_epoch: u32,
+    cached: &[(UserId, TeamRole)],
+    refreshed_epoch: u32,
+    refreshed: &BTreeMap<UserId, TeamRole>,
+) -> bool {
+    if refreshed_epoch != cached_epoch {
+        return true;
+    }
+    if cached.len() != refreshed.len() {
+        return true;
+    }
+    let cached_map: BTreeMap<UserId, TeamRole> = cached.iter().copied().collect();
+    cached_map.len() != cached.len() || cached_map != *refreshed
+}
+
+/// Refresh cached team members in the background. Notify the UI only when the
+/// refreshed epoch or `(user_id, role)` set differs from the snapshot already
+/// returned. Concurrent refreshes for the same team are coalesced.
+fn spawn_cached_team_members_refresh(
+    engine: ClientEngine,
+    tid: TeamId,
+    cached_epoch: u32,
+    cached: Vec<(UserId, TeamRole)>,
+) {
+    if !engine.try_begin_team_members_refresh(&tid) {
+        return;
+    }
+    tokio::spawn(async move {
+        match engine.refresh_team(&tid).await {
+            Ok((verified, _)) => {
+                if cached_team_members_changed(
+                    cached_epoch,
+                    &cached,
+                    verified.current_ptk_gen,
+                    &verified.members,
+                ) {
+                    engine.notify_ui("membership_changed", &tid.encode());
+                }
+            }
+            Err(e) => tracing::warn!(
+                "background team members refresh failed for {}: {}",
+                tid.encode(),
+                e
+            ),
+        }
+        engine.end_team_members_refresh(&tid);
+    });
+}
+
 async fn api_team_members(
     State(st): State<WebUiState>,
     Path(team_str): Path<String>,
 ) -> Result<Json<TeamMembersResp>, (StatusCode, String)> {
     let tid = TeamId::decode(&team_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     if let Some((epoch, cached)) = st.engine.cached_team_members(&tid).map_err(internal_err)? {
-        let engine = st.engine.clone();
-        tokio::spawn(async move {
-            if engine.refresh_team(&tid).await.is_ok() {
-                engine.notify_ui("event", &tid.encode());
-            }
-        });
+        spawn_cached_team_members_refresh(st.engine.clone(), tid, epoch, cached.clone());
         let members = cached
             .into_iter()
             .map(|(u, role)| TeamMemberInfo {
@@ -958,15 +1006,10 @@ async fn api_space_members(
             role: "owner".into(),
         }],
         SpaceId::Team(tid) => {
-            let members = if let Some((_, cached)) =
+            let members = if let Some((epoch, cached)) =
                 st.engine.cached_team_members(&tid).map_err(internal_err)?
             {
-                let engine = st.engine.clone();
-                tokio::spawn(async move {
-                    if engine.refresh_team(&tid).await.is_ok() {
-                        engine.notify_ui("event", &tid.encode());
-                    }
-                });
+                spawn_cached_team_members_refresh(st.engine.clone(), tid, epoch, cached.clone());
                 cached
             } else {
                 let (verified, _) = st.engine.refresh_team(&tid).await.map_err(internal_err)?;
@@ -2733,4 +2776,60 @@ async fn api_admin_disable_invite(
         .await
         .map_err(internal_err)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_team_members_changed;
+    use encollab_crypto::{TeamRole, UserId};
+    use std::collections::BTreeMap;
+
+    fn uid(label: &[u8]) -> UserId {
+        UserId::derive_from_bytes(label)
+    }
+
+    fn members(pairs: &[(UserId, TeamRole)]) -> BTreeMap<UserId, TeamRole> {
+        pairs.iter().copied().collect()
+    }
+
+    #[test]
+    fn cached_team_members_unchanged_when_epoch_and_roles_match() {
+        let alice = uid(b"alice");
+        let bob = uid(b"bob");
+        let cached = vec![(alice, TeamRole::Admin), (bob, TeamRole::Write)];
+        let refreshed = members(&cached);
+        assert!(!cached_team_members_changed(3, &cached, 3, &refreshed));
+        // Cache order from SQLite is by encoded user id; comparison must ignore order.
+        let reversed = vec![(bob, TeamRole::Write), (alice, TeamRole::Admin)];
+        assert!(!cached_team_members_changed(3, &reversed, 3, &refreshed));
+    }
+
+    #[test]
+    fn cached_team_members_changed_when_epoch_advances() {
+        let alice = uid(b"alice");
+        let cached = vec![(alice, TeamRole::Admin)];
+        let refreshed = members(&cached);
+        assert!(cached_team_members_changed(1, &cached, 2, &refreshed));
+    }
+
+    #[test]
+    fn cached_team_members_changed_when_membership_or_role_changes() {
+        let alice = uid(b"alice");
+        let bob = uid(b"bob");
+        let carol = uid(b"carol");
+        let cached = vec![(alice, TeamRole::Admin), (bob, TeamRole::Write)];
+
+        let added = members(&[
+            (alice, TeamRole::Admin),
+            (bob, TeamRole::Write),
+            (carol, TeamRole::ViewOnly),
+        ]);
+        assert!(cached_team_members_changed(1, &cached, 1, &added));
+
+        let removed = members(&[(alice, TeamRole::Admin)]);
+        assert!(cached_team_members_changed(1, &cached, 1, &removed));
+
+        let role_changed = members(&[(alice, TeamRole::Admin), (bob, TeamRole::ViewOnly)]);
+        assert!(cached_team_members_changed(1, &cached, 1, &role_changed));
+    }
 }
