@@ -51,6 +51,8 @@ Other server admin commands:
 
 The client stores data in `~/.encollab_client` and opens the local UI in your browser. Pass `--no-open` to skip that, or `--data-dir` to use another folder.
 
+The unlocked local HTTP API used by that UI is documented in [`docs/local-api.md`](docs/local-api.md).
+
 *(During frontend development, pass `--web-dir ./web` to hot-reload HTML/CSS/JS changes on refresh without recompiling Rust.)*
 
 1. Register in the browser window that opens.

@@ -365,6 +365,12 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
   ```bash
   node --check web/app.js && node --check web/sheet.js
   ```
+- **Local HTTP API docs:** checked in at [`docs/local-api.md`](docs/local-api.md). They are generated from the unlocked client route definitions in `crates/encollab-client/src/web_ui.rs` plus notes in `scripts/local_api_catalog.py`:
+  ```bash
+  python3 scripts/generate_local_api_docs.py
+  python3 scripts/generate_local_api_docs.py --check
+  ```
+  Local tools should call `http://127.0.0.1:8080` with `Authorization: Bearer <token>`. `GET /api/me` returns `git_token`; strip that field before logging or handing the JSON to a model. Do not pass the keystore, passphrase, or paper key to a model.
 
 ---
 
@@ -378,5 +384,6 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 | `crates/encollab-client` | Keystore (Argon2id or unlocked `0600` keyfile), TLS transport, realtime client, deterministic SQLite reducer + `yrs` CRDTs, Git Smart HTTP bridge, managed onboarding/unlock router, local Web UI API |
 | `crates/encollab-tests` | End-to-end security and collaboration integration tests |
 | `web/` | Single-page Web UI (`index.html`, `onboarding.html`, `app.css`, `app.js`, `sheet.js`) |
+| `docs/local-api.md` | Generated unlocked-client HTTP API (`/api`, `/api/ws`, `/git`) used by the Web UI and local tools |
 | `deploy/` | Linux systemd unit (`encollab-server.service`) and install/upgrade script (`install-server.sh`) |
 | `docker/` | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client` |

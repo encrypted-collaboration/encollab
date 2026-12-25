@@ -33,6 +33,9 @@ jobs:
           node --check web/sheet.js
           node --check web/sheet.test.js
 
+      - name: Check generated local API docs
+        run: python3 scripts/generate_local_api_docs.py --check
+
       - name: Run spreadsheet unit tests
         run: node --test web/sheet.test.js
 
