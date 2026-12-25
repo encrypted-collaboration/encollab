@@ -159,6 +159,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/contacts/delete", post(api_delete_contact_request))
         .route("/api/inbox/pull", post(api_pull_inbox))
         .route("/api/alerts", get(api_alerts))
+        .route("/api/clearalerts", post(clear_api_alerts))
         .route("/api/sync/{space_id}", post(api_sync_space))
         .route("/api/spaces/{space_id}/snapshot", post(api_create_snapshot))
         // Chat, Channels & Ephemeral WebRTC Call Signaling
@@ -1077,6 +1078,13 @@ async fn api_alerts(
     Ok(Json(
         st.engine.db.list_security_alerts().map_err(internal_err)?,
     ))
+}
+
+async fn clear_api_alerts(
+    State(st): State<WebUiState>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    st.engine.db.clear_security_alerts().map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn api_sync_space(

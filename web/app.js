@@ -1493,11 +1493,23 @@ async function refreshSpaces() {
     ab.onclick = () => openModal(
       `<h3>Security Alerts</h3>` +
       alerts.map(a => `<div class="alert-banner mono">${esc(a.space_id)}: ${esc(a.message)}</div>`).join('') +
-      `<button data-ui-click="[&quot;closeModal&quot;]">Close</button>`
+      `<button data-ui-click="[&quot;closeModal&quot;]">Close</button> <button class="alert-banner" data-ui-click="[&quot;clearAlerts&quot;]">Clear alerts</button>`
     );
   }
 }
-
+async function clearAlerts() {
+  try {
+    await api('/api/clearalerts', { method: 'POST' });
+    closeModal();
+    const alertBadge = document.getElementById('alertBadge');
+    if (alertBadge) {
+      alertBadge.textContent = 'No alerts';
+      alertBadge.style.color = '';
+    }
+  } catch (e) {
+    toast('Failed to clear alerts: ' + e.message, true);
+  }
+}
 async function syncNow() {
   try {
     const r = await api(`/api/sync/${encodeURIComponent(state.space)}`, { method: 'POST' });

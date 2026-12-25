@@ -373,6 +373,12 @@ impl LocalDb {
         Ok(rows)
     }
 
+    pub fn clear_security_alerts(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM security_alerts", ())?;
+        Ok(())
+    }
+
     pub fn upsert_contact(
         &self,
         user_id: &UserId,
