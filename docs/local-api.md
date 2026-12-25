@@ -15,8 +15,8 @@ Space IDs are Bech32m strings: personal spaces use the `u1...` user id from
 `GET /api/me`; team spaces use `t1...`. The Web UI hash alias `me` is not an
 API space id.
 
-JSON request bodies use `Content-Type: application/json`. File upload is JSON
-with `content_base64`, not multipart.
+JSON request bodies use `Content-Type: application/json`. File upload sends the
+raw file body with metadata in headers.
 
 Do not give a model, script log, or remote tool the keystore, passphrase,
 paper key, `autounlock.key`, device private keys, or the local API token.
@@ -120,6 +120,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/calendar/rsvp` |
 | `GET` | `/api/spaces/{space_id}/files` |
 | `POST` | `/api/spaces/{space_id}/files` |
+| `PUT` | `/api/spaces/{space_id}/files` |
 | `DELETE` | `/api/spaces/{space_id}/files` |
 | `GET` | `/api/spaces/{space_id}/live_doc` |
 | `POST` | `/api/spaces/{space_id}/live_doc` |
@@ -425,11 +426,11 @@ Body `{ invite, status, notify_source }`. `status` is `accepted`, `tentative`, o
 
 ### Files and live docs
 
-#### `GET`, `POST`, `DELETE` `/api/spaces/{space_id}/files`
+#### `GET`, `POST`, `PUT`, `DELETE` `/api/spaces/{space_id}/files`
 
 `GET` lists file entries.
 
-`POST` body `{ path, mime_type, content_base64, parent_version_id? }`. Returns `{ version_id }`.
+`POST` and `PUT` upload a file as a raw request body. Required header `X-Encollab-Path` is the percent-encoded destination path. `Content-Type` is the file MIME type. Optional header `X-Encollab-Parent-Version` is the previous version id. The local client streams the body, encrypts 1 MiB chunks, and returns `{ version_id }`.
 
 `DELETE ?path=` deletes a file. `204`.
 

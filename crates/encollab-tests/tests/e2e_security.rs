@@ -2404,3 +2404,58 @@ async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -
     running.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_local_api_raw_file_upload_streams_past_default_body_limit() -> anyhow::Result<()> {
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv,
+        "Alice",
+        "p",
+    )
+    .await?;
+    let space = SpaceId::Personal(alice.user_id());
+    let app = encollab_client::build_web_ui_router(alice.clone());
+
+    // 3 MiB exceeds Axum's default 2 MiB buffered-body limit.
+    let payload = vec![0x5Au8; 3 * 1024 * 1024];
+    let upload = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/spaces/{}/files", space.as_str_id()))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header("x-encollab-path", "docs/large%20stream.bin")
+                .body(Body::from(payload.clone()))?,
+        )
+        .await?;
+    assert_eq!(upload.status(), StatusCode::OK);
+    let upload_body = axum::body::to_bytes(upload.into_body(), 16 * 1024).await?;
+    let upload_text = String::from_utf8(upload_body.to_vec())?;
+    assert!(upload_text.contains("version_id"), "{upload_text}");
+
+    let (mime, downloaded) = alice.download_file(space, "docs/large stream.bin").await?;
+    assert_eq!(mime, "application/octet-stream");
+    assert_eq!(downloaded, payload);
+
+    running.shutdown();
+    Ok(())
+}

@@ -1,9 +1,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRef, Path, Query, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -255,6 +256,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/spaces/{space_id}/files",
             get(api_list_files)
                 .post(api_upload_file)
+                .put(api_upload_file)
                 .delete(api_delete_file),
         )
         .route(
@@ -1848,33 +1850,49 @@ async fn api_list_files(
     Ok(Json(st.engine.db.list_files(&space).map_err(internal_err)?))
 }
 
-#[derive(Deserialize)]
-struct UploadFileBody {
-    path: String,
-    mime_type: String,
-    content_base64: String,
-    parent_version_id: Option<String>,
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
 }
 
 async fn api_upload_file(
     State(st): State<WebUiState>,
     Path(space_str): Path<String>,
-    Json(body): Json<UploadFileBody>,
+    headers: HeaderMap,
+    body: Body,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    use base64::Engine as _;
     let space = parse_space(&space_str)?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(&body.content_base64)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let encoded_path = header_str(&headers, "x-encollab-path").ok_or((
+        StatusCode::BAD_REQUEST,
+        "missing X-Encollab-Path header".into(),
+    ))?;
+    let path = urlencoding::decode(encoded_path)
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid X-Encollab-Path: {e}"),
+            )
+        })?
+        .into_owned();
+    if path.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty upload path".into()));
+    }
+    let mime_type = header_str(&headers, header::CONTENT_TYPE.as_str())
+        .filter(|s| !s.is_empty() && *s != "application/json")
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let parent_version_id = header_str(&headers, "x-encollab-parent-version")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
     let ver = st
         .engine
-        .upload_file(
+        .upload_file_from_stream(
             space,
-            &body.path,
-            &body.mime_type,
-            &bytes,
-            body.parent_version_id,
-            false,
+            &path,
+            &mime_type,
+            body.into_data_stream(),
+            parent_version_id,
         )
         .await
         .map_err(internal_err)?;
