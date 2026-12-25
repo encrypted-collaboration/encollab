@@ -1,6 +1,280 @@
 const SPACE_COLORS = ['#2563eb', '#2ea043', '#8957e5', '#c97a16', '#bf4b8a', '#0ea5e9', '#d97706'];
 const HOUR_PX = 48;
 
+function uiConfirm(title, message, label, fn, ...args) {
+  openConfirmModal(title, message, label, () => {
+    const f = window[fn];
+    if (typeof f === 'function') return f(...args);
+  });
+}
+function uiCopy(text, msg) {
+  navigator.clipboard?.writeText(text);
+  toast(msg);
+}
+function uiCopyInput(id, msg) {
+  const el = document.getElementById(id);
+  if (el) uiCopy(el.value, msg);
+}
+function uiRich(cmd, val) {
+  if (val === undefined) document.execCommand(cmd);
+  else document.execCommand(cmd, false, val);
+  markDocDirty();
+}
+function uiHidePresenter() {
+  document.getElementById('presenterOverlay')?.classList.add('hidden');
+}
+function uiHideChatPopup() {
+  document.getElementById('chatNotifPopup')?.classList.add('hidden');
+}
+function uiOpenCommitFromRow(ev, oid) {
+  if (!ev.target.closest('a')) {
+    state.activeCommitOid = oid;
+    state.activePrId = null;
+    state.activeBlobPath = null;
+    render();
+  }
+}
+function uiRemoveChatAttachment(idx) {
+  preserveDraftAndRender(() => { state.chatAttachments.splice(idx, 1); });
+}
+function uiRemoveThreadAttachment(idx) {
+  preserveDraftAndRender(() => { state.threadAttachments.splice(idx, 1); });
+}
+function uiSelectChannel(id) {
+  state.channel = id;
+  state.chatQuery = '';
+  state.activeThreadId = null;
+  state.threadDraft = '';
+  state.threadAttachments = [];
+  state.editingMsgId = null;
+  render();
+}
+function uiSearchChat() {
+  state.chatQuery = document.getElementById('chatSearchIn').value;
+  render();
+}
+function uiClearChatSearch() {
+  state.chatQuery = '';
+  render();
+}
+function uiCancelTextEdit() {
+  clearDocDirty();
+  state.textFileEditing = false;
+  render();
+}
+function uiSaveIssueTitle(id) {
+  saveIssueField(id, 'title', document.getElementById('idTitle').value.trim());
+}
+function uiAddIssueTag(id) {
+  toggleIssueTag(id, document.getElementById('idNewTag').value.trim(), true);
+}
+function uiSetCustomFieldFromInputs(id) {
+  setCustomField(id, document.getElementById('cfKey').value.trim(), document.getElementById('cfVal').value.trim());
+}
+function uiIssueSearch() {
+  state.issueFilter.q = document.getElementById('iq').value;
+  saveIssuePrefs();
+  render();
+}
+function uiClearIssueSearch() {
+  state.issueFilter.q = '';
+  saveIssuePrefs();
+  render();
+}
+function uiIssueView(view) {
+  state.issueView = view;
+  saveIssuePrefs();
+  render();
+}
+function uiFillInput(id, value) {
+  if (value) document.getElementById(id).value = value;
+}
+function uiPreviewMd(value, path) {
+  markDocDirty();
+  document.getElementById('liveMdPreview').innerHTML = renderMarkdown(value, path);
+}
+function uiDeckTitle(value) {
+  state.deckData[state.activeSlideIdx].title = value;
+  markDocDirty();
+  updateSlideStage();
+}
+function uiDeckBody(value) {
+  state.deckData[state.activeSlideIdx].body = value;
+  markDocDirty();
+  updateSlideStage();
+}
+function uiThreadAlso(checked) {
+  state.threadAlsoChannel = checked;
+}
+function uiGitBranch(value) {
+  state.activeGitBranch = value;
+  state.activeBlobPath = null;
+  state.activeCommitOid = null;
+  render();
+}
+function uiSelectSelf(el) { el.select(); }
+function uiConfirmAction() {
+  if (window._confirmAction) window._confirmAction();
+}
+function uiClearLastInvite() {
+  window._lastCreatedInvite = null;
+  render();
+}
+function uiOpenBlob(path) {
+  state.activeBlobPath = path;
+  state.gitBlobRaw = false;
+  state.activeCommitOid = null;
+  render();
+}
+function uiOpenReadme(name) {
+  state.activeBlobPath = name;
+  state.gitBlobRaw = false;
+  render();
+}
+function uiClearBlob() {
+  state.activeBlobPath = null;
+  state.gitBlobRaw = false;
+  render();
+}
+function uiClearCommit() {
+  state.activeCommitOid = null;
+  state.activePrId = null;
+  render();
+}
+function uiOpenFolder(path) {
+  state.activeFolder = path;
+  render();
+}
+function uiOpenBranchTree(name) {
+  state.activeGitBranch = name;
+  state.activeRepoView = 'tree';
+  state.activeRepoPath = '';
+  state.activeBlobPath = null;
+  render();
+}
+function uiBackToIssues() {
+  state.activeIssueId = null;
+  state.activeIssueKey = null;
+  state.issueEditingDesc = false;
+  state.issueEditingTitle = false;
+  render();
+}
+function uiOpenPr(key) {
+  state.activePrId = key;
+  render();
+}
+function uiClearPr() {
+  state.activePrId = null;
+  render();
+}
+function uiOpenRepo(name) {
+  state.activeRepo = name;
+  state.activeGitBranch = '';
+  state.activeRepoView = 'tree';
+  state.activeRepoPath = '';
+  state.activeCommitOid = null;
+  state.activeBlobPath = null;
+  state.gitBlobRaw = false;
+  state.activePrId = null;
+  render();
+}
+function uiCloseRepo() {
+  state.activeRepo = null;
+  state.activeRepoPath = '';
+  state.activeCommitOid = null;
+  state.activeBlobPath = null;
+  state.activePrId = null;
+  render();
+}
+function uiRepoPath(path) {
+  state.activeRepoPath = path;
+  state.activeBlobPath = null;
+  render();
+}
+function uiRepoView(view) {
+  state.activeRepoView = view;
+  state.activePrId = null;
+  if (view === 'commits') { state.activeCommitOid = null; state.activeBlobPath = null; }
+  if (view === 'tree') { state.activeBlobPath = null; state.activeCommitOid = null; }
+  render();
+}
+function uiSelectSlide(idx) {
+  state.activeSlideIdx = idx;
+  render();
+}
+function uiPresenterDelta(delta) {
+  if (!state.deckData) return;
+  state.activeSlideIdx = Math.max(0, Math.min(state.deckData.length - 1, state.activeSlideIdx + delta));
+  window._drawPresenter();
+}
+function uiCalToday() {
+  state.calDate = new Date();
+  render();
+}
+function uiCalView(view) {
+  state.calView = view;
+  render();
+}
+function uiToggleBlobRaw() {
+  state.gitBlobRaw = !state.gitBlobRaw;
+  render();
+}
+function uiIssueEditDesc(on) {
+  state.issueEditingDesc = on;
+  render();
+}
+function uiIssueEditTitle(on) {
+  state.issueEditingTitle = on;
+  render();
+}
+function uiStartTextEdit() {
+  state.textFileEditing = true;
+  render();
+}
+function uiSaveMd() {
+  saveLiveDocText(document.getElementById('liveMdEditor').value);
+}
+function uiSaveRich() {
+  saveLiveDocText(sanitizeRichHtml(document.getElementById('richEd').innerHTML));
+}
+function uiSaveDeck() {
+  saveLiveDocText(JSON.stringify(state.deckData));
+}
+function uiToggleFreezeHeader() {
+  state.sheetMeta.freezeHeader = !state.sheetMeta.freezeHeader;
+  window.markDocDirty?.();
+  render();
+}
+function uiKanbanDragEnd(el) {
+  el.classList.remove('dragging');
+}
+function uiDragOver(el) {
+  el.classList.add('drag-over');
+}
+function uiDragLeave(el) {
+  el.classList.remove('drag-over');
+}
+function uiFileDropOver() {
+  document.getElementById('fileDropZone')?.classList.add('drag-over');
+}
+function uiFileDropLeave() {
+  document.getElementById('fileDropZone')?.classList.remove('drag-over');
+}
+function uiFileDropUpload(ev) {
+  handleFileDropUpload(ev, document.getElementById('fileDropZone'));
+}
+function uiSaveIssueAssignee(id, value) {
+  saveIssueField(id, 'assignee', value || null);
+}
+function uiAcceptRef(idx) {
+  acceptRefAc(idx);
+}
+function uiAcceptSheetAc(idx) {
+  acceptSheetAc(idx);
+}
+
+function uiNoop() {}
+
 let state = {
   me: null,
   teams: [],
@@ -356,7 +630,7 @@ function renderMarkdown(md, baseFilePath = state.activeFile?.path || '') {
           html += '<div class="md-table-wrap"><table class="md-table"><thead><tr>';
           for (let c = 0; c < colCount; c++) {
             const al = aligns[c] || 'left';
-            html += `<th style="text-align:${al}">${renderInlineMd(headers[c] ?? '', baseFilePath)}</th>`;
+            html += `<th data-ui-ta="${al}">${renderInlineMd(headers[c] ?? '', baseFilePath)}</th>`;
           }
           html += '</tr></thead><tbody>';
           i += 2;
@@ -365,7 +639,7 @@ function renderMarkdown(md, baseFilePath = state.activeFile?.path || '') {
             html += '<tr>';
             for (let c = 0; c < colCount; c++) {
               const al = aligns[c] || 'left';
-              html += `<td style="text-align:${al}">${renderInlineMd(rowCells[c] ?? '', baseFilePath)}</td>`;
+              html += `<td data-ui-ta="${al}">${renderInlineMd(rowCells[c] ?? '', baseFilePath)}</td>`;
             }
             html += '</tr>';
             i++;
@@ -401,7 +675,7 @@ function renderMarkdown(md, baseFilePath = state.activeFile?.path || '') {
       continue;
     }
     closeList();
-    html += `<p style="margin:6px 0">${renderInlineMd(line, baseFilePath)}</p>`;
+    html += `<p class="u-c1fafc23">${renderInlineMd(line, baseFilePath)}</p>`;
   }
   closeList();
   if (inCode) html += `<pre><code>${esc(codeBuf.join('\n'))}</code></pre>`;
@@ -420,11 +694,11 @@ document.addEventListener('click', (ev) => {
   if (openEl) { ev.preventDefault(); openWorkspaceFile(openEl.dataset.openFile); return; }
   if (ev.target.classList?.contains('md-img') && ev.target.tagName === 'IMG') {
     openModal(`
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <div class="row u-row-between u-mb-10">
         <b>${esc(ev.target.alt || 'Image')}</b>
-        <button class="sm" onclick="closeModal()">✕</button>
+        <button class="sm" data-ui-click="[&quot;closeModal&quot;]">✕</button>
       </div>
-      <div style="text-align:center"><img src="${esc(ev.target.src)}" style="max-width:100%;max-height:76vh;border-radius:6px" /></div>`);
+      <div class="u-center"><img src="${esc(ev.target.src)}" class="u-img-preview" /></div>`);
   }
 });
 
@@ -646,14 +920,14 @@ async function openWorkspaceFile(path) {
 function openModal(html) {
   const body = document.getElementById('modalBody');
   body.innerHTML = html;
-  document.getElementById('modalBackdrop').style.display = 'flex';
+  document.getElementById('modalBackdrop').classList.remove('hidden');
   const focusEl = body.querySelector('[autofocus]') || body.querySelector('input:not([type=hidden]):not([type=file]), select');
   if (focusEl) setTimeout(() => focusEl.focus(), 0);
 }
 document.addEventListener('keydown', (ev) => {
   if (ev.key !== 'Enter' || ev.isComposing) return;
   const backdrop = document.getElementById('modalBackdrop');
-  if (!backdrop || backdrop.style.display !== 'flex') return;
+  if (!backdrop || backdrop.classList.contains('hidden')) return;
   const body = document.getElementById('modalBody');
   if (!body || !body.contains(ev.target)) return;
   if (refAcState?.matches?.length) return;
@@ -667,7 +941,7 @@ document.addEventListener('keydown', (ev) => {
   }
 });
 function closeModal() {
-  document.getElementById('modalBackdrop').style.display = 'none';
+  document.getElementById('modalBackdrop').classList.add('hidden');
   window._confirmAction = null;
   if (window.location.hash.includes('/issue/')) syncHashFromState();
 }
@@ -678,10 +952,10 @@ function openConfirmModal(title, message, confirmLabel, onConfirm) {
   };
   openModal(`
     <h3>${esc(title)}</h3>
-    <p class="muted" style="margin:0 0 14px">${esc(message)}</p>
+    <p class="muted u-d6758a1e">${esc(message)}</p>
     <div class="row">
-      <button class="danger" onclick="window._confirmAction && window._confirmAction()">${esc(confirmLabel)}</button>
-      <button onclick="closeModal()">Cancel</button>
+      <button class="danger" data-ui-click="[&quot;uiConfirmAction&quot;]">${esc(confirmLabel)}</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 
@@ -824,7 +1098,7 @@ function updateChatNotifBadges(pulse = false) {
     }
   }
   const pop = document.getElementById('chatNotifPopover');
-  if (pop && pop.style.display === 'block') renderChatNotifPopover();
+  if (pop && !pop.classList.contains('hidden')) renderChatNotifPopover();
 }
 
 function showChatNotifPopup(notif) {
@@ -833,24 +1107,24 @@ function showChatNotifPopup(notif) {
   const who = resolveName(notif.author_id);
   const sp = spaceLabel(notif.space_id);
   el.innerHTML = `
-    <div class="row" style="justify-content:space-between;margin-bottom:4px">
-      <div class="row" style="min-width:0">
+    <div class="row u-row-between u-mb-4">
+      <div class="row u-minw-0">
         <span>🔔</span>
-        <b style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(who)}</b>
+        <b class="u-ellipsis">${esc(who)}</b>
         ${notif.is_ephemeral ? '<span class="pill warn">Ephemeral</span>' : ''}
       </div>
-      <button class="sm" style="padding:0 5px" onclick="event.stopPropagation();document.getElementById('chatNotifPopup').style.display='none'">×</button>
+      <button class="sm u-pad-xs" data-ui-click="[&quot;uiHideChatPopup&quot;]" data-ui-stop="1">×</button>
     </div>
-    <div class="muted" style="font-size:11.5px;margin-bottom:3px">${esc(sp)} · #${esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
-    <div style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(notif.snippet)}</div>`;
+    <div class="muted u-fs-11-5">${esc(sp)} · #${esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
+    <div class="u-fs-12-5 u-ellipsis">${esc(notif.snippet)}</div>`;
   el.onclick = () => {
-    el.style.display = 'none';
+    el.classList.add('hidden');
     openChatNotification(notif.id);
   };
-  el.style.display = 'block';
+  el.classList.remove('hidden');
   clearTimeout(window._chatNotifPopupTimer);
   window._chatNotifPopupTimer = setTimeout(() => {
-    if (el) el.style.display = 'none';
+    if (el) el.classList.add('hidden');
   }, 7000);
 }
 
@@ -859,46 +1133,46 @@ function renderChatNotifPopover() {
   if (!pop) return;
   const hasUnread = state.chatNotifications.some(n => n.unread);
   pop.innerHTML = `
-    <div class="row" style="justify-content:space-between;padding-bottom:6px;border-bottom:1px solid var(--border)">
+    <div class="row u-a8a66962">
       <b>Chat Notifications</b>
       <div class="row">
-        ${hasUnread ? `<button class="sm" onclick="markAllChatNotifsRead()">Mark all read</button>` : ''}
-        <button class="sm" onclick="popHideNotifs()">✕</button>
+        ${hasUnread ? `<button class="sm" data-ui-click="[&quot;markAllChatNotifsRead&quot;]">Mark all read</button>` : ''}
+        <button class="sm" data-ui-click="[&quot;popHideNotifs&quot;]">✕</button>
       </div>
     </div>
     ${state.chatNotifications.map(n => `
-      <div class="notif-item ${n.unread ? 'unread' : ''}" onclick="openChatNotification('${esc(n.id)}')">
-        <div class="row" style="justify-content:space-between">
-          <b style="font-size:12.5px;color:var(--accent-hi)">${esc(resolveName(n.author_id))}</b>
-          <span class="mono muted" style="font-size:10.5px">${new Date(n.timestamp_ms).toLocaleTimeString()}</span>
+      <div class="notif-item ${n.unread ? 'unread' : ''}" data-ui-click="[&quot;openChatNotification&quot;,&quot;${esc(n.id)}&quot;]">
+        <div class="row u-row-between">
+          <b class="u-fs-12-5 u-accent">${esc(resolveName(n.author_id))}</b>
+          <span class="mono muted u-fs-11">${new Date(n.timestamp_ms).toLocaleTimeString()}</span>
         </div>
-        <div class="muted" style="font-size:11px;margin:2px 0">${esc(spaceLabel(n.space_id))} · #${esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
-        <div style="font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(n.snippet)}</div>
-      </div>`).join('') || '<div class="muted" style="padding:12px 4px;font-size:12.5px">No new chat notifications.</div>'}`;
+        <div class="muted u-fs-11">${esc(spaceLabel(n.space_id))} · #${esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
+        <div class="u-fs-12-5 u-ellipsis">${esc(n.snippet)}</div>
+      </div>`).join('') || '<div class="muted u-14334d3d">No new chat notifications.</div>'}`;
 }
 
 function popHideNotifs() {
   const pop = document.getElementById('chatNotifPopover');
-  if (pop) pop.style.display = 'none';
+  if (pop) pop.classList.add('hidden');
 }
 
 function toggleChatNotifPopover(ev) {
   if (ev) ev.stopPropagation();
   const pop = document.getElementById('chatNotifPopover');
   if (!pop) return;
-  if (pop.style.display === 'block') {
-    pop.style.display = 'none';
+  if (!pop.classList.contains('hidden')) {
+    pop.classList.add('hidden');
   } else {
     renderChatNotifPopover();
-    pop.style.display = 'block';
+    pop.classList.remove('hidden');
   }
 }
 
 document.addEventListener('click', (ev) => {
   const pop = document.getElementById('chatNotifPopover');
   const btn = document.getElementById('chatNotifBtn');
-  if (pop && pop.style.display === 'block' && !pop.contains(ev.target) && (!btn || !btn.contains(ev.target))) {
-    pop.style.display = 'none';
+  if (pop && !pop.classList.contains('hidden') && !pop.contains(ev.target) && (!btn || !btn.contains(ev.target))) {
+    pop.classList.add('hidden');
   }
 });
 
@@ -929,7 +1203,7 @@ async function openChatNotification(notifId) {
   n.unread = false;
   popHideNotifs();
   const popup = document.getElementById('chatNotifPopup');
-  if (popup) popup.style.display = 'none';
+  if (popup) popup.classList.add('hidden');
 
   if (n.is_reminder) {
     state.tab = 'calendar';
@@ -980,12 +1254,12 @@ function showRefAc(anchorEl, matches) {
   pop.style.display = 'block';
   pop.innerHTML = matches.map((r, idx) => `
     <div class="sheet-ac-item ${idx === refAcState.idx ? 'active' : ''}"
-      onmousedown="event.preventDefault();acceptRefAc(${idx})">
-      <div class="row" style="justify-content:space-between">
-        <span><span class="pill ${r.kind === 'pr' ? 'warn' : 'ok'}">${r.kind.toUpperCase()}</span> <b class="mono" style="color:var(--accent-hi)">#${esc(r.key)}</b></span>
-        <span class="muted" style="font-size:11px">${esc(r.status)}</span>
+      data-ui-mousedown="[&quot;uiAcceptRef&quot;,${idx}]">
+      <div class="row u-row-between">
+        <span><span class="pill ${r.kind === 'pr' ? 'warn' : 'ok'}">${r.kind.toUpperCase()}</span> <b class="mono u-accent">#${esc(r.key)}</b></span>
+        <span class="muted u-fs-11">${esc(r.status)}</span>
       </div>
-      <div style="font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.title)}${r.repo_name ? ` (${esc(r.repo_name)})` : ''}</div>
+      <div class="u-46d6d52f">${esc(r.title)}${r.repo_name ? ` (${esc(r.repo_name)})` : ''}</div>
     </div>`).join('');
 }
 
@@ -1071,7 +1345,22 @@ function loadIssuePrefs() {
   } catch (_) {}
 }
 
+function bindChrome() {
+  document.getElementById('navClose')?.addEventListener('click', closeNav);
+  document.getElementById('syncBtn')?.addEventListener('click', syncNow);
+  document.getElementById('navToggle')?.addEventListener('click', toggleNav);
+  document.getElementById('chatNotifBtn')?.addEventListener('click', toggleChatNotifPopover);
+  document.getElementById('lockBtn')?.addEventListener('click', lockKeystore);
+  document.querySelectorAll('.nav-btn[data-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+  document.getElementById('modalBackdrop')?.addEventListener('click', (ev) => {
+    if (ev.target.id === 'modalBackdrop') closeModal();
+  });
+}
+
 async function init() {
+  bindChrome();
   state.me = await api('/api/me');
   if (state.me.version) {
     const ver = `v${state.me.version}`;
@@ -1080,8 +1369,8 @@ async function init() {
   }
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
-    `<button class="sm" style="margin-top:6px" title="Copy UserID" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied UserID')">Copy ID</button>`;
-  if (state.me.server_role === 'owner') document.getElementById('adminNav').style.display = 'block';
+    `<button class="sm u-mt-6" title="Copy UserID" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(state.me.user_id)}&quot;,&quot;Copied UserID&quot;]">Copy ID</button>`;
+  if (state.me.server_role === 'owner') document.getElementById('adminNav').classList.remove('hidden');
   await refreshSpaces();
   loadIssuePrefs();
   await refreshAllRefs();
@@ -1141,7 +1430,7 @@ async function refreshSpaces() {
     ab.onclick = () => openModal(
       `<h3>Security Alerts</h3>` +
       alerts.map(a => `<div class="alert-banner mono">${esc(a.space_id)}: ${esc(a.message)}</div>`).join('') +
-      `<button onclick="closeModal()">Close</button>`
+      `<button data-ui-click="[&quot;closeModal&quot;]">Close</button>`
     );
   }
 }
@@ -1234,44 +1523,44 @@ function renderChatMsgCard(m, opts) {
 
   return `
   <div class="msg-item ${grouped ? 'msg-grouped' : ''} ${m.pinned ? 'msg-pinned' : ''}" id="${isInThreadPanel ? 'tmsg-' : 'msg-'}${esc(m.message_id)}">
-    <div class="row" style="justify-content:space-between">
-      ${grouped ? `<span class="mono muted" style="font-size:11px">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>` : `
-        <div class="row" style="flex-wrap:wrap">
-          <span class="msg-avatar" style="background:${spaceColor(m.author_id)}">${esc(initial)}</span>
-          <b style="color:var(--accent-hi);font-size:12.5px">${esc(authorName)}</b>
-          <span class="mono muted" style="font-size:11px">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>
-          ${q ? `<span class="tag" style="cursor:pointer" data-chat-action="jump-chan" data-chan="${esc(m.channel_id)}" data-thread="${m.reply_to ? esc(rootId) : ''}">#${esc(m.channel_id)}</span>` : ''}
-          ${m.edited ? '<span class="muted" style="font-size:11px">(edited)</span>' : ''}
+    <div class="row u-row-between">
+      ${grouped ? `<span class="mono muted u-fs-11">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>` : `
+        <div class="row u-62da0679">
+          <span class="msg-avatar" data-ui-bg="${spaceColor(m.author_id)}">${esc(initial)}</span>
+          <b class="u-accent u-fs-12-5">${esc(authorName)}</b>
+          <span class="mono muted u-fs-11">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>
+          ${q ? `<span class="tag u-pointer" data-chat-action="jump-chan" data-chan="${esc(m.channel_id)}" data-thread="${m.reply_to ? esc(rootId) : ''}">#${esc(m.channel_id)}</span>` : ''}
+          ${m.edited ? '<span class="muted u-fs-11">(edited)</span>' : ''}
           ${m.pinned ? '<span class="pill warn">📌 Pinned</span>' : ''}
         </div>`}
       <div class="msg-actions">
-        ${QUICK_EMOJIS.map(em => `<button type="button" class="sm" style="padding:1px 5px" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(em)}" data-added="true">${em}</button>`).join('')}
-        <button type="button" class="sm" style="padding:1px 6px" title="Any emoji reaction" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">😊+</button>
-        ${!isInThreadPanel ? `<button type="button" class="sm" style="padding:1px 6px" data-chat-action="open-thread" data-msg="${esc(rootId)}">💬 Reply</button>` : ''}
-        <button type="button" class="sm" style="padding:1px 6px" data-chat-action="pin" data-msg="${esc(m.message_id)}" data-pinned="${!m.pinned}">${m.pinned ? 'Unpin' : 'Pin'}</button>
-        ${isMine ? `<button type="button" class="sm" style="padding:1px 6px" data-chat-action="edit" data-msg="${esc(m.message_id)}">Edit</button>` : ''}
-        ${isMine ? `<button type="button" class="sm danger" style="padding:1px 6px" data-chat-action="del" data-msg="${esc(m.message_id)}" data-chan="${esc(m.channel_id)}">Del</button>` : ''}
+        ${QUICK_EMOJIS.map(em => `<button type="button" class="sm u-0e0653f0" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(em)}" data-added="true">${em}</button>`).join('')}
+        <button type="button" class="sm u-pad-sm" title="Any emoji reaction" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">😊+</button>
+        ${!isInThreadPanel ? `<button type="button" class="sm u-pad-sm" data-chat-action="open-thread" data-msg="${esc(rootId)}">💬 Reply</button>` : ''}
+        <button type="button" class="sm u-pad-sm" data-chat-action="pin" data-msg="${esc(m.message_id)}" data-pinned="${!m.pinned}">${m.pinned ? 'Unpin' : 'Pin'}</button>
+        ${isMine ? `<button type="button" class="sm u-pad-sm" data-chat-action="edit" data-msg="${esc(m.message_id)}">Edit</button>` : ''}
+        ${isMine ? `<button type="button" class="sm danger u-pad-sm" data-chat-action="del" data-msg="${esc(m.message_id)}" data-chan="${esc(m.channel_id)}">Del</button>` : ''}
       </div>
     </div>
     ${!isInThreadPanel && m.reply_to ? `
-      <div class="reply-quote" style="cursor:pointer" data-chat-action="open-thread" data-msg="${esc(rootId)}">
+      <div class="reply-quote u-pointer" data-chat-action="open-thread" data-msg="${esc(rootId)}">
         💬 Replied in thread${parent ? ` to <b>${esc(resolveName(parent.author_id))}</b>: ${esc(parent.body_md.slice(0, 75))}` : ''}
       </div>` : ''}
     ${state.editingMsgId === m.message_id ? `
-      <div style="margin-top:6px">
+      <div class="u-mt-6">
         <textarea id="editMsgBox-${esc(m.message_id)}" rows="2">${esc(m.body_md)}</textarea>
-        <div class="row" style="margin-top:4px">
+        <div class="row u-mt-4">
           <button type="button" class="sm primary" data-chat-action="save-edit" data-msg="${esc(m.message_id)}" data-chan="${esc(m.channel_id)}">Save</button>
           <button type="button" class="sm" data-chat-action="cancel-edit">Cancel</button>
         </div>
       </div>` : `
-      <div style="margin-top:4px">${renderMarkdown(m.body_md, '')}</div>`}
+      <div class="u-mt-4">${renderMarkdown(m.body_md, '')}</div>`}
     ${m.calendar_invite ? `
       <div class="invite-card">
         <b>Calendar Invite: ${esc(m.calendar_invite.title)}</b><br/>
         <span class="mono">${new Date(m.calendar_invite.start_ms).toLocaleString()} → ${new Date(m.calendar_invite.end_ms).toLocaleString()}</span><br/>
         <span class="muted">${esc(m.calendar_invite.location)}</span>
-        <div class="row" style="margin-top:6px">
+        <div class="row u-mt-6">
           <button type="button" class="sm primary" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="accepted">Accept</button>
           <button type="button" class="sm" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="tentative">Tentative</button>
           <button type="button" class="sm danger" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="declined">Decline</button>
@@ -1329,32 +1618,32 @@ async function renderChat(el) {
   el.innerHTML = `
     <div class="chat-layout ${threadParent ? 'has-thread' : ''}">
       <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <div class="row u-row-between u-mb-8">
           <b>Channels</b>
-          <button class="sm" onclick="openCreateChannelModal()">+</button>
+          <button class="sm" data-ui-click="[&quot;openCreateChannelModal&quot;]">+</button>
         </div>
         ${channels.map(c => `
-          <button class="nav-btn ${c.channel_id === state.channel ? 'active' : ''}" style="margin-bottom:4px"
+          <button class="nav-btn ${c.channel_id === state.channel ? 'active' : ''} u-mb-4"
             title="${esc(c.topic || '')}"
-            onclick="state.channel='${esc(c.channel_id)}';state.chatQuery='';state.activeThreadId=null;state.threadDraft='';state.threadAttachments=[];state.editingMsgId=null;render()"># ${esc(c.name)}</button>
+            data-ui-click="[&quot;uiSelectChannel&quot;,&quot;${esc(c.channel_id)}&quot;]"># ${esc(c.name)}</button>
         `).join('')}
       </div>
       <div>
         <div class="card">
-          <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+          <div class="row-wrap u-row-between u-mb-10">
             <div>
               <div class="row">
-                <h4 style="margin:0">#${esc(curChan.name)}</h4>
+                <h4 class="u-m-0">#${esc(curChan.name)}</h4>
                 <span class="pill ok">Encrypted</span>
-                ${pinnedCount ? `<button class="sm" onclick="openPinnedMessagesModal()">📌 Pinned (${pinnedCount})</button>` : ''}
-                <button class="sm" onclick="openEditTopicModal()" title="Edit channel topic">✎ Topic</button>
+                ${pinnedCount ? `<button class="sm" data-ui-click="[&quot;openPinnedMessagesModal&quot;]">📌 Pinned (${pinnedCount})</button>` : ''}
+                <button class="sm" data-ui-click="[&quot;openEditTopicModal&quot;]" title="Edit channel topic">✎ Topic</button>
               </div>
-              ${curChan.topic ? `<div class="muted" style="font-size:12px;margin-top:3px">${esc(curChan.topic)}</div>` : ''}
+              ${curChan.topic ? `<div class="muted u-33ad0287">${esc(curChan.topic)}</div>` : ''}
             </div>
-            <div class="row" style="width:310px">
+            <div class="row u-22bf5aea">
               <input id="chatSearchIn" placeholder="Search chat..." value="${esc(state.chatQuery)}" />
-              <button class="sm" onclick="state.chatQuery=document.getElementById('chatSearchIn').value;render()">Search</button>
-              ${q ? `<button class="sm" onclick="state.chatQuery='';render()">Clear</button>` : ''}
+              <button class="sm" data-ui-click="[&quot;uiSearchChat&quot;]">Search</button>
+              ${q ? `<button class="sm" data-ui-click="[&quot;uiClearChatSearch&quot;]">Clear</button>` : ''}
             </div>
           </div>
 
@@ -1367,97 +1656,97 @@ async function renderChat(el) {
           </div>
 
           <div class="chat-composer" id="chatComposer"
-            ondragover="event.preventDefault();this.classList.add('drag-over')"
-            ondragleave="this.classList.remove('drag-over')"
-            ondrop="handleChatFileDrop(event,this,false)">
+            data-ui-dragover="[&quot;uiDragOver&quot;,&quot;$el&quot;]"
+            data-ui-dragleave="[&quot;uiDragLeave&quot;,&quot;$el&quot;]"
+            data-ui-drop="[&quot;handleChatFileDrop&quot;,&quot;$event&quot;,&quot;$el&quot;,false]">
             ${state.chatAttachments.length ? `
               <div class="attach-chips">
                 ${state.chatAttachments.map((a, idx) => `
                   <span class="attach-chip">
                     <span>${a.is_image ? '🖼️' : '📄'} ${esc(a.name)}</span>
-                    <button class="sm" style="padding:0 5px" onclick="preserveDraftAndRender(()=>{state.chatAttachments.splice(${idx},1);})">×</button>
+                    <button class="sm u-pad-xs" data-ui-click="[&quot;uiRemoveChatAttachment&quot;,${idx}]">×</button>
                   </span>`).join('')}
               </div>` : ''}
             <textarea id="chatIn" rows="2" placeholder="Message #${esc(curChan.name)} · Enter to send, Shift+Enter newline, Ctrl+V paste image, # link Issue/PR...">${esc(state.chatDraft)}</textarea>
-            <div class="row-wrap" style="justify-content:space-between;margin-top:6px">
+            <div class="row-wrap u-9f6abd12">
               <div class="row">
-                <label style="cursor:pointer">
-                  <input type="file" multiple style="display:none" onchange="uploadChatFiles(this.files,false)" />
+                <label class="u-pointer">
+                  <input type="file" multiple data-ui-change="[&quot;uploadChatFiles&quot;,&quot;$files&quot;,false]" class="hidden" />
                   <span class="btn-like-sm">📎 Attach File / Image</span>
                 </label>
-                <button class="sm" onclick="openChatInviteModal()" title="Share Calendar Invite">📅 Invite</button>
+                <button class="sm" data-ui-click="[&quot;openChatInviteModal&quot;]" title="Share Calendar Invite">📅 Invite</button>
               </div>
-              <button class="sm primary" onclick="sendChat()">Send Message</button>
+              <button class="sm primary" data-ui-click="[&quot;sendChat&quot;]">Send Message</button>
             </div>
           </div>
         </div>
 
         ${isTeam ? `
         <div class="card">
-          <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
-            <h4 style="margin:0">Ephemeral Chat &amp; Call: #${esc(state.channel)} <span class="pill warn">Ephemeral</span></h4>
+          <div class="row-wrap u-row-between u-mb-8">
+            <h4 class="u-m-0">Ephemeral Chat &amp; Call: #${esc(state.channel)} <span class="pill warn">Ephemeral</span></h4>
             <div class="row">
               ${state.call.active ? `
                 <span class="pill ok mono">SFrame: ${esc(state.call.sframeFp)}</span>
-                <button class="sm" onclick="toggleMic()">${state.call.micMuted ? 'Unmute' : 'Mute'}</button>
-                <button class="sm" onclick="toggleCam()">${state.call.camOff ? 'Cam On' : 'Cam Off'}</button>
-                <button class="sm" onclick="shareScreen()">Screen</button>
-                <button class="sm danger" onclick="hangupCall()">Leave Call</button>
+                <button class="sm" data-ui-click="[&quot;toggleMic&quot;]">${state.call.micMuted ? 'Unmute' : 'Mute'}</button>
+                <button class="sm" data-ui-click="[&quot;toggleCam&quot;]">${state.call.camOff ? 'Cam On' : 'Cam Off'}</button>
+                <button class="sm" data-ui-click="[&quot;shareScreen&quot;]">Screen</button>
+                <button class="sm danger" data-ui-click="[&quot;hangupCall&quot;]">Leave Call</button>
               ` : `
-                <button class="sm primary" onclick="startEphemeralCall(false)">Audio Call</button>
-                <button class="sm primary" onclick="startEphemeralCall(true)">Video Call</button>
+                <button class="sm primary" data-ui-click="[&quot;startEphemeralCall&quot;,false]">Audio Call</button>
+                <button class="sm primary" data-ui-click="[&quot;startEphemeralCall&quot;,true]">Video Call</button>
               `}
-              <button class="sm danger" onclick="wipeEph()">Wipe Buffer</button>
+              <button class="sm danger" data-ui-click="[&quot;wipeEph&quot;]">Wipe Buffer</button>
             </div>
           </div>
           ${state.call.active ? `<div id="callGrid" class="call-grid"></div>` : ''}
-          <div class="msg-list" style="max-height:150px;margin-top:8px">
-            ${eph.map(m => `<div class="msg-item"><b style="color:var(--warn);font-size:12px">${esc(resolveName(m.sender_user_id))}</b>: ${renderMarkdown(m.body, '')}</div>`).join('') || '<div class="muted">No messages yet. Ephemeral messages are never stored on disk.</div>'}
+          <div class="msg-list u-f20dcd8a">
+            ${eph.map(m => `<div class="msg-item"><b class="u-d634c3dc">${esc(resolveName(m.sender_user_id))}</b>: ${renderMarkdown(m.body, '')}</div>`).join('') || '<div class="muted">No messages yet. Ephemeral messages are never stored on disk.</div>'}
           </div>
           <div class="row">
             <input id="ephIn" placeholder="Send ephemeral message (supports Markdown & #links)..." />
-            <button onclick="sendEph()">Send Ephemeral</button>
+            <button data-ui-click="[&quot;sendEph&quot;]">Send Ephemeral</button>
           </div>
         </div>` : ''}
       </div>
 
       ${threadParent ? `
         <div class="card thread-panel">
-          <div class="row" style="justify-content:space-between;padding-bottom:8px;border-bottom:1px solid var(--border)">
+          <div class="row u-b0f7af96">
             <div>
               <b>Thread</b>
-              <span class="muted" style="font-size:12px;margin-left:6px">#${esc(curChan.name)}</span>
+              <span class="muted u-d005d945">#${esc(curChan.name)}</span>
             </div>
-            <button class="sm" onclick="closeThreadPanel()">✕</button>
+            <button class="sm" data-ui-click="[&quot;closeThreadPanel&quot;]">✕</button>
           </div>
           <div class="thread-list" id="threadMsgList">
             ${renderChatMsgCard(threadParent, { grouped: false, q: '', threadRepliesMap, isInThreadPanel: true })}
-            <div class="muted" style="font-size:11.5px;margin:4px 0 2px">${activeThreadReplies.length} ${activeThreadReplies.length === 1 ? 'reply' : 'replies'}</div>
+            <div class="muted u-f5d531cb">${activeThreadReplies.length} ${activeThreadReplies.length === 1 ? 'reply' : 'replies'}</div>
             ${activeThreadReplies.map(r => renderChatMsgCard(r, { grouped: false, q: '', threadRepliesMap, isInThreadPanel: true })).join('')}
           </div>
           <div class="chat-composer" id="threadComposer"
-            ondragover="event.preventDefault();this.classList.add('drag-over')"
-            ondragleave="this.classList.remove('drag-over')"
-            ondrop="handleChatFileDrop(event,this,true)">
+            data-ui-dragover="[&quot;uiDragOver&quot;,&quot;$el&quot;]"
+            data-ui-dragleave="[&quot;uiDragLeave&quot;,&quot;$el&quot;]"
+            data-ui-drop="[&quot;handleChatFileDrop&quot;,&quot;$event&quot;,&quot;$el&quot;,true]">
             ${state.threadAttachments.length ? `
               <div class="attach-chips">
                 ${state.threadAttachments.map((a, idx) => `
                   <span class="attach-chip">
                     <span>${a.is_image ? '🖼️' : '📄'} ${esc(a.name)}</span>
-                    <button class="sm" style="padding:0 5px" onclick="preserveDraftAndRender(()=>{state.threadAttachments.splice(${idx},1);})">×</button>
+                    <button class="sm u-pad-xs" data-ui-click="[&quot;uiRemoveThreadAttachment&quot;,${idx}]">×</button>
                   </span>`).join('')}
               </div>` : ''}
             <textarea id="threadIn" rows="2" placeholder="Reply in thread...">${esc(state.threadDraft)}</textarea>
-            <label class="row muted" style="font-size:12px;margin:4px 0;cursor:pointer">
-              <input type="checkbox" id="threadAlsoChk" style="width:auto" ${state.threadAlsoChannel ? 'checked' : ''} onchange="state.threadAlsoChannel=this.checked" />
+            <label class="row muted u-80b3d5a0">
+              <input type="checkbox" id="threadAlsoChk" ${state.threadAlsoChannel ? 'checked' : ''} data-ui-change="[&quot;uiThreadAlso&quot;,&quot;$checked&quot;]" class="u-w-auto" />
               <span>Also send to #${esc(curChan.name)}</span>
             </label>
-            <div class="row-wrap" style="justify-content:space-between;margin-top:4px">
-              <label style="cursor:pointer">
-                <input type="file" multiple style="display:none" onchange="uploadChatFiles(this.files,true)" />
+            <div class="row-wrap u-299d3b0b">
+              <label class="u-pointer">
+                <input type="file" multiple data-ui-change="[&quot;uploadChatFiles&quot;,&quot;$files&quot;,true]" class="hidden" />
                 <span class="btn-like-sm">📎 Attach</span>
               </label>
-              <button class="sm primary" onclick="sendThreadReply()">Reply</button>
+              <button class="sm primary" data-ui-click="[&quot;sendThreadReply&quot;]">Reply</button>
             </div>
           </div>
         </div>` : ''}
@@ -1546,7 +1835,7 @@ function openEmojiPicker(msgId, anchorEl) {
       ${PICKER_EMOJIS.map(em => `<button type="button" class="emoji-btn" data-pick-emoji="${esc(em)}">${em}</button>`).join('')}
     </div>
     <div class="row">
-      <input id="customEmojiIn" placeholder="Type/paste any emoji..." maxlength="16" style="font-size:13px" />
+      <input id="customEmojiIn" placeholder="Type/paste any emoji..." maxlength="16" class="u-5e0faad2" />
       <button type="button" class="sm primary" id="customEmojiGo">React</button>
     </div>`;
   const rect = anchorEl.getBoundingClientRect();
@@ -1675,17 +1964,17 @@ async function toggleChatPin(msgId, pinned) {
 async function openPinnedMessagesModal() {
   const pinned = await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/pinned?channel=${encodeURIComponent(state.channel)}`);
   openModal(`
-    <div class="row" style="justify-content:space-between;margin-bottom:10px">
-      <h3 style="margin:0">📌 Pinned Messages — #${esc(state.channel)}</h3>
-      <button class="sm" onclick="closeModal()">✕</button>
+    <div class="row u-row-between u-mb-10">
+      <h3 class="u-m-0">📌 Pinned Messages — #${esc(state.channel)}</h3>
+      <button class="sm" data-ui-click="[&quot;closeModal&quot;]">✕</button>
     </div>
     ${pinned.map(m => `
-      <div class="msg-item" style="margin-bottom:8px">
-        <div class="row" style="justify-content:space-between">
+      <div class="msg-item u-mb-8">
+        <div class="row u-row-between">
           <b>${esc(resolveName(m.author_id))}</b>
           <span class="mono muted">${new Date(m.timestamp_ms).toLocaleString()}</span>
         </div>
-        <div style="margin-top:4px">${renderMarkdown(m.body_md, '')}</div>
+        <div class="u-mt-4">${renderMarkdown(m.body_md, '')}</div>
       </div>`).join('') || '<div class="muted">No pinned messages.</div>'}`);
 }
 
@@ -1696,9 +1985,9 @@ function openEditTopicModal() {
     <h3>Edit Topic — #${esc(cur.name)}</h3>
     <label class="field-label">Topic</label>
     <input id="etTopic" value="${esc(cur.topic || '')}" placeholder="Channel topic..." autofocus />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitEditTopic()">Save Topic</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitEditTopic&quot;]">Save Topic</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 async function submitEditTopic() {
@@ -1718,9 +2007,9 @@ function openCreateChannelModal() {
     <input id="ncName" placeholder="design-review" autofocus />
     <label class="field-label">Topic</label>
     <input id="ncTopic" placeholder="Optional channel topic" />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitCreateChannel()">Create Channel</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitCreateChannel&quot;]">Create Channel</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
   document.getElementById('ncName').addEventListener('keydown', e => { if (e.key === 'Enter') submitCreateChannel(); });
 }
@@ -1817,9 +2106,9 @@ function openChatInviteModal() {
     <label class="field-label">Location</label><input id="ciLoc" placeholder="Encrypted Call" />
     <label class="field-label">Remind me</label>${reminderSelectHtml('ciRemind', 30)}
     <label class="field-label">Description</label><textarea id="ciDesc" rows="3"></textarea>
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitChatInvite()">Send Invite</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitChatInvite&quot;]">Send Invite</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 async function submitChatInvite() {
@@ -2002,16 +2291,16 @@ async function renderIssues(el) {
   const issues = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues${qs}`);
 
   const headerBar = `
-    <div class="card row-wrap" style="justify-content:space-between">
+    <div class="card row-wrap u-row-between">
       <div class="row">
-        <button class="sm ${state.issueView === 'kanban' ? 'primary' : ''}" onclick="state.issueView='kanban';saveIssuePrefs();render()">Kanban Board</button>
-        <button class="sm ${state.issueView === 'search' ? 'primary' : ''}" onclick="state.issueView='search';saveIssuePrefs();render()">List view</button>
+        <button class="sm ${state.issueView === 'kanban' ? 'primary' : ''}" data-ui-click="[&quot;uiIssueView&quot;,&quot;kanban&quot;]">Kanban Board</button>
+        <button class="sm ${state.issueView === 'search' ? 'primary' : ''}" data-ui-click="[&quot;uiIssueView&quot;,&quot;search&quot;]">List view</button>
       </div>
-      <div class="row" style="flex:1;max-width:480px">
+      <div class="row u-flex-1 u-max-480">
         <input id="iq" placeholder="Quick FTS5 search..." value="${esc(state.issueFilter.q)}" />
-        <button class="sm" onclick="state.issueFilter.q=document.getElementById('iq').value;saveIssuePrefs();render()">Search</button>
-        ${state.issueFilter.q ? `<button class="sm" onclick="state.issueFilter.q='';saveIssuePrefs();render()">Clear</button>` : ''}
-        <button class="sm primary" onclick="openNewIssueModal()">+ New Issue</button>
+        <button class="sm" data-ui-click="[&quot;uiIssueSearch&quot;]">Search</button>
+        ${state.issueFilter.q ? `<button class="sm" data-ui-click="[&quot;uiClearIssueSearch&quot;]">Clear</button>` : ''}
+        <button class="sm primary" data-ui-click="[&quot;openNewIssueModal&quot;]">+ New Issue</button>
       </div>
     </div>`;
 
@@ -2020,29 +2309,29 @@ async function renderIssues(el) {
       <div class="kanban">
         ${cols.map((c, ci) => `
           <div class="col" data-status="${c}"
-            ondragover="event.preventDefault();this.classList.add('drag-over')"
-            ondragleave="this.classList.remove('drag-over')"
-            ondrop="handleKanbanDrop(event,'${c}',this)">
-            <div class="row" style="justify-content:space-between;margin-bottom:8px">
+            data-ui-dragover="[&quot;uiDragOver&quot;,&quot;$el&quot;]"
+            data-ui-dragleave="[&quot;uiDragLeave&quot;,&quot;$el&quot;]"
+            data-ui-drop="[&quot;handleKanbanDrop&quot;,&quot;$event&quot;,&quot;${c}&quot;,&quot;$el&quot;]">
+            <div class="row u-row-between u-mb-8">
               <b>${c}</b><span class="pill">${issues.filter(i => i.status === c).length}</span>
             </div>
             ${issues.filter(i => i.status === c).map(i => `
-              <div class="card issue-card" style="margin-bottom:8px" draggable="true"
-                ondragstart="handleKanbanDragStart(event,'${esc(i.issue_id)}',this)"
-                ondragend="this.classList.remove('dragging')"
-                onclick="openIssueDetail('${esc(i.issue_id)}')">
-                <div class="row" style="justify-content:space-between">
-                  <span class="mono" style="color:var(--accent-hi)">${esc(i.issue_key)}</span>
+              <div class="card issue-card u-mb-8" draggable="true"
+                data-ui-dragstart="[&quot;handleKanbanDragStart&quot;,&quot;$event&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;$el&quot;]"
+                data-ui-dragend="[&quot;uiKanbanDragEnd&quot;,&quot;$el&quot;]"
+                data-ui-click="[&quot;openIssueDetail&quot;,&quot;${esc(i.issue_id)}&quot;]">
+                <div class="row u-row-between">
+                  <span class="mono u-accent">${esc(i.issue_key)}</span>
                   <span class="pill ${i.priority === 'High' ? 'danger' : 'warn'}">${esc(i.priority)}</span>
                 </div>
-                <div style="margin:4px 0"><b>${esc(i.title)}</b></div>
-                <div class="muted" style="font-size:12px">${esc((i.description_md || '').slice(0, 90))}</div>
-                <div style="margin-top:4px">${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</div>
-                <div class="row" style="justify-content:space-between;margin-top:8px" onclick="event.stopPropagation()">
-                  <span class="muted" style="font-size:11.5px">${i.assignee_id ? '👤 ' + esc(resolveName(i.assignee_id)) : 'Unassigned'}</span>
+                <div class="u-my-4"><b>${esc(i.title)}</b></div>
+                <div class="muted u-fs-12">${esc((i.description_md || '').slice(0, 90))}</div>
+                <div class="u-mt-4">${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</div>
+                <div class="row u-efea1db0" data-ui-click="[&quot;uiNoop&quot;]" data-ui-stop="1">
+                  <span class="muted u-fs-11-5">${i.assignee_id ? '👤 ' + esc(resolveName(i.assignee_id)) : 'Unassigned'}</span>
                   <div class="row">
-                    ${ci > 0 ? `<button class="sm" onclick="moveIssue('${esc(i.issue_id)}','${cols[ci - 1]}')">←</button>` : ''}
-                    ${ci < cols.length - 1 ? `<button class="sm" onclick="moveIssue('${esc(i.issue_id)}','${cols[ci + 1]}')">→</button>` : ''}
+                    ${ci > 0 ? `<button class="sm" data-ui-click="[&quot;moveIssue&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${cols[ci - 1]}&quot;]">←</button>` : ''}
+                    ${ci < cols.length - 1 ? `<button class="sm" data-ui-click="[&quot;moveIssue&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${cols[ci + 1]}&quot;]">→</button>` : ''}
                   </div>
                 </div>
               </div>`).join('')}
@@ -2089,51 +2378,51 @@ async function renderIssues(el) {
           <div><label class="field-label">To Date</label>
             <input id="afTo" type="date" value="${esc(f.to)}" />
           </div>
-          <div style="display:flex;align-items:flex-end;gap:6px">
-            <button class="primary" onclick="applyAdvancedFilters()">Apply Filters</button>
-            <button onclick="resetAdvancedFilters()">Reset</button>
+          <div class="u-8528ee66">
+            <button class="primary" data-ui-click="[&quot;applyAdvancedFilters&quot;]">Apply Filters</button>
+            <button data-ui-click="[&quot;resetAdvancedFilters&quot;]">Reset</button>
           </div>
         </div>
       </div>
       ${selCount > 0 ? `
       <div class="card bulk-bar">
         <b>${selCount} selected</b>
-        <select id="bulkStatus" style="width:140px">
+        <select id="bulkStatus" class="u-w-140">
           <option value="">Set status...</option>
           ${cols.map(c => `<option value="${c}">${c}</option>`).join('')}
         </select>
-        <button class="sm" onclick="runBulkStatus()">Apply Status</button>
-        <select id="bulkPrio" style="width:140px">
+        <button class="sm" data-ui-click="[&quot;runBulkStatus&quot;]">Apply Status</button>
+        <select id="bulkPrio" class="u-w-140">
           <option value="">Set priority...</option>
           ${['Low', 'Medium', 'High'].map(p => `<option value="${p}">${p}</option>`).join('')}
         </select>
-        <button class="sm" onclick="runBulkPriority()">Apply Priority</button>
-        <select id="bulkAssignee" style="width:180px">${memberOptionsHtml('', false)}</select>
-        <button class="sm" onclick="runBulkAssignee()">Assign</button>
-        <input id="bulkTag" placeholder="Add tag..." style="width:120px" />
-        <button class="sm" onclick="runBulkTag()">+ Tag</button>
-        <button class="sm danger" style="margin-left:auto" onclick="confirmBulkDelete(${selCount})">Delete Selected</button>
+        <button class="sm" data-ui-click="[&quot;runBulkPriority&quot;]">Apply Priority</button>
+        <select id="bulkAssignee" class="u-w-180">${memberOptionsHtml('', false)}</select>
+        <button class="sm" data-ui-click="[&quot;runBulkAssignee&quot;]">Assign</button>
+        <input id="bulkTag" placeholder="Add tag..." class="u-w-120" />
+        <button class="sm" data-ui-click="[&quot;runBulkTag&quot;]">+ Tag</button>
+        <button class="sm danger u-6d000617" data-ui-click="[&quot;confirmBulkDelete&quot;,${selCount}]">Delete Selected</button>
       </div>` : ''}
       <div class="card">
         <table>
           <thead>
             <tr>
-              <th style="width:32px"><input type="checkbox" style="width:auto" ${allChecked ? 'checked' : ''} onchange="toggleSelectAllIssues(this.checked)" /></th>
+              <th class="u-82b9d861"><input type="checkbox" ${allChecked ? 'checked' : ''} data-ui-change="[&quot;toggleSelectAllIssues&quot;,&quot;$checked&quot;]" class="u-w-auto" /></th>
               <th>Key</th><th>Title</th><th>Status</th><th>Priority</th><th>Assignee</th><th>Tags</th><th>Updated</th><th>Action</th>
             </tr>
           </thead>
           <tbody>
             ${issues.map(i => `
               <tr>
-                <td><input type="checkbox" style="width:auto" ${state.selectedIssues.has(i.issue_id) ? 'checked' : ''} onchange="toggleSelectIssue('${esc(i.issue_id)}',this.checked)" /></td>
-                <td class="mono" style="color:var(--accent-hi);cursor:pointer" onclick="openIssueDetail('${esc(i.issue_id)}')">${esc(i.issue_key)}</td>
-                <td style="cursor:pointer" onclick="openIssueDetail('${esc(i.issue_id)}')"><b>${esc(i.title)}</b></td>
+                <td><input type="checkbox" ${state.selectedIssues.has(i.issue_id) ? 'checked' : ''} data-ui-change="[&quot;toggleSelectIssue&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;$checked&quot;]" class="u-w-auto" /></td>
+                <td class="mono u-c797a7a5" data-ui-click="[&quot;openIssueDetail&quot;,&quot;${esc(i.issue_id)}&quot;]">${esc(i.issue_key)}</td>
+                <td data-ui-click="[&quot;openIssueDetail&quot;,&quot;${esc(i.issue_id)}&quot;]" class="u-pointer"><b>${esc(i.title)}</b></td>
                 <td><span class="pill">${esc(i.status)}</span></td>
                 <td><span class="pill ${i.priority === 'High' ? 'danger' : 'warn'}">${esc(i.priority)}</span></td>
                 <td>${esc(resolveName(i.assignee_id))}</td>
                 <td>${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</td>
                 <td class="mono muted">${new Date(i.updated_at_ms).toLocaleDateString()}</td>
-                <td><button class="sm danger" onclick="openConfirmModal('Delete Issue','Delete ${esc(i.issue_key)} (${esc(i.title)})?','Delete Issue',()=>deleteSingleIssue('${esc(i.issue_id)}'))">Delete</button></td>
+                <td><button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete Issue&quot;,&quot;Delete ${esc(i.issue_key)} (${esc(i.title)})?&quot;,&quot;Delete Issue&quot;,&quot;deleteSingleIssue&quot;,&quot;${esc(i.issue_id)}&quot;]">Delete</button></td>
               </tr>`).join('') || '<tr><td colspan="9" class="muted">No issues match the current filters.</td></tr>'}
           </tbody>
         </table>
@@ -2247,9 +2536,9 @@ function openNewIssueModal() {
     <select id="niAssignee">${memberOptionsHtml('', false)}</select>
     <label class="field-label">Tags (comma-separated)</label><input id="niTags" placeholder="backend, security" />
     <label class="field-label">Description (Markdown)</label><textarea id="niDesc" rows="5" placeholder="Details, links (#/me/folder/...), checklists..."></textarea>
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitNewIssue()">Create Issue</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitNewIssue&quot;]">Create Issue</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 async function submitNewIssue() {
@@ -2339,7 +2628,7 @@ async function renderIssuePage(el, issueId, cols) {
   } catch (e) {
     state.activeIssueId = null;
     state.activeIssueKey = null;
-    el.innerHTML = `<div class="card"><div class="alert-banner">${esc(e.message)}</div><button class="sm" onclick="render()">← Back to Issues</button></div>`;
+    el.innerHTML = `<div class="card"><div class="alert-banner">${esc(e.message)}</div><button class="sm" data-ui-click="[&quot;render&quot;]">← Back to Issues</button></div>`;
     return;
   }
   const i = d.issue;
@@ -2360,10 +2649,10 @@ async function renderIssuePage(el, issueId, cols) {
         <a class="link-row-main" href="${esc(href)}" data-nav="${esc(href)}">
           <span class="pill ${rel.cls}">${esc(rel.label)}</span>
           <span>${icon}</span>
-          <b class="mono" style="color:var(--accent-hi)">${esc(l.target_label)}</b>
-          <span class="muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(l.target_sublabel)}</span>
+          <b class="mono u-accent">${esc(l.target_label)}</b>
+          <span class="muted u-ellipsis">${esc(l.target_sublabel)}</span>
         </a>
-        <button class="sm danger" title="Remove link" onclick="removeIssueLink('${esc(i.issue_id)}','${esc(l.link_id)}')">×</button>
+        <button class="sm danger" title="Remove link" data-ui-click="[&quot;removeIssueLink&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${esc(l.link_id)}&quot;]">×</button>
       </div>`;
   }).join('');
 
@@ -2375,14 +2664,14 @@ async function renderIssuePage(el, issueId, cols) {
     const stCls = pr.state === 'merged' ? 'ok' : (pr.state === 'open' ? 'warn' : 'danger');
     return `
       <a class="link-row" href="${esc(href)}" data-nav="${esc(href)}">
-        <div class="row" style="min-width:0;flex:1">
+        <div class="row u-19fb48c1">
           <span class="pill ${stCls}">PR · ${esc(pr.state.toUpperCase())}</span>
           <span>🔀</span>
-          <b class="mono" style="color:var(--accent-hi)">#${esc(pr.pr_key)}</b>
-          <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(pr.title)}</span>
+          <b class="mono u-accent">#${esc(pr.pr_key)}</b>
+          <span class="u-ellipsis">${esc(pr.title)}</span>
           <span class="mono muted">(${esc(pr.repo_name)})</span>
         </div>
-        <span class="muted" style="font-size:11.5px">Pull Request</span>
+        <span class="muted u-fs-11-5">Pull Request</span>
       </a>`;
   }).join('');
 
@@ -2394,61 +2683,61 @@ async function renderIssuePage(el, issueId, cols) {
       const href = `#/${spHref}/git/${encodeURIComponent(repo)}/commit/${encodeURIComponent(oid)}`;
       return `
         <a class="link-row" href="${esc(href)}" data-nav="${esc(href)}">
-          <div class="row" style="min-width:0">
+          <div class="row u-minw-0">
             <span class="pill">Commit</span>
             <span>🔀</span>
-            <b class="mono" style="color:var(--accent-hi)">${esc(repo)} @ ${esc(oid.slice(0, 10))}</b>
+            <b class="mono u-accent">${esc(repo)} @ ${esc(oid.slice(0, 10))}</b>
             <span class="mono muted">${esc(ref)}</span>
           </div>
-          <span class="muted" style="font-size:11.5px">auto-linked</span>
+          <span class="muted u-fs-11-5">auto-linked</span>
         </a>`;
     }).join('');
 
   el.innerHTML = `
     <div class="card file-topbar">
-      <div class="row-wrap" style="flex:1;min-width:0">
-        <button class="sm" onclick="state.activeIssueId=null;state.activeIssueKey=null;state.issueEditingDesc=false;state.issueEditingTitle=false;render()">← Back to Issues</button>
-        <span class="pill ok mono" style="font-size:12.5px">${esc(i.issue_key)}</span>
+      <div class="row-wrap u-59eddc67">
+        <button class="sm" data-ui-click="[&quot;uiBackToIssues&quot;]">← Back to Issues</button>
+        <span class="pill ok mono u-fs-12-5">${esc(i.issue_key)}</span>
         ${state.issueEditingTitle ? `
-          <input id="idTitle" value="${esc(i.title)}" style="max-width:460px;font-weight:600;font-size:15px" autofocus />
-          <button class="sm primary" onclick="saveIssueField('${esc(i.issue_id)}','title',document.getElementById('idTitle').value.trim())">Save</button>
-          <button class="sm" onclick="state.issueEditingTitle=false;render()">Cancel</button>
+          <input id="idTitle" value="${esc(i.title)}" autofocus class="u-a53c91a1" />
+          <button class="sm primary" data-ui-click="[&quot;uiSaveIssueTitle&quot;,&quot;${esc(i.issue_id)}&quot;]">Save</button>
+          <button class="sm" data-ui-click="[&quot;uiIssueEditTitle&quot;,false]">Cancel</button>
         ` : `
-          <h3 style="margin:0;font-size:17px">${esc(i.title)}</h3>
-          <button class="sm" onclick="state.issueEditingTitle=true;render()" title="Edit title">✎</button>
+          <h3 class="u-a9aa07a5">${esc(i.title)}</h3>
+          <button class="sm" data-ui-click="[&quot;uiIssueEditTitle&quot;,true]" title="Edit title">✎</button>
         `}
       </div>
       <div class="row-wrap">
-        <button class="sm" onclick="navigator.clipboard?.writeText('${esc(issueHref)}');toast('Copied #${esc(i.issue_key)} link')">Copy Link</button>
-        <button class="sm danger" onclick="openConfirmModal('Delete Issue','Delete ${esc(i.issue_key)}?','Delete Issue',()=>deleteSingleIssue('${esc(i.issue_id)}'))">Delete</button>
+        <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(issueHref)}&quot;,&quot;Copied #${esc(i.issue_key)} link&quot;]">Copy Link</button>
+        <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete Issue&quot;,&quot;Delete ${esc(i.issue_key)}?&quot;,&quot;Delete Issue&quot;,&quot;deleteSingleIssue&quot;,&quot;${esc(i.issue_id)}&quot;]">Delete</button>
       </div>
     </div>
 
     <div class="issue-page-grid">
       <div>
         <div class="card">
-          <div class="row" style="justify-content:space-between;margin-bottom:8px">
-            <h4 style="margin:0">Description</h4>
+          <div class="row u-row-between u-mb-8">
+            <h4 class="u-m-0">Description</h4>
             ${state.issueEditingDesc
               ? `<div class="row">
-                  <button class="sm primary" onclick="saveIssueDesc('${esc(i.issue_id)}')">Save</button>
-                  <button class="sm" onclick="state.issueEditingDesc=false;render()">Cancel</button>
+                  <button class="sm primary" data-ui-click="[&quot;saveIssueDesc&quot;,&quot;${esc(i.issue_id)}&quot;]">Save</button>
+                  <button class="sm" data-ui-click="[&quot;uiIssueEditDesc&quot;,false]">Cancel</button>
                 </div>`
-              : `<button class="sm" onclick="state.issueEditingDesc=true;render()">✎ Edit</button>`}
+              : `<button class="sm" data-ui-click="[&quot;uiIssueEditDesc&quot;,true]">✎ Edit</button>`}
           </div>
           ${state.issueEditingDesc ? `
             <textarea id="idDesc" rows="9" placeholder="Write Markdown description (supports #ENG-1, #PR-1, checklists, code blocks)...">${esc(i.description_md)}</textarea>
           ` : `
-            <div class="md-preview" style="min-height:110px;max-height:none">
+            <div class="md-preview u-e03758f5">
               ${i.description_md?.trim() ? renderMarkdown(i.description_md, '') : '<span class="muted">No description yet. Click Edit to add Markdown details.</span>'}
             </div>
           `}
         </div>
 
         <div class="card">
-          <div class="row" style="justify-content:space-between;margin-bottom:8px">
-            <h4 style="margin:0">Links &amp; Relationships</h4>
-            <button class="sm primary" onclick="openAddIssueLinkModal('${esc(i.issue_id)}')">+ Add Link</button>
+          <div class="row u-row-between u-mb-8">
+            <h4 class="u-m-0">Links &amp; Relationships</h4>
+            <button class="sm primary" data-ui-click="[&quot;openAddIssueLinkModal&quot;,&quot;${esc(i.issue_id)}&quot;]">+ Add Link</button>
           </div>
           ${manualLinksHtml}
           ${referencingPrsHtml}
@@ -2458,19 +2747,19 @@ async function renderIssuePage(el, issueId, cols) {
 
         <div class="card">
           <h4>Comments (${d.comments.length})</h4>
-          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px">
+          <div class="u-b44e0289">
             ${d.comments.map(c => `
               <div class="msg-item">
-                <div class="row" style="justify-content:space-between;margin-bottom:4px">
-                  <b style="color:var(--accent-hi);font-size:12.5px">${esc(resolveName(c.author_id))}</b>
-                  <span class="mono muted" style="font-size:11px">${new Date(c.timestamp_ms).toLocaleString()}</span>
+                <div class="row u-row-between u-mb-4">
+                  <b class="u-accent u-fs-12-5">${esc(resolveName(c.author_id))}</b>
+                  <span class="mono muted u-fs-11">${new Date(c.timestamp_ms).toLocaleString()}</span>
                 </div>
                 <div>${renderMarkdown(c.body_md, '')}</div>
               </div>`).join('') || '<div class="muted">No comments yet.</div>'}
           </div>
           <textarea id="idComment" rows="3" placeholder="Add a comment (Markdown & #ENG-1 / #PR-1 supported · Ctrl+Enter to post)..."></textarea>
-          <div class="row" style="justify-content:flex-end;margin-top:6px">
-            <button class="sm primary" onclick="addIssueComment('${esc(i.issue_id)}')">Post Comment</button>
+          <div class="row u-d764ff7b">
+            <button class="sm primary" data-ui-click="[&quot;addIssueComment&quot;,&quot;${esc(i.issue_id)}&quot;]">Post Comment</button>
           </div>
         </div>
       </div>
@@ -2478,39 +2767,39 @@ async function renderIssuePage(el, issueId, cols) {
       <div>
         <div class="card">
           <h4>Details</h4>
-          <label class="field-label" style="margin-top:0">Status</label>
-          <select onchange="saveIssueField('${esc(i.issue_id)}','status',this.value)">${cols.map(c => `<option ${c === i.status ? 'selected' : ''}>${c}</option>`).join('')}</select>
+          <label class="field-label u-mt-0">Status</label>
+          <select data-ui-change="[&quot;saveIssueField&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;status&quot;,&quot;$value&quot;]">${cols.map(c => `<option ${c === i.status ? 'selected' : ''}>${c}</option>`).join('')}</select>
           <label class="field-label">Priority</label>
-          <select onchange="saveIssueField('${esc(i.issue_id)}','priority',this.value)">${['Low', 'Medium', 'High'].map(p => `<option ${p === i.priority ? 'selected' : ''}>${p}</option>`).join('')}</select>
+          <select data-ui-change="[&quot;saveIssueField&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;priority&quot;,&quot;$value&quot;]">${['Low', 'Medium', 'High'].map(p => `<option ${p === i.priority ? 'selected' : ''}>${p}</option>`).join('')}</select>
           <label class="field-label">Assignee</label>
-          <select onchange="saveIssueField('${esc(i.issue_id)}','assignee',this.value || null)">
+          <select data-ui-change="[&quot;uiSaveIssueAssignee&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;$value&quot;]">
             ${memberOptionsHtml(i.assignee_id || '', false)}
           </select>
-          <div class="muted" style="font-size:12px;margin-top:10px">
+          <div class="muted u-2b8e234e">
             <div>Reporter: <b>${esc(resolveName(i.reporter_id))}</b></div>
             <div>Created: <span class="mono">${new Date(i.created_at_ms).toLocaleString()}</span></div>
             <div>Updated: <span class="mono">${new Date(i.updated_at_ms).toLocaleString()}</span></div>
           </div>
 
           <label class="field-label">Tags</label>
-          <div>${i.tags.map(t => `<span class="tag">#${esc(t)} <a href="#" onclick="toggleIssueTag('${esc(i.issue_id)}','${esc(t)}',false);return false;">×</a></span>`).join('') || '<span class="muted" style="font-size:12px">None</span>'}</div>
-          <div class="row" style="margin-top:6px">
+          <div>${i.tags.map(t => `<span class="tag">#${esc(t)} <a href="#" data-ui-click="[&quot;toggleIssueTag&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${esc(t)}&quot;,false]">×</a></span>`).join('') || '<span class="muted u-fs-12">None</span>'}</div>
+          <div class="row u-mt-6">
             <input id="idNewTag" placeholder="Add tag..." />
-            <button class="sm" onclick="toggleIssueTag('${esc(i.issue_id)}',document.getElementById('idNewTag').value.trim(),true)">+ Tag</button>
+            <button class="sm" data-ui-click="[&quot;uiAddIssueTag&quot;,&quot;${esc(i.issue_id)}&quot;]">+ Tag</button>
           </div>
 
           <label class="field-label">Custom Fields</label>
-          ${i.custom_fields.map(([k, v]) => `<div class="row" style="justify-content:space-between;margin:3px 0"><span class="mono"><b>${esc(k)}</b> = ${esc(v)}</span><button class="sm danger" onclick="setCustomField('${esc(i.issue_id)}','${esc(k)}',null)">×</button></div>`).join('')}
-          <div class="row" style="margin-top:6px">
+          ${i.custom_fields.map(([k, v]) => `<div class="row u-a665878d"><span class="mono"><b>${esc(k)}</b> = ${esc(v)}</span><button class="sm danger" data-ui-click="[&quot;setCustomField&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${esc(k)}&quot;,null]">×</button></div>`).join('')}
+          <div class="row u-mt-6">
             <input id="cfKey" placeholder="Field" /><input id="cfVal" placeholder="Value" />
-            <button class="sm" onclick="setCustomField('${esc(i.issue_id)}',document.getElementById('cfKey').value.trim(),document.getElementById('cfVal').value.trim())">Set</button>
+            <button class="sm" data-ui-click="[&quot;uiSetCustomFieldFromInputs&quot;,&quot;${esc(i.issue_id)}&quot;]">Set</button>
           </div>
         </div>
 
         <div class="card">
           <h4>Activity (${d.activity.length})</h4>
-          <div class="muted" style="font-size:12px;max-height:220px;overflow:auto">
-            ${d.activity.map(a => `<div style="margin-bottom:4px">${new Date(a.timestamp_ms).toLocaleTimeString()} · <b>${esc(resolveName(a.author_id))}</b>: ${esc(a.summary)}</div>`).join('') || 'No activity yet.'}
+          <div class="muted u-fda853c7">
+            ${d.activity.map(a => `<div class="u-mb-4">${new Date(a.timestamp_ms).toLocaleTimeString()} · <b>${esc(resolveName(a.author_id))}</b>: ${esc(a.summary)}</div>`).join('') || 'No activity yet.'}
           </div>
         </div>
       </div>
@@ -2553,7 +2842,7 @@ async function openAddIssueLinkModal(issueId) {
   openModal(`
     <h3>Link Item to Issue</h3>
     <label class="field-label">Target Type</label>
-    <select id="alKind" onchange="updateAddLinkModalKind()">
+    <select id="alKind" data-ui-change="[&quot;updateAddLinkModalKind&quot;]">
       <option value="issue">Issue</option>
       <option value="git_commit" ${repos.length ? '' : 'disabled'}>Git Commit</option>
       <option value="file">File</option>
@@ -2567,10 +2856,10 @@ async function openAddIssueLinkModal(issueId) {
       <option value="blocks">Blocks (directional)</option>
       <option value="blocked_by">Blocked by (directional)</option>
     </select>
-    <div id="alTargetWrap" style="margin-top:8px"></div>
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitAddIssueLink()">Add Link</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div id="alTargetWrap" class="u-mt-8"></div>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitAddIssueLink&quot;]">Add Link</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
   updateAddLinkModalKind();
 }
@@ -2598,11 +2887,11 @@ async function updateAddLinkModalKind() {
     relSel.innerHTML = `<option value="references">References (undirectional)</option>`;
     wrap.innerHTML = `
       <label class="field-label">Repository</label>
-      <select id="alRepo" onchange="loadCommitsForLinkModal(this.value)">
+      <select id="alRepo" data-ui-change="[&quot;loadCommitsForLinkModal&quot;,&quot;$value&quot;]">
         ${data.repos.map(r => `<option value="${esc(r.repo_name)}">${esc(r.repo_name)}</option>`).join('')}
       </select>
       <label class="field-label">Recent Commit</label>
-      <select id="alCommitPick" onchange="if(this.value) document.getElementById('alTargetId').value=this.value">
+      <select id="alCommitPick" data-ui-change="[&quot;uiFillInput&quot;,&quot;alTargetId&quot;,&quot;$value&quot;]">
         <option value="">Loading commits...</option>
       </select>
       <label class="field-label">Or Commit Hash (OID)</label>
@@ -2817,14 +3106,14 @@ async function renderCalendar(el) {
       const pastDay = isPastDay(d, today);
       cells.push(`
         <div class="cal-cell ${d.getMonth() !== cur.getMonth() ? 'other-month' : ''} ${isSameDay(d, today) ? 'today' : ''} ${pastDay ? 'past' : ''}"
-          onclick="openCalEventModal('${isoDay}', 10)">
+          data-ui-click="[&quot;openCalEventModal&quot;,&quot;${isoDay}&quot;,10]">
           <span class="cal-day-num">${d.getDate()}</span>
           ${dayEvs.map(e => {
             const t = new Date(e.start_ms);
             const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
             const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
-            return `<div class="cal-chip${pastEv}" style="background:${spaceColor(e.space_id)}"
-              onclick="event.stopPropagation();openCalEventDetail('${esc(e.space_id + ':' + e.event_id)}')">${hm} ${esc(e.title)}</div>`;
+            return `<div class="cal-chip${pastEv}" data-ui-bg="${spaceColor(e.space_id)}"
+              data-ui-click="[&quot;openCalEventDetail&quot;,&quot;${esc(e.space_id + ':' + e.event_id)}&quot;]" data-ui-stop="1">${hm} ${esc(e.title)}</div>`;
           }).join('')}
         </div>`);
     }
@@ -2843,7 +3132,7 @@ async function renderCalendar(el) {
       const slots = Array.from({ length: 24 }, (_, h) => {
         const slotEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate(), h + 1, 0, 0, 0);
         const pastSlot = pastDay || slotEnd <= today;
-        return `<div class="cal-hour-bg-slot${pastSlot ? ' past' : ''}" onclick="openCalEventModal('${isoDay}', ${h})"></div>`;
+        return `<div class="cal-hour-bg-slot${pastSlot ? ' past' : ''}" data-ui-click="[&quot;openCalEventModal&quot;,&quot;${isoDay}&quot;,${h}]"></div>`;
       }).join('');
       const laidOut = layoutDayEvents(visible, d);
       const evBlocks = laidOut.map(it => {
@@ -2857,15 +3146,15 @@ async function renderCalendar(el) {
         const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
         return `
           <div class="cal-week-event${pastEv}"
-            style="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(e.space_id)}"
+            data-ui-box="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(e.space_id)}"
             title="${esc(e.title)} (${timeRange})"
-            onclick="event.stopPropagation();openCalEventDetail('${esc(e.space_id + ':' + e.event_id)}')">
+            data-ui-click="[&quot;openCalEventDetail&quot;,&quot;${esc(e.space_id + ':' + e.event_id)}&quot;]" data-ui-stop="1">
             <div class="cal-week-event-time">${timeRange}</div>
             <div class="cal-week-event-title">${esc(e.title)}</div>
           </div>`;
       }).join('');
       const nowLine = todayCol
-        ? `<div class="cal-now-line" style="top:${(((today.getHours() * 60) + today.getMinutes()) / 60 * HOUR_PX).toFixed(1)}px"></div>`
+        ? `<div class="cal-now-line" data-ui-top="${(((today.getHours() * 60) + today.getMinutes()) / 60 * HOUR_PX).toFixed(1)}px"></div>`
         : '';
       return `<div class="cal-day-col ${todayCol ? 'today-col' : ''} ${pastDay ? 'past-col' : ''}">${slots}${nowLine}${evBlocks}</div>`;
     }).join('');
@@ -2874,7 +3163,7 @@ async function renderCalendar(el) {
       <div class="cal-week-wrap">
         <div class="cal-week-header">
           <div class="cal-dow">Time</div>
-          ${days.map(d => `<div class="cal-dow" style="${isSameDay(d, today) ? 'color:var(--accent-hi)' : ''}">${dows[d.getDay()]} ${d.getMonth() + 1}/${d.getDate()}</div>`).join('')}
+          ${days.map(d => `<div class="cal-dow" ${isSameDay(d, today) ? 'data-ui-color="var(--accent-hi)"' : ''}>${dows[d.getDay()]} ${d.getMonth() + 1}/${d.getDate()}</div>`).join('')}
         </div>
         <div class="cal-week-scroll" id="calWeekScroll">
           <div class="cal-week-body">
@@ -2889,24 +3178,24 @@ async function renderCalendar(el) {
     <div class="card">
       <div class="cal-toolbar">
         <div class="row">
-          <button class="sm" onclick="shiftCal(-1)">‹ Prev</button>
-          <button class="sm" onclick="state.calDate=new Date();render()">Today</button>
-          <button class="sm" onclick="shiftCal(1)">Next ›</button>
-          <b style="margin-left:6px;font-size:16px">${esc(titleLabel)}</b>
+          <button class="sm" data-ui-click="[&quot;shiftCal&quot;,-1]">‹ Prev</button>
+          <button class="sm" data-ui-click="[&quot;uiCalToday&quot;]">Today</button>
+          <button class="sm" data-ui-click="[&quot;shiftCal&quot;,1]">Next ›</button>
+          <b class="u-e07e818b">${esc(titleLabel)}</b>
         </div>
         <div class="row">
-          <button class="sm ${state.calView === 'month' ? 'primary' : ''}" onclick="state.calView='month';render()">Month</button>
-          <button class="sm ${state.calView === 'week' ? 'primary' : ''}" onclick="state.calView='week';render()">Week</button>
-          <button class="sm primary" onclick="openCalEventModal()">+ New Event</button>
+          <button class="sm ${state.calView === 'month' ? 'primary' : ''}" data-ui-click="[&quot;uiCalView&quot;,&quot;month&quot;]">Month</button>
+          <button class="sm ${state.calView === 'week' ? 'primary' : ''}" data-ui-click="[&quot;uiCalView&quot;,&quot;week&quot;]">Week</button>
+          <button class="sm primary" data-ui-click="[&quot;openCalEventModal&quot;]">+ New Event</button>
         </div>
       </div>
-      <div class="row-wrap" style="margin-top:10px">
-        <span class="muted" style="font-size:12px">Calendars:</span>
+      <div class="row-wrap u-mt-10">
+        <span class="muted u-fs-12">Calendars:</span>
         ${allSpaces.map(sid => `
-          <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;font-size:12px">
-            <input type="checkbox" style="width:auto" ${state.disabledCalendars.has(sid) ? '' : 'checked'}
-              onchange="toggleCalSpace('${esc(sid)}', this.checked)" />
-            <span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${spaceColor(sid)}"></span>
+          <label class="u-bcd69d14">
+            <input type="checkbox" ${state.disabledCalendars.has(sid) ? '' : 'checked'}
+              data-ui-change="[&quot;toggleCalSpace&quot;,&quot;${esc(sid)}&quot;,&quot;$checked&quot;]" class="u-w-auto" />
+            <span data-ui-bg="${spaceColor(sid)}" class="u-space-dot"></span>
             ${esc(spaceLabel(sid))}
           </label>`).join('')}
       </div>
@@ -2975,12 +3264,12 @@ function openCalEventModal(isoDay = null, hour = 10, existing = null) {
     </div>
     <label class="field-label">Remind me</label>${reminderSelectHtml('ceRemind', existing ? existing.reminder_minutes : 30)}
     <label class="field-label">Description (type # for Issues/PRs)</label><textarea id="ceDesc" rows="3">${esc(existing?.description || '')}</textarea>
-    ${existing?.description ? `<div class="msg-item" style="margin-top:6px;font-size:12.5px"><span class="muted">Links:</span> ${renderMarkdown(existing.description, '')}</div>` : ''}
-    ${existing?.rsvps?.length ? `<div style="margin-top:8px"><span class="muted" style="font-size:12px">RSVPs:</span> ${existing.rsvps.map(([u, st]) => `<span class="pill ${st === 'accepted' ? 'ok' : (st === 'declined' ? 'danger' : 'warn')}">${esc(resolveName(u))}: ${esc(st)}</span>`).join(' ')}</div>` : ''}
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitCalEvent()">Save Event</button>
-      ${existing ? `<button class="danger" onclick="openConfirmModal('Delete Event','Delete ${esc(existing.title)}?','Delete Event',()=>deleteCalEvent('${esc(existing.space_id)}','${esc(existing.event_id)}'))">Delete</button>` : ''}
-      <button onclick="closeModal()">Cancel</button>
+    ${existing?.description ? `<div class="msg-item u-90ef6d2b"><span class="muted">Links:</span> ${renderMarkdown(existing.description, '')}</div>` : ''}
+    ${existing?.rsvps?.length ? `<div class="u-mt-8"><span class="muted u-fs-12">RSVPs:</span> ${existing.rsvps.map(([u, st]) => `<span class="pill ${st === 'accepted' ? 'ok' : (st === 'declined' ? 'danger' : 'warn')}">${esc(resolveName(u))}: ${esc(st)}</span>`).join(' ')}</div>` : ''}
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitCalEvent&quot;]">Save Event</button>
+      ${existing ? `<button class="danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete Event&quot;,&quot;Delete ${esc(existing.title)}?&quot;,&quot;Delete Event&quot;,&quot;deleteCalEvent&quot;,&quot;${esc(existing.space_id)}&quot;,&quot;${esc(existing.event_id)}&quot;]">Delete</button>` : ''}
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 function openCalEventDetail(key) {
@@ -3164,7 +3453,7 @@ function flushPendingDocSave() {
     const attempt = async () => {
       openModal(`
         <h3>Saving...</h3>
-        <p class="muted" style="margin:6px 0">Encrypting &amp; syncing changes to <code class="mono">${esc(pend.path)}</code>...</p>`);
+        <p class="muted u-c1fafc23">Encrypting &amp; syncing changes to <code class="mono">${esc(pend.path)}</code>...</p>`);
       try {
         await performPendingDocSave(true);
         closeModal();
@@ -3172,10 +3461,10 @@ function flushPendingDocSave() {
         resolve(true);
       } catch (err) {
         openModal(`
-          <h3 style="color:#ffa198">Save Failed</h3>
+          <h3 class="u-5de693e6">Save Failed</h3>
           <div class="alert-banner">${esc(err?.message || String(err))}</div>
           <p class="muted">Your edits to <code class="mono">${esc(pend.path)}</code> have not been synced yet.</p>
-          <div class="row-wrap" style="margin-top:12px">
+          <div class="row-wrap u-56f43562">
             <button class="primary" id="saveRetryBtn">Retry Save</button>
             <button id="saveStayBtn">Stay &amp; Keep Editing</button>
             <button class="danger" id="saveDiscardBtn">Discard Changes</button>
@@ -3228,7 +3517,7 @@ async function renderFiles(el) {
     const topBar = `
       <div class="card file-topbar">
         <div class="row">
-          <button class="sm" onclick="backToFiles()">← Back to Files</button>
+          <button class="sm" data-ui-click="[&quot;backToFiles&quot;]">← Back to Files</button>
           <span class="mono"><b>${esc(f.path)}</b></span>
           <span class="pill ok">${kind.toUpperCase()}</span>
           ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || ((kind === 'text' || f.mime_type.startsWith('text/')) && state.textFileEditing))
@@ -3237,10 +3526,10 @@ async function renderFiles(el) {
           <span class="mono muted">${f.total_size} B</span>
         </div>
         <div class="row-wrap">
-          <button class="sm" onclick="navigator.clipboard?.writeText('${esc(universalHref)}');toast('Copied link')">Copy Link</button>
-          <button class="sm" onclick="openRenameFileModal('${esc(f.path)}')">Move / Rename</button>
+          <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
+          <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
           <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
-          <button class="sm danger" onclick="openConfirmModal('Delete File','Delete ${esc(f.path)}?','Delete File',()=>deleteFile('${esc(f.path)}'))">Delete</button>
+          <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
         </div>
       </div>`;
 
@@ -3252,29 +3541,29 @@ async function renderFiles(el) {
         state.docSavePending = { space: state.space, path: f.path, kind: 'md' };
         bodyHtml = `
           <div class="card">
-            <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
-              <span class="muted" style="font-size:12px">Relative images like <code>![alt](diagram.png)</code> resolve in <code>${esc(dirOf(f.path) || '/')}</code></span>
+            <div class="row-wrap u-row-between u-mb-8">
+              <span class="muted u-fs-12">Relative images like <code>![alt](diagram.png)</code> resolve in <code>${esc(dirOf(f.path) || '/')}</code></span>
               <div class="row">
-                <label style="cursor:pointer">
-                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none" onchange="uploadImageIntoMd(this)" />
-                  <span style="display:inline-block;padding:4px 8px;background:#1b2430;border:1px solid var(--border);border-radius:6px;font-size:12px">📎 Insert Image</span>
+                <label class="u-pointer">
+                  <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-ui-change="[&quot;uploadImageIntoMd&quot;,&quot;$el&quot;]" class="hidden" />
+                  <span class="u-97da490d">📎 Insert Image</span>
                 </label>
-                <button class="sm" onclick="toggleMdViewMode('read')">👁 Read View</button>
-                <button class="sm primary" onclick="saveLiveDocText(document.getElementById('liveMdEditor').value)">Save</button>
+                <button class="sm" data-ui-click="[&quot;toggleMdViewMode&quot;,&quot;read&quot;]">👁 Read View</button>
+                <button class="sm primary" data-ui-click="[&quot;uiSaveMd&quot;]">Save</button>
               </div>
             </div>
             <div class="split">
-              <textarea id="liveMdEditor" rows="18" oninput="markDocDirty();document.getElementById('liveMdPreview').innerHTML=renderMarkdown(this.value,'${esc(f.path)}')">${esc(docData.content)}</textarea>
+              <textarea id="liveMdEditor" rows="18" data-ui-input="[&quot;uiPreviewMd&quot;,&quot;$value&quot;,&quot;${esc(f.path)}&quot;]">${esc(docData.content)}</textarea>
               <div id="liveMdPreview" class="md-preview">${renderMarkdown(docData.content, f.path)}</div>
             </div>
           </div>`;
       } else {
         bodyHtml = `
           <div class="card">
-            <div class="row" style="justify-content:flex-end;margin-bottom:8px">
-              <button class="sm primary" onclick="toggleMdViewMode('edit')">✎ Edit</button>
+            <div class="row u-flex-end u-mb-8">
+              <button class="sm primary" data-ui-click="[&quot;toggleMdViewMode&quot;,&quot;edit&quot;]">✎ Edit</button>
             </div>
-            <div id="liveMdPreview" class="md-preview" style="max-height:none">${renderMarkdown(docData.content, f.path)}</div>
+            <div id="liveMdPreview" class="md-preview u-7382dcfc">${renderMarkdown(docData.content, f.path)}</div>
           </div>`;
       }
     } else if (kind === 'rdoc') {
@@ -3282,20 +3571,20 @@ async function renderFiles(el) {
       state.docSavePending = { space: state.space, path: f.path, kind: 'rdoc' };
       bodyHtml = `
         <div class="card">
-          <div class="row" style="justify-content:flex-end;margin-bottom:8px">
-            <button class="sm primary" onclick="saveLiveDocText(sanitizeRichHtml(document.getElementById('richEd').innerHTML))">Save</button>
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;uiSaveRich&quot;]">Save</button>
           </div>
           <div class="editor-toolbar">
-            <button class="sm" onclick="document.execCommand('bold');markDocDirty()"><b>B</b></button>
-            <button class="sm" onclick="document.execCommand('italic');markDocDirty()"><i>I</i></button>
-            <button class="sm" onclick="document.execCommand('underline');markDocDirty()"><u>U</u></button>
-            <button class="sm" onclick="document.execCommand('formatBlock',false,'h2');markDocDirty()">H2</button>
-            <button class="sm" onclick="document.execCommand('formatBlock',false,'p');markDocDirty()">P</button>
-            <button class="sm" onclick="document.execCommand('insertUnorderedList');markDocDirty()">• List</button>
-            <button class="sm" onclick="document.execCommand('insertOrderedList');markDocDirty()">1. List</button>
-            <button class="sm" onclick="document.execCommand('formatBlock',false,'blockquote');markDocDirty()">Quote</button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;bold&quot;]"><b>B</b></button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;italic&quot;]"><i>I</i></button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;underline&quot;]"><u>U</u></button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;formatBlock&quot;,&quot;h2&quot;]">H2</button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;formatBlock&quot;,&quot;p&quot;]">P</button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;insertUnorderedList&quot;]">• List</button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;insertOrderedList&quot;]">1. List</button>
+            <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;formatBlock&quot;,&quot;blockquote&quot;]">Quote</button>
           </div>
-          <div id="richEd" class="rich-editor" contenteditable="true" oninput="markDocDirty()">${sanitizeRichHtml(docData.content)}</div>
+          <div id="richEd" class="rich-editor" contenteditable="true" data-ui-input="[&quot;markDocDirty&quot;]">${sanitizeRichHtml(docData.content)}</div>
         </div>`;
     } else if (kind === 'sheet') {
       const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
@@ -3312,24 +3601,24 @@ async function renderFiles(el) {
       const curSlide = slides[state.activeSlideIdx];
       bodyHtml = `
         <div class="card">
-          <div class="row" style="justify-content:flex-end;margin-bottom:10px">
-            <button class="sm" onclick="addSlide()">+ Slide</button>
-            <button class="sm primary" onclick="openPresenter()">▶ Present</button>
-            <button class="sm primary" onclick="saveLiveDocText(JSON.stringify(state.deckData))">Save</button>
+          <div class="row u-314d1efc">
+            <button class="sm" data-ui-click="[&quot;addSlide&quot;]">+ Slide</button>
+            <button class="sm primary" data-ui-click="[&quot;openPresenter&quot;]">▶ Present</button>
+            <button class="sm primary" data-ui-click="[&quot;uiSaveDeck&quot;]">Save</button>
           </div>
           <div class="deck-layout">
             <div>
-              ${slides.map((s, idx) => `<div class="slide-thumb ${idx === state.activeSlideIdx ? 'active' : ''}" onclick="state.activeSlideIdx=${idx};render()"><b>${idx + 1}. ${esc(s.title || 'Untitled')}</b></div>`).join('')}
+              ${slides.map((s, idx) => `<div class="slide-thumb ${idx === state.activeSlideIdx ? 'active' : ''}" data-ui-click="[&quot;uiSelectSlide&quot;,${idx}]"><b>${idx + 1}. ${esc(s.title || 'Untitled')}</b></div>`).join('')}
             </div>
             <div>
               <div class="slide-stage" id="slideStage">
-                <h1 style="margin:0 0 12px">${esc(curSlide.title)}</h1>
-                <div style="font-size:16px">${renderMarkdown(curSlide.body, f.path)}</div>
+                <h1 class="u-249d0105">${esc(curSlide.title)}</h1>
+                <div class="u-fs-16">${renderMarkdown(curSlide.body, f.path)}</div>
               </div>
-              <input id="slTitle" style="margin-top:10px" value="${esc(curSlide.title)}" placeholder="Slide title"
-                oninput="state.deckData[state.activeSlideIdx].title=this.value;markDocDirty();updateSlideStage()" />
-              <textarea id="slBody" rows="4" style="margin-top:6px" placeholder="Slide Markdown bullets..."
-                oninput="state.deckData[state.activeSlideIdx].body=this.value;markDocDirty();updateSlideStage()">${esc(curSlide.body)}</textarea>
+              <input id="slTitle" value="${esc(curSlide.title)}" placeholder="Slide title"
+                data-ui-input="[&quot;uiDeckTitle&quot;,&quot;$value&quot;]" class="u-mt-10" />
+              <textarea id="slBody" rows="4" placeholder="Slide Markdown bullets..."
+                data-ui-input="[&quot;uiDeckBody&quot;,&quot;$value&quot;]" class="u-mt-6">${esc(curSlide.body)}</textarea>
             </div>
           </div>
         </div>`;
@@ -3339,8 +3628,8 @@ async function renderFiles(el) {
     } else if (kind === 'pdf' || f.mime_type === 'application/pdf') {
       const pdfSrc = `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `
-        <div class="card" style="padding:8px">
-          <iframe src="${pdfSrc}" title="${esc(f.path)}" style="width:100%;height:76vh;border:0;border-radius:6px;background:#fff"></iframe>
+        <div class="card u-e2c960fb">
+          <iframe src="${pdfSrc}" title="${esc(f.path)}" class="u-pdf-frame"></iframe>
         </div>`;
     } else if (kind === 'text' || f.mime_type.startsWith('text/')) {
       const txtRes = await fetch(`/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}`, { credentials: 'same-origin' });
@@ -3350,22 +3639,22 @@ async function renderFiles(el) {
       }
       bodyHtml = state.textFileEditing ? `
         <div class="card">
-          <div class="row" style="justify-content:flex-end;margin-bottom:8px">
-            <button class="sm primary" onclick="savePlainTextFile('${esc(f.path)}','${esc(f.version_id)}','${esc(f.mime_type)}')">Save New Version</button>
-            <button class="sm" onclick="clearDocDirty();state.textFileEditing=false;render()">Cancel</button>
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;savePlainTextFile&quot;,&quot;${esc(f.path)}&quot;,&quot;${esc(f.version_id)}&quot;,&quot;${esc(f.mime_type)}&quot;]">Save New Version</button>
+            <button class="sm" data-ui-click="[&quot;uiCancelTextEdit&quot;]">Cancel</button>
           </div>
-          <textarea id="plainTextEd" rows="20" oninput="markDocDirty()">${esc(textBody)}</textarea>
+          <textarea id="plainTextEd" rows="20" data-ui-input="[&quot;markDocDirty&quot;]">${esc(textBody)}</textarea>
         </div>` : `
         <div class="card">
-          <div class="row" style="justify-content:flex-end;margin-bottom:8px">
-            <button class="sm primary" onclick="state.textFileEditing=true;render()">Edit File</button>
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;uiStartTextEdit&quot;]">Edit File</button>
           </div>
-          <div class="code-view" style="max-height:66vh">${esc(textBody)}</div>
+          <div class="code-view u-264ac676">${esc(textBody)}</div>
         </div>`;
     } else {
       bodyHtml = `
         <div class="card">
-          <h4 style="margin-top:0">Encrypted Binary File</h4>
+          <h4 class="u-mt-0">Encrypted Binary File</h4>
           <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
           <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="primary">Download Decrypted File</button></a>
         </div>`;
@@ -3393,25 +3682,25 @@ async function renderFiles(el) {
 
   el.innerHTML = `
     <div class="files-browser"
-      ondragover="event.preventDefault();document.getElementById('fileDropZone')?.classList.add('drag-over')"
-      ondragleave="document.getElementById('fileDropZone')?.classList.remove('drag-over')"
-      ondrop="handleFileDropUpload(event, document.getElementById('fileDropZone'))">
-    <div class="card row-wrap" style="justify-content:space-between">
+      data-ui-dragover="[&quot;uiFileDropOver&quot;]"
+      data-ui-dragleave="[&quot;uiFileDropLeave&quot;]"
+      data-ui-drop="[&quot;uiFileDropUpload&quot;,&quot;$event&quot;]">
+    <div class="card row-wrap u-row-between">
       <div class="breadcrumbs">
-        <span class="crumb" onclick="state.activeFolder='';render()"><b>Root</b></span>
+        <span class="crumb" data-ui-click="[&quot;uiOpenFolder&quot;,&quot;&quot;]"><b>Root</b></span>
         ${crumbs.map((c, idx) => {
           const pathTo = crumbs.slice(0, idx + 1).join('/');
-          return `/ <span class="crumb" onclick="state.activeFolder='${esc(pathTo)}';render()">${esc(c)}</span>`;
+          return `/ <span class="crumb" data-ui-click="[&quot;uiOpenFolder&quot;,&quot;${esc(pathTo)}&quot;]">${esc(c)}</span>`;
         }).join(' ')}
       </div>
       <div class="row-wrap">
-        <button class="primary" onclick="openNewDocModal()">+ New Document</button>
-        <button onclick="openUploadFileModal()">↑ Upload File</button>
+        <button class="primary" data-ui-click="[&quot;openNewDocModal&quot;]">+ New Document</button>
+        <button data-ui-click="[&quot;openUploadFileModal&quot;]">↑ Upload File</button>
       </div>
     </div>
     ${Array.from(subfolders).sort().map(dir => {
       const next = prefix + dir;
-      return `<div class="file-row" onclick="state.activeFolder='${esc(next)}';render()">
+      return `<div class="file-row" data-ui-click="[&quot;uiOpenFolder&quot;,&quot;${esc(next)}&quot;]">
         <div>📁 <b>${esc(dir)}/</b></div>
         <span class="muted">Folder</span>
       </div>`;
@@ -3420,24 +3709,24 @@ async function renderFiles(el) {
       const k = docKind(f.path);
       const shortName = f.path.slice(prefix.length);
       return `
-      <div class="file-row" onclick="openFileEntry('${esc(f.path)}')">
+      <div class="file-row" data-ui-click="[&quot;openFileEntry&quot;,&quot;${esc(f.path)}&quot;]">
         <div class="row">
           <span>${k === 'image' ? '🖼️' : k === 'pdf' ? '📕' : k === 'sheet' ? '📊' : k === 'deck' ? '📽️' : k === 'md' || k === 'rdoc' ? '📝' : '📄'}</span>
           <b>${esc(shortName)}</b>
           ${f.is_live_doc ? `<span class="pill ok">${k.toUpperCase()}</span>` : ''}
           <span class="mono muted">${f.total_size} B</span>
         </div>
-        <div class="row" onclick="event.stopPropagation()">
+        <div class="row" data-ui-click="[&quot;uiNoop&quot;]" data-ui-stop="1">
           <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
-          <button class="sm danger" onclick="openConfirmModal('Delete File','Delete ${esc(f.path)}?','Delete File',()=>deleteFile('${esc(f.path)}'))">Delete</button>
+          <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
         </div>
       </div>`;
     }).join('')}
     ${(!subfolders.size && !folderFiles.length) ? '<div class="card muted">This folder is empty. Create a collaborative doc or drop files here to upload.</div>' : ''}
     <div id="fileDropZone" class="drop-zone"
-      ondragover="event.preventDefault();this.classList.add('drag-over')"
-      ondragleave="this.classList.remove('drag-over')"
-      ondrop="handleFileDropUpload(event,this)">
+      data-ui-dragover="[&quot;uiDragOver&quot;,&quot;$el&quot;]"
+      data-ui-dragleave="[&quot;uiDragLeave&quot;,&quot;$el&quot;]"
+      data-ui-drop="[&quot;handleFileDropUpload&quot;,&quot;$event&quot;,&quot;$el&quot;]">
       Drop files here to encrypt and upload into <code>${esc(state.activeFolder || '/')}</code>
     </div>
     </div>`;
@@ -3463,9 +3752,9 @@ function openRenameFileModal(oldPath) {
     <h3>Move / Rename File</h3>
     <label class="field-label">New Path</label>
     <input id="rfNewPath" value="${esc(oldPath)}" autofocus />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitRenameFile('${esc(oldPath)}')">Move / Rename</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitRenameFile&quot;,&quot;${esc(oldPath)}&quot;]">Move / Rename</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 async function submitRenameFile(oldPath) {
@@ -3519,9 +3808,9 @@ function openNewDocModal() {
     </select>
     <label class="field-label">Path (relative to workspace root)</label>
     <input id="ndPath" value="${esc(folderPrefix)}notes.md" autofocus />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitNewDoc()">Create &amp; Open</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitNewDoc&quot;]">Create &amp; Open</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
   document.getElementById('ndKind').onchange = (e) => {
     const inp = document.getElementById('ndPath');
@@ -3563,9 +3852,9 @@ function openUploadFileModal() {
     <input id="ufFolder" value="${esc(state.activeFolder)}" placeholder="(root)" />
     <label class="field-label">Select File</label>
     <input type="file" id="ufFile" />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitUploadFile()">Encrypt &amp; Upload</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitUploadFile&quot;]">Encrypt &amp; Upload</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 
@@ -3643,25 +3932,25 @@ function addSlide() {
 function updateSlideStage() {
   const s = state.deckData[state.activeSlideIdx];
   const stage = document.getElementById('slideStage');
-  if (stage && s) stage.innerHTML = `<h1 style="margin:0 0 12px">${esc(s.title)}</h1><div style="font-size:16px">${renderMarkdown(s.body, state.activeFile?.path || '')}</div>`;
+  if (stage && s) stage.innerHTML = `<h1 class="u-249d0105">${esc(s.title)}</h1><div class="u-fs-16">${renderMarkdown(s.body, state.activeFile?.path || '')}</div>`;
 }
 function openPresenter() {
   const ov = document.getElementById('presenterOverlay');
-  ov.style.display = 'flex';
+  ov.classList.remove('hidden');
   const draw = () => {
     const s = state.deckData[state.activeSlideIdx];
     ov.innerHTML = `
-      <div class="row" style="justify-content:space-between;margin-bottom:24px">
+      <div class="row u-2dc1f9bf">
         <span class="mono muted">Slide ${state.activeSlideIdx + 1} / ${state.deckData.length}</span>
         <div class="row">
-          <button onclick="state.activeSlideIdx=Math.max(0,state.activeSlideIdx-1);window._drawPresenter()">← Prev</button>
-          <button onclick="state.activeSlideIdx=Math.min(state.deckData.length-1,state.activeSlideIdx+1);window._drawPresenter()">Next →</button>
-          <button class="danger" onclick="document.getElementById('presenterOverlay').style.display='none'">Exit (Esc)</button>
+          <button data-ui-click="[&quot;uiPresenterDelta&quot;,-1]">← Prev</button>
+          <button data-ui-click="[&quot;uiPresenterDelta&quot;,1]">Next →</button>
+          <button class="danger" data-ui-click="[&quot;uiHidePresenter&quot;]">Exit (Esc)</button>
         </div>
       </div>
-      <div style="flex:1;display:flex;flex-direction:column;justify-content:center;max-width:960px;margin:0 auto;width:100%">
-        <h1 style="font-size:48px;margin:0 0 20px">${esc(s.title)}</h1>
-        <div style="font-size:24px;line-height:1.6">${renderMarkdown(s.body, state.activeFile?.path || '')}</div>
+      <div class="u-98d427d5">
+        <h1 class="u-dcc7e813">${esc(s.title)}</h1>
+        <div class="u-d287e9df">${renderMarkdown(s.body, state.activeFile?.path || '')}</div>
       </div>`;
   };
   window._drawPresenter = draw;
@@ -3678,11 +3967,11 @@ document.addEventListener('keydown', e => {
     return;
   }
   const ov = document.getElementById('presenterOverlay');
-  if (ov && ov.style.display === 'flex') {
-    if (e.key === 'Escape') ov.style.display = 'none';
+  if (ov && !ov.classList.contains('hidden')) {
+    if (e.key === 'Escape') ov.classList.add('hidden');
     else if (e.key === 'ArrowRight') { state.activeSlideIdx = Math.min(state.deckData.length - 1, state.activeSlideIdx + 1); window._drawPresenter?.(); }
     else if (e.key === 'ArrowLeft') { state.activeSlideIdx = Math.max(0, state.activeSlideIdx - 1); window._drawPresenter?.(); }
-  } else if (e.key === 'Escape' && document.getElementById('modalBackdrop').style.display === 'flex') {
+  } else if (e.key === 'Escape' && !document.getElementById('modalBackdrop').classList.contains('hidden')) {
     closeModal();
   }
 });
@@ -3710,21 +3999,21 @@ function openCloneRepoModal(repoName) {
   const url = gitCloneUrlFor(repoName);
   const cmd = `git clone ${url}`;
   openModal(`
-    <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <h3 style="margin:0">Clone ${esc(repoName)}</h3>
-      <button class="sm" onclick="closeModal()">✕</button>
+    <div class="row u-row-between u-mb-8">
+      <h3 class="u-m-0">Clone ${esc(repoName)}</h3>
+      <button class="sm" data-ui-click="[&quot;closeModal&quot;]">✕</button>
     </div>
     <label class="field-label">Clone URL</label>
     <div class="row">
-      <input id="cloneUrlIn" class="mono" value="${esc(url)}" readonly onclick="this.select()" />
-      <button class="sm primary" onclick="navigator.clipboard?.writeText(document.getElementById('cloneUrlIn').value);toast('Copied clone URL')">Copy</button>
+      <input id="cloneUrlIn" class="mono" value="${esc(url)}" readonly data-ui-click="[&quot;uiSelectSelf&quot;,&quot;$el&quot;]" />
+      <button class="sm primary" data-ui-click="[&quot;uiCopyInput&quot;,&quot;cloneUrlIn&quot;,&quot;Copied clone URL&quot;]">Copy</button>
     </div>
     <label class="field-label">Clone Command</label>
     <div class="row">
-      <input id="cloneCmdIn" class="mono" value="${esc(cmd)}" readonly onclick="this.select()" />
-      <button class="sm" onclick="navigator.clipboard?.writeText(document.getElementById('cloneCmdIn').value);toast('Copied git clone command')">Copy</button>
+      <input id="cloneCmdIn" class="mono" value="${esc(cmd)}" readonly data-ui-click="[&quot;uiSelectSelf&quot;,&quot;$el&quot;]" />
+      <button class="sm" data-ui-click="[&quot;uiCopyInput&quot;,&quot;cloneCmdIn&quot;,&quot;Copied git clone command&quot;]">Copy</button>
     </div>
-    <div class="pii-banner" style="margin-top:12px;margin-bottom:0">
+    <div class="pii-banner u-8566b22b">
       <b>Recommended repo config:</b><br/>
       <code class="mono">git config user.name "anon" &amp;&amp; git config user.email "${esc(state.me.user_id.slice(0, 14))}@encollab.invalid"</code>
     </div>`);
@@ -3734,10 +4023,10 @@ function renderCommitRowHtml(c) {
   const spHref = state.space === state.me.user_id ? 'me' : state.space;
   const href = `#/${spHref}/git/${encodeURIComponent(state.activeRepo || '')}/commit/${encodeURIComponent(c.oid)}`;
   return `
-    <div class="msg-item" style="margin-bottom:6px;cursor:pointer" onclick="if(!event.target.closest('a')){state.activeCommitOid='${esc(c.oid)}';state.activePrId=null;state.activeBlobPath=null;render();}">
-      <div class="row" style="justify-content:space-between">
-        <a href="${esc(href)}" data-nav="${esc(href)}" style="color:inherit;text-decoration:none;flex:1;min-width:0"><b>${esc(c.subject)}</b></a>
-        <a class="mono" style="color:var(--accent-hi)" href="${esc(href)}" data-nav="${esc(href)}">${esc(c.oid.slice(0, 10))}</a>
+    <div class="msg-item u-af43a5eb" data-ui-click="[&quot;uiOpenCommitFromRow&quot;,&quot;$event&quot;,&quot;${esc(c.oid)}&quot;]">
+      <div class="row u-row-between">
+        <a href="${esc(href)}" data-nav="${esc(href)}" class="u-b59a4174"><b>${esc(c.subject)}</b></a>
+        <a class="mono u-accent" href="${esc(href)}" data-nav="${esc(href)}">${esc(c.oid.slice(0, 10))}</a>
       </div>
       <div class="mono muted">${esc(c.author)} · ${esc(c.date)}</div>
     </div>`;
@@ -3750,17 +4039,17 @@ function formatCommitDetailHtml(oid, rawShowText) {
   const patchPart = diffIdx >= 0 ? txt.slice(diffIdx + 1) : '';
   return `
     <div class="card">
-      <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+      <div class="row-wrap u-row-between u-mb-10">
         <div class="row">
-          <button class="sm" onclick="state.activeCommitOid=null;state.activePrId=null;render()">← Back to Commits</button>
+          <button class="sm" data-ui-click="[&quot;uiClearCommit&quot;]">← Back to Commits</button>
           <b>Commit</b>
           <span class="pill ok mono">${esc(oid.slice(0, 12))}</span>
         </div>
-        <button class="sm" onclick="navigator.clipboard?.writeText('${esc(oid)}');toast('Copied commit OID')">Copy Full Hash</button>
+        <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(oid)}&quot;,&quot;Copied commit OID&quot;]">Copy Full Hash</button>
       </div>
-      <div id="commitPrsBox" style="margin-bottom:8px"></div>
-      <div class="code-view" style="max-height:240px;margin-bottom:10px;white-space:pre-wrap">${esc(headerPart.trim())}</div>
-      ${patchPart ? `<div class="code-view" style="max-height:65vh">${renderDiffHtml(patchPart)}</div>` : '<div class="muted">No file diff in this commit.</div>'}
+      <div id="commitPrsBox" class="u-mb-8"></div>
+      <div class="code-view u-e858d9ef">${esc(headerPart.trim())}</div>
+      ${patchPart ? `<div class="code-view u-88379e94">${renderDiffHtml(patchPart)}</div>` : '<div class="muted">No file diff in this commit.</div>'}
     </div>`;
 }
 
@@ -3777,12 +4066,12 @@ async function loadCommitPrBadges(spaceId, repoName, oid) {
     }
     const spHref = spaceId === state.me.user_id ? 'me' : spaceId;
     curBox.innerHTML = `
-      <div class="row-wrap" style="padding:6px 8px;background:var(--panel-2);border:1px solid var(--border);border-radius:6px">
-        <span class="muted" style="font-size:12px">Pull Request(s):</span>
+      <div class="row-wrap u-a9b8ee5c">
+        <span class="muted u-fs-12">Pull Request(s):</span>
         ${prs.map(pr => {
           const href = `#/${spHref}/pr/${encodeURIComponent(pr.pr_key)}`;
           const cls = pr.state === 'merged' ? 'ok' : (pr.state === 'open' ? 'warn' : 'danger');
-          return `<a class="ref-pill" href="${esc(href)}" data-nav="${esc(href)}">#${esc(pr.pr_key)} · ${esc(pr.title)} <span class="pill ${cls}" style="margin-left:4px">${esc(pr.state.toUpperCase())}</span></a>`;
+          return `<a class="ref-pill" href="${esc(href)}" data-nav="${esc(href)}">#${esc(pr.pr_key)} · ${esc(pr.title)} <span class="pill ${cls} u-46cec891">${esc(pr.state.toUpperCase())}</span></a>`;
         }).join('')}
       </div>`;
   } catch (_) {}
@@ -3804,7 +4093,7 @@ async function loadMoreGitCommits(repoName, branch) {
     if (rowsEl) rowsEl.insertAdjacentHTML('beforeend', page.commits.map(renderCommitRowHtml).join(''));
     if (statusEl) {
       statusEl.innerHTML = gc.hasMore
-        ? `Showing ${gc.items.length} of ${gc.total} commits · <button class="sm" onclick="loadMoreGitCommits('${esc(repoName)}','${esc(branch)}')">Load 20 more</button>`
+        ? `Showing ${gc.items.length} of ${gc.total} commits · <button class="sm" data-ui-click="[&quot;loadMoreGitCommits&quot;,&quot;${esc(repoName)}&quot;,&quot;${esc(branch)}&quot;]">Load 20 more</button>`
         : `Showing all ${gc.items.length} commit(s)`;
     }
   } catch (e) {
@@ -3816,7 +4105,7 @@ async function loadMoreGitCommits(repoName, branch) {
 
 async function renderGit(el) {
   if (!state.space.startsWith('t1')) {
-    el.innerHTML = `<div class="card">Git repositories belong to a team. Open <button class="sm" onclick="switchTab('contacts')">Contacts &amp; Teams</button> to create or join a team, then switch to that team.</div>`;
+    el.innerHTML = `<div class="card">Git repositories belong to a team. Open <button class="sm" data-ui-click="[&quot;switchTab&quot;,&quot;contacts&quot;]">Contacts &amp; Teams</button> to create or join a team, then switch to that team.</div>`;
     return;
   }
   const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
@@ -3846,68 +4135,68 @@ async function renderGit(el) {
           const pillCls = r.verdict === 'approved' ? 'ok' : (r.verdict === 'changes_requested' ? 'danger' : '');
           const vLabel = r.verdict === 'approved' ? 'Approved' : (r.verdict === 'changes_requested' ? 'Changes requested' : 'Commented');
           return `
-            <div class="msg-item" style="margin-bottom:6px">
-              <div class="row" style="justify-content:space-between">
+            <div class="msg-item u-4e420aff">
+              <div class="row u-row-between">
                 <span><b>${esc(resolveName(r.reviewer_id))}</b> <span class="pill ${pillCls}">${vLabel}</span></span>
                 <span class="mono muted">${new Date(r.timestamp_ms).toLocaleString()}</span>
               </div>
-              ${r.body_md ? `<div style="margin-top:4px">${renderMarkdown(r.body_md, '')}</div>` : ''}
+              ${r.body_md ? `<div class="u-mt-4">${renderMarkdown(r.body_md, '')}</div>` : ''}
             </div>`;
         }).join('');
         const stateCls = pr.state === 'merged' ? 'ok' : (pr.state === 'open' ? 'warn' : 'danger');
         mainHtml = `
           <div class="card">
-            <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
+            <div class="row-wrap u-row-between u-mb-8">
               <div class="row">
-                <button class="sm" onclick="state.activePrId=null;render()">← All Pull Requests</button>
-                <span class="mono" style="color:var(--accent-hi)">#${esc(pr.pr_key)}</span>
-                <b style="font-size:15px">${esc(pr.title)}</b>
+                <button class="sm" data-ui-click="[&quot;uiClearPr&quot;]">← All Pull Requests</button>
+                <span class="mono u-accent">#${esc(pr.pr_key)}</span>
+                <b class="u-de00808e">${esc(pr.title)}</b>
                 <span class="pill ${stateCls}">${esc(pr.state.toUpperCase())}</span>
               </div>
               <div class="row">
                 ${pr.state === 'open' ? `
-                  <button class="sm primary" onclick="mergePr('${esc(pr.pr_id)}')">Merge Pull Request</button>
-                  <button class="sm danger" onclick="closePr('${esc(pr.pr_id)}')">Close PR</button>
+                  <button class="sm primary" data-ui-click="[&quot;mergePr&quot;,&quot;${esc(pr.pr_id)}&quot;]">Merge Pull Request</button>
+                  <button class="sm danger" data-ui-click="[&quot;closePr&quot;,&quot;${esc(pr.pr_id)}&quot;]">Close PR</button>
                 ` : ''}
               </div>
             </div>
-            <div class="muted mono" style="margin-bottom:8px">
+            <div class="muted mono u-mb-8">
               Author: ${esc(resolveName(pr.author_id))} · <code>${esc(pr.source_branch)}</code> → <code>${esc(pr.target_branch)}</code> · Approvals: <b>${pr.approvals_count}</b>
               ${pr.merged_commit_oid ? ` · Merged commit: <code>${esc(pr.merged_commit_oid.slice(0, 12))}</code>` : ''}
             </div>
-            ${pr.description_md ? `<div class="msg-item" style="margin-bottom:10px">${renderMarkdown(pr.description_md, '')}</div>` : ''}
+            ${pr.description_md ? `<div class="msg-item u-mb-10">${renderMarkdown(pr.description_md, '')}</div>` : ''}
             <h4>Reviews &amp; Approvals (${detail.reviews.length})</h4>
-            ${revHtml || '<div class="muted" style="margin-bottom:8px">No reviews yet.</div>'}
-            <div style="margin-top:10px">
+            ${revHtml || '<div class="muted u-mb-8">No reviews yet.</div>'}
+            <div class="u-mt-10">
               <textarea id="prRevBody" rows="2" placeholder="Leave a review comment (supports #ENG-1 / #PR-1)..."></textarea>
-              <div class="row-wrap" style="margin-top:6px">
-                <button class="sm primary" onclick="submitPrReview('${esc(pr.pr_id)}','approved')">✓ Approve</button>
-                <button class="sm danger" onclick="submitPrReview('${esc(pr.pr_id)}','changes_requested')">✕ Request Changes</button>
-                <button class="sm" onclick="submitPrReview('${esc(pr.pr_id)}','commented')">Comment</button>
+              <div class="row-wrap u-mt-6">
+                <button class="sm primary" data-ui-click="[&quot;submitPrReview&quot;,&quot;${esc(pr.pr_id)}&quot;,&quot;approved&quot;]">✓ Approve</button>
+                <button class="sm danger" data-ui-click="[&quot;submitPrReview&quot;,&quot;${esc(pr.pr_id)}&quot;,&quot;changes_requested&quot;]">✕ Request Changes</button>
+                <button class="sm" data-ui-click="[&quot;submitPrReview&quot;,&quot;${esc(pr.pr_id)}&quot;,&quot;commented&quot;]">Comment</button>
               </div>
             </div>
             ${detail.compare ? `
-              <h4 style="margin-top:14px">Commits Ahead (${detail.compare.commits_ahead.length}) &amp; Diff</h4>
-              ${detail.compare.commits_ahead.map(c => `<div class="mono muted" style="margin-bottom:3px">${esc(c.oid.slice(0, 10))} — ${renderMarkdown(c.subject, '')}</div>`).join('')}
-              <div class="code-view" style="margin-top:8px">${renderDiffHtml(detail.compare.diff || '(No diff between branches)')}</div>
+              <h4 class="u-mt-14">Commits Ahead (${detail.compare.commits_ahead.length}) &amp; Diff</h4>
+              ${detail.compare.commits_ahead.map(c => `<div class="mono muted u-d44f6d7d">${esc(c.oid.slice(0, 10))} — ${renderMarkdown(c.subject, '')}</div>`).join('')}
+              <div class="code-view u-mt-8">${renderDiffHtml(detail.compare.diff || '(No diff between branches)')}</div>
             ` : ''}
           </div>`;
       } else {
         mainHtml = `
-          <div class="card row" style="justify-content:space-between">
+          <div class="card row u-row-between">
             <b>Pull Requests — ${esc(state.activeRepo)}</b>
-            <button class="sm primary" onclick="openCreatePrModal()">+ New Pull Request</button>
+            <button class="sm primary" data-ui-click="[&quot;openCreatePrModal&quot;]">+ New Pull Request</button>
           </div>
           ${prs.map(p => {
             const stCls = p.state === 'merged' ? 'ok' : (p.state === 'open' ? 'warn' : 'danger');
             return `
-              <div class="file-row" onclick="state.activePrId='${esc(p.pr_key)}';render()">
+              <div class="file-row" data-ui-click="[&quot;uiOpenPr&quot;,&quot;${esc(p.pr_key)}&quot;]">
                 <div>
-                  <span class="mono" style="color:var(--accent-hi)">#${esc(p.pr_key)}</span>
+                  <span class="mono u-accent">#${esc(p.pr_key)}</span>
                   <b>${esc(p.title)}</b>
                   <span class="pill ${stCls}">${esc(p.state.toUpperCase())}</span>
                   <span class="pill ok">✓ ${p.approvals_count}</span>
-                  <div class="mono muted" style="margin-top:3px">${esc(p.source_branch)} → ${esc(p.target_branch)} · by ${esc(resolveName(p.author_id))}</div>
+                  <div class="mono muted u-c00d3912">${esc(p.source_branch)} → ${esc(p.target_branch)} · by ${esc(resolveName(p.author_id))}</div>
                 </div>
                 <button class="sm">Open</button>
               </div>`;
@@ -3915,9 +4204,9 @@ async function renderGit(el) {
       }
     } else if (state.activeRepoView === 'branches') {
       mainHtml = `
-        <div class="card row" style="justify-content:space-between">
+        <div class="card row u-row-between">
           <b>Branches (${branches.length})</b>
-          <button class="sm primary" onclick="openCreateBranchModal()">+ New Branch</button>
+          <button class="sm primary" data-ui-click="[&quot;openCreateBranchModal&quot;]">+ New Branch</button>
         </div>
         <div class="card">
           <table>
@@ -3929,8 +4218,8 @@ async function renderGit(el) {
                   <td>${renderMarkdown(b.last_subject, '')}</td>
                   <td class="mono muted">${esc(b.oid.slice(0, 10))}</td>
                   <td>
-                    <button class="sm" onclick="state.activeGitBranch='${esc(b.name)}';state.activeRepoView='tree';state.activeRepoPath='';state.activeBlobPath=null;render()">Browse</button>
-                    <button class="sm primary" onclick="openCreatePrModal('${esc(b.name)}')">Open PR</button>
+                    <button class="sm" data-ui-click="[&quot;uiOpenBranchTree&quot;,&quot;${esc(b.name)}&quot;]">Browse</button>
+                    <button class="sm primary" data-ui-click="[&quot;openCreatePrModal&quot;,&quot;${esc(b.name)}&quot;]">Open PR</button>
                   </td>
                 </tr>`).join('') || '<tr><td colspan="4" class="muted">No branches pushed yet.</td></tr>'}
             </tbody>
@@ -3955,12 +4244,12 @@ async function renderGit(el) {
             <div id="commitListRows">
               ${state.gitCommits.items.map(renderCommitRowHtml).join('') || '<div class="muted">No commits on this branch yet.</div>'}
             </div>
-            <div id="commitLoadStatus" class="muted" style="font-size:12px;text-align:center;margin-top:8px">
+            <div id="commitLoadStatus" class="muted u-b90a9750">
               ${state.gitCommits.hasMore
-                ? `Showing ${state.gitCommits.items.length} of ${state.gitCommits.total} commits · <button class="sm" onclick="loadMoreGitCommits('${esc(state.activeRepo)}','${esc(state.activeGitBranch)}')">Load 20 more</button>`
+                ? `Showing ${state.gitCommits.items.length} of ${state.gitCommits.total} commits · <button class="sm" data-ui-click="[&quot;loadMoreGitCommits&quot;,&quot;${esc(state.activeRepo)}&quot;,&quot;${esc(state.activeGitBranch)}&quot;]">Load 20 more</button>`
                 : (state.gitCommits.items.length ? `Showing all ${state.gitCommits.items.length} commit(s)` : '')}
             </div>
-            <div id="commitScrollSentinel" style="height:4px"></div>
+            <div id="commitScrollSentinel" class="u-1d906989"></div>
           </div>`;
       }
     } else if (state.activeBlobPath) {
@@ -3969,16 +4258,16 @@ async function renderGit(el) {
       const isMd = /\.(md|markdown)$/i.test(state.activeBlobPath);
       mainHtml = `
         <div class="card">
-          <div class="row-wrap" style="justify-content:space-between;margin-bottom:10px">
+          <div class="row-wrap u-row-between u-mb-10">
             <div class="row">
-              <button class="sm" onclick="state.activeBlobPath=null;state.gitBlobRaw=false;render()">← Back to ${esc(treePath || 'root')}</button>
+              <button class="sm" data-ui-click="[&quot;uiClearBlob&quot;]">← Back to ${esc(treePath || 'root')}</button>
               <span class="mono"><b>${esc(state.activeBlobPath)}</b></span>
             </div>
-            ${isMd ? `<button class="sm" onclick="state.gitBlobRaw=!state.gitBlobRaw;render()">${state.gitBlobRaw ? 'Rendered Markdown' : 'View Raw'}</button>` : ''}
+            ${isMd ? `<button class="sm" data-ui-click="[&quot;uiToggleBlobRaw&quot;]">${state.gitBlobRaw ? 'Rendered Markdown' : 'View Raw'}</button>` : ''}
           </div>
           ${(isMd && !state.gitBlobRaw)
-            ? `<div class="md-preview" style="max-height:none">${renderMarkdown(blob, '')}</div>`
-            : `<div class="code-view" style="max-height:70vh">${esc(blob)}</div>`}
+            ? `<div class="md-preview u-7382dcfc">${renderMarkdown(blob, '')}</div>`
+            : `<div class="code-view u-07834bfd">${esc(blob)}</div>`}
         </div>`;
     } else {
       const treeQs = [refParam, treePath ? `path=${encodeURIComponent(treePath)}` : ''].filter(Boolean).join('&');
@@ -3995,13 +4284,13 @@ async function renderGit(el) {
             const isMd = /\.md$/i.test(readmeEntry.name);
             readmeHtml = `
               <div class="card">
-                <div class="row" style="justify-content:space-between;margin-bottom:8px;padding-bottom:6px;border-bottom:1px solid var(--border)">
+                <div class="row u-99437b17">
                   <b>📖 ${esc(readmeEntry.name)}</b>
-                  <button class="sm" onclick="state.activeBlobPath='${esc(readmeEntry.name)}';state.gitBlobRaw=false;render()">Open File</button>
+                  <button class="sm" data-ui-click="[&quot;uiOpenReadme&quot;,&quot;${esc(readmeEntry.name)}&quot;]">Open File</button>
                 </div>
                 ${isMd
-                  ? `<div class="md-preview" style="min-height:auto;max-height:none">${renderMarkdown(readmeTxt, '')}</div>`
-                  : `<div class="code-view" style="white-space:pre-wrap;max-height:none">${esc(readmeTxt)}</div>`}
+                  ? `<div class="md-preview u-ee464f59">${renderMarkdown(readmeTxt, '')}</div>`
+                  : `<div class="code-view u-7e1da21a">${esc(readmeTxt)}</div>`}
               </div>`;
           }
         }
@@ -4009,12 +4298,12 @@ async function renderGit(el) {
       const parentPath = treePath.includes('/') ? treePath.slice(0, treePath.lastIndexOf('/')) : '';
       mainHtml = `
         <div class="card">
-          ${treePath ? `<div class="msg-item row" style="margin-bottom:4px;cursor:pointer" onclick="state.activeRepoPath='${esc(parentPath)}';state.activeBlobPath=null;render()"><span class="mono">⬆️ ..</span></div>` : ''}
+          ${treePath ? `<div class="msg-item row u-b58bbda9" data-ui-click="[&quot;uiRepoPath&quot;,&quot;${esc(parentPath)}&quot;]"><span class="mono">⬆️ ..</span></div>` : ''}
           ${tree.map(t => {
             const fullPath = treePath ? `${treePath}/${t.name}` : t.name;
             return t.kind === 'tree'
-              ? `<div class="msg-item row" style="justify-content:space-between;margin-bottom:4px;cursor:pointer" onclick="state.activeRepoPath='${esc(fullPath)}';state.activeBlobPath=null;render()"><span class="mono">📁 ${esc(t.name)}/</span><button class="sm">Open</button></div>`
-              : `<div class="msg-item row" style="justify-content:space-between;margin-bottom:4px;cursor:pointer" onclick="state.activeBlobPath='${esc(fullPath)}';state.gitBlobRaw=false;state.activeCommitOid=null;render()"><span class="mono">📄 ${esc(t.name)}</span><button class="sm">View</button></div>`;
+              ? `<div class="msg-item row u-6274515c" data-ui-click="[&quot;uiRepoPath&quot;,&quot;${esc(fullPath)}&quot;]"><span class="mono">📁 ${esc(t.name)}/</span><button class="sm">Open</button></div>`
+              : `<div class="msg-item row u-6274515c" data-ui-click="[&quot;uiOpenBlob&quot;,&quot;${esc(fullPath)}&quot;]"><span class="mono">📄 ${esc(t.name)}</span><button class="sm">View</button></div>`;
           }).join('') || '<div class="muted">Empty repository tree (push a commit to populate).</div>'}
         </div>
         ${readmeHtml}`;
@@ -4024,20 +4313,20 @@ async function renderGit(el) {
     el.innerHTML = `
       <div class="card file-topbar">
         <div class="row-wrap">
-          <button class="sm" onclick="state.activeRepo=null;state.activeRepoPath='';state.activeCommitOid=null;state.activeBlobPath=null;state.activePrId=null;render()">← Back to Repositories</button>
+          <button class="sm" data-ui-click="[&quot;uiCloseRepo&quot;]">← Back to Repositories</button>
           <b>${esc(state.activeRepo)}</b>
           ${branches.length ? `
-            <select style="width:auto;min-width:130px;padding:3px 8px;font-size:12px" onchange="state.activeGitBranch=this.value;state.activeBlobPath=null;state.activeCommitOid=null;render()">
+            <select data-ui-change="[&quot;uiGitBranch&quot;,&quot;$value&quot;]" class="u-d32a10ce">
               ${branches.map(b => `<option value="${esc(b.name)}" ${b.name === state.activeGitBranch ? 'selected' : ''}>⎇ ${esc(b.name)}</option>`).join('')}
             </select>` : ''}
           ${treePath ? `<span class="mono muted">/ ${esc(treePath)}</span>` : ''}
         </div>
         <div class="row-wrap">
-          <button class="sm" onclick="openCloneRepoModal('${esc(state.activeRepo)}')">📋 Clone</button>
-          <button class="sm ${state.activeRepoView === 'tree' ? 'primary' : ''}" onclick="state.activeRepoView='tree';state.activeBlobPath=null;state.activeCommitOid=null;state.activePrId=null;render()">Files</button>
-          <button class="sm ${state.activeRepoView === 'commits' ? 'primary' : ''}" onclick="state.activeRepoView='commits';state.activeCommitOid=null;state.activeBlobPath=null;state.activePrId=null;render()">Commits</button>
-          <button class="sm ${state.activeRepoView === 'branches' ? 'primary' : ''}" onclick="state.activeRepoView='branches';state.activePrId=null;render()">Branches (${branches.length})</button>
-          <button class="sm ${state.activeRepoView === 'prs' ? 'primary' : ''}" onclick="state.activeRepoView='prs';state.activePrId=null;render()">Pull Requests (${openPrCount})</button>
+          <button class="sm" data-ui-click="[&quot;openCloneRepoModal&quot;,&quot;${esc(state.activeRepo)}&quot;]">📋 Clone</button>
+          <button class="sm ${state.activeRepoView === 'tree' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;tree&quot;]">Files</button>
+          <button class="sm ${state.activeRepoView === 'commits' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;commits&quot;]">Commits</button>
+          <button class="sm ${state.activeRepoView === 'branches' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;branches&quot;]">Branches (${branches.length})</button>
+          <button class="sm ${state.activeRepoView === 'prs' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;prs&quot;]">Pull Requests (${openPrCount})</button>
         </div>
       </div>
       ${mainHtml}`;
@@ -4075,17 +4364,17 @@ async function renderGit(el) {
     <div class="pii-banner">
       <b>Privacy Warning (Git PII):</b> Git embeds <code>user.name</code> and <code>user.email</code> in every commit object. Set pseudonymous repo-local config before committing:<br/>
       <code class="mono">git config user.name "anon" &amp;&amp; git config user.email "${esc(state.me.user_id.slice(0, 14))}@encollab.invalid"</code>
-      <div style="margin-top:6px"><a href="/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a></div>
+      <div class="u-mt-6"><a href="/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a></div>
     </div>
-    <div class="card row"><button class="primary" onclick="openCreateRepoModal()">+ Create Encrypted Git Repo</button></div>
+    <div class="card row"><button class="primary" data-ui-click="[&quot;openCreateRepoModal&quot;]">+ Create Encrypted Git Repo</button></div>
     ${repos.map(r => `
-      <div class="card row" style="justify-content:space-between">
+      <div class="card row u-row-between">
         <div>
           <b>${esc(r.repo_name)}</b>${r.description ? ` — <span class="muted">${esc(r.description)}</span>` : ''}
         </div>
         <div class="row">
-          <button class="sm" onclick="openCloneRepoModal('${esc(r.repo_name)}')">Clone</button>
-          <button class="sm primary" onclick="state.activeRepo='${esc(r.repo_name)}';state.activeGitBranch='';state.activeRepoView='tree';state.activeRepoPath='';state.activeCommitOid=null;state.activeBlobPath=null;state.gitBlobRaw=false;state.activePrId=null;render()">Browse</button>
+          <button class="sm" data-ui-click="[&quot;openCloneRepoModal&quot;,&quot;${esc(r.repo_name)}&quot;]">Clone</button>
+          <button class="sm primary" data-ui-click="[&quot;uiOpenRepo&quot;,&quot;${esc(r.repo_name)}&quot;]">Browse</button>
         </div>
       </div>`).join('') || '<div class="card muted">No repositories yet.</div>'}`;
 }
@@ -4099,9 +4388,9 @@ function openCreateBranchModal() {
     <select id="nbFrom">
       ${branches.map(b => `<option value="${esc(b.name)}" ${b.name === state.activeGitBranch ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
     </select>
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitCreateBranch()">Create Branch</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitCreateBranch&quot;]">Create Branch</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 async function submitCreateBranch() {
@@ -4143,7 +4432,7 @@ function openCreatePrModal(defaultSource = '') {
     <h3>Open Pull Request — ${esc(state.activeRepo)}</h3>
     <div class="split">
       <div><label class="field-label">Source Branch</label>
-        <select id="prSrc" onchange="prefillPrFromLatestCommit(this.value, false)">${branches.map(b => `<option value="${esc(b.name)}" ${b.name === srcDef ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>
+        <select id="prSrc" data-ui-change="[&quot;prefillPrFromLatestCommit&quot;,&quot;$value&quot;,false]">${branches.map(b => `<option value="${esc(b.name)}" ${b.name === srcDef ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>
       </div>
       <div><label class="field-label">Target Branch</label>
         <select id="prDst">${branches.map(b => `<option value="${esc(b.name)}" ${b.name === dstDef ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>
@@ -4151,9 +4440,9 @@ function openCreatePrModal(defaultSource = '') {
     </div>
     <label class="field-label">Title</label><input id="prTitle" placeholder="Implement feature X (#ENG-1)" autofocus />
     <label class="field-label">Description (type # for Issues/PRs)</label><textarea id="prDesc" rows="4" placeholder="Fixes #..."></textarea>
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitCreatePr()">Create Pull Request</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitCreatePr&quot;]">Create Pull Request</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
   document.getElementById('prTitle')?.addEventListener('input', e => { e.target.dataset.autoFilled = '0'; });
   document.getElementById('prDesc')?.addEventListener('input', e => { e.target.dataset.autoFilled = '0'; });
@@ -4212,9 +4501,9 @@ function openCreateRepoModal() {
     <h3>Create Encrypted Git Repository</h3>
     <label class="field-label">Repository Name</label><input id="nrName" placeholder="backend" autofocus />
     <label class="field-label">Description</label><input id="nrDesc" placeholder="Encrypted team repository" />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitCreateRepo()">Create Repository</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitCreateRepo&quot;]">Create Repository</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
   document.getElementById('nrName').addEventListener('keydown', e => { if (e.key === 'Enter') submitCreateRepo(); });
 }
@@ -4257,19 +4546,19 @@ async function renderContacts(el) {
                 <td class="mono">${esc(m.user_id)}</td>
                 <td>
                   ${m.user_id !== state.me.user_id ? `
-                    <select style="width:120px;padding:3px 6px;font-size:12px" onchange="changeMemberRole('${esc(m.user_id)}',this.value)">
+                    <select data-ui-change="[&quot;changeMemberRole&quot;,&quot;${esc(m.user_id)}&quot;,&quot;$value&quot;]" class="u-bbd5bebc">
                       ${['view_only', 'write', 'admin'].map(r => `<option value="${r}" ${r === m.role ? 'selected' : ''}>${r}</option>`).join('')}
                     </select>` : `<span class="tag">${esc(m.role)}</span>`}
                 </td>
-                <td>${m.user_id !== state.me.user_id ? `<button class="sm danger" onclick="openConfirmModal('Remove Member','Remove ${esc(m.user_id)} and rotate team PTK?','Remove & Rotate Key',()=>removeMemberById('${esc(m.user_id)}'))">Remove &amp; Rotate Key</button>` : '<span class="muted">(you)</span>'}</td>
+                <td>${m.user_id !== state.me.user_id ? `<button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Remove Member&quot;,&quot;Remove ${esc(m.user_id)} and rotate team PTK?&quot;,&quot;Remove &amp; Rotate Key&quot;,&quot;removeMemberById&quot;,&quot;${esc(m.user_id)}&quot;]">Remove &amp; Rotate Key</button>` : '<span class="muted">(you)</span>'}</td>
               </tr>`).join('')}
           </tbody>
         </table>
-        <div class="row-wrap" style="margin-top:10px">
-          ${contactOpts ? `<select style="width:220px" onchange="if(this.value) document.getElementById('mUid').value=this.value"><option value="">Pick from contacts...</option>${contactOpts}</select>` : ''}
-          <input id="mUid" style="flex:1;min-width:220px" placeholder="Member UserID (u1...)" />
-          <select id="mRole" style="width:130px"><option value="write">write</option><option value="view_only">view_only</option><option value="admin">admin</option></select>
-          <button class="primary" onclick="addMember()">Add Member</button>
+        <div class="row-wrap u-mt-10">
+          ${contactOpts ? `<select data-ui-change="[&quot;uiFillInput&quot;,&quot;mUid&quot;,&quot;$value&quot;]" class="u-w-220"><option value="">Pick from contacts...</option>${contactOpts}</select>` : ''}
+          <input id="mUid" placeholder="Member UserID (u1...)" class="u-6c0d09d5" />
+          <select id="mRole" class="u-c6fffdfe"><option value="write">write</option><option value="view_only">view_only</option><option value="admin">admin</option></select>
+          <button class="primary" data-ui-click="[&quot;addMember&quot;]">Add Member</button>
         </div>
       </div>`;
     if (ws) {
@@ -4282,32 +4571,32 @@ async function renderContacts(el) {
           </div>
           <label class="field-label">Description</label><input id="wsDesc" value="${esc(ws.description)}" />
           <label class="field-label">Kanban Columns (comma-separated)</label><input id="wsCols" value="${esc((ws.kanban_columns || []).join(', '))}" />
-          <button class="sm primary" style="margin-top:10px" onclick="saveWorkspaceMeta()">Save Team Settings</button>
+          <button class="sm primary u-mt-10" data-ui-click="[&quot;saveWorkspaceMeta&quot;]">Save Team Settings</button>
         </div>`;
     }
   }
   el.innerHTML = `
-    <div class="card row" style="justify-content:space-between">
+    <div class="card row u-row-between">
       <div><b>Your Shareable UserID:</b> <span class="mono">${esc(state.me.user_id)}</span></div>
-      <button class="sm primary" onclick="navigator.clipboard?.writeText('${esc(state.me.user_id)}');toast('Copied your UserID')">Copy UserID</button>
+      <button class="sm primary" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(state.me.user_id)}&quot;,&quot;Copied your UserID&quot;]">Copy UserID</button>
     </div>
     <div class="card">
       <h4>Create Team (super / owner)</h4>
       <div class="row">
         <input id="tName" placeholder="Team name (encrypted)" />
-        <input id="tPrefix" placeholder="Issue prefix (e.g. PLA)" style="width:160px" />
-        <button class="primary" onclick="createTeam()">Create Team</button>
+        <input id="tPrefix" placeholder="Issue prefix (e.g. PLA)" class="u-28c0f6ec" />
+        <button class="primary" data-ui-click="[&quot;createTeam&quot;]">Create Team</button>
       </div>
     </div>
     ${teamMembersHtml}
     ${teamSettingsHtml}
     <div class="card">
       <h4>Contacts &amp; Sealed Contact Requests</h4>
-      <div class="row" style="margin-bottom:10px">
+      <div class="row u-mb-10">
         <input id="cUid" placeholder="Target UserID (u1...)" />
         <input id="cNote" placeholder="Short encrypted note" />
-        <button onclick="sendContactReq()">Send Sealed Request</button>
-        <button onclick="pullInbox()">Pull Inbox</button>
+        <button data-ui-click="[&quot;sendContactReq&quot;]">Send Sealed Request</button>
+        <button data-ui-click="[&quot;pullInbox&quot;]">Pull Inbox</button>
       </div>
       <table>
         <thead><tr><th>Display Name</th><th>UserID</th><th>Status</th><th>Note</th><th>Actions</th></tr></thead>
@@ -4317,7 +4606,7 @@ async function renderContacts(el) {
             <td class="mono">${esc(c.user_id)}</td>
             <td><span class="pill ${c.accepted ? 'ok' : 'warn'}">${c.accepted ? 'accepted' : 'pending'}</span></td>
             <td>${esc(c.note)}</td>
-            <td>${(!c.accepted && c.user_id !== state.me.user_id) ? `<button class="sm primary" onclick="acceptContactReqById('${esc(c.user_id)}')">Accept</button>` : '—'}</td>
+            <td>${(!c.accepted && c.user_id !== state.me.user_id) ? `<button class="sm primary" data-ui-click="[&quot;acceptContactReqById&quot;,&quot;${esc(c.user_id)}&quot;]">Accept</button>` : '—'}</td>
           </tr>`).join('')}</tbody>
       </table>
     </div>`;
@@ -4427,7 +4716,7 @@ async function renderSecurity(el) {
             <tr>
               <td class="mono">${esc(did)}</td>
               <td><span class="pill ok">active</span></td>
-              <td>${did === d.current_device_id ? '<span class="muted">(this device)</span>' : `<button class="sm danger" onclick="openConfirmModal('Revoke Device','Revoke ${esc(did)} and rotate PUK?','Revoke & Rotate PUK',()=>revokeDevice('${esc(did)}'))">Revoke &amp; Rotate PUK</button>`}</td>
+              <td>${did === d.current_device_id ? '<span class="muted">(this device)</span>' : `<button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Revoke Device&quot;,&quot;Revoke ${esc(did)} and rotate PUK?&quot;,&quot;Revoke &amp; Rotate PUK&quot;,&quot;revokeDevice&quot;,&quot;${esc(did)}&quot;]">Revoke &amp; Rotate PUK</button>`}</td>
             </tr>`).join('')}
           ${d.revoked_devices.map(did => `<tr><td class="mono muted">${esc(did)}</td><td><span class="pill danger">revoked</span></td><td class="muted">—</td></tr>`).join('')}
         </tbody>
@@ -4435,25 +4724,25 @@ async function renderSecurity(el) {
     </div>
     <div class="card">
       <h4>Approve New Device Pairing</h4>
-      <p class="muted" style="margin-top:0">On your new device, choose <b>Pair Device</b> at setup, paste the Pairing Request below, confirm the 8-char SAS code matches, and send the sealed Approval Bundle back.</p>
+      <p class="muted u-mt-0">On your new device, choose <b>Pair Device</b> at setup, paste the Pairing Request below, confirm the 8-char SAS code matches, and send the sealed Approval Bundle back.</p>
       <textarea id="pairReqIn" rows="3" placeholder="Paste Pairing Request from new device..."></textarea>
-      <button class="sm primary" style="margin-top:8px" onclick="approvePairing()">Verify &amp; Generate Sealed Approval</button>
-      <div id="pairApproveOut" style="display:none;margin-top:10px">
-        <div class="mono" style="font-size:15px;color:var(--accent-hi);margin-bottom:6px" id="pairApproveSas"></div>
+      <button class="sm primary u-mt-8" data-ui-click="[&quot;approvePairing&quot;]">Verify &amp; Generate Sealed Approval</button>
+      <div id="pairApproveOut" class="u-82ab29cf">
+        <div class="mono u-dcd4e13b" id="pairApproveSas"></div>
         <textarea id="pairApproveBundle" rows="3" readonly></textarea>
-        <button class="sm" style="margin-top:4px" onclick="navigator.clipboard?.writeText(document.getElementById('pairApproveBundle').value);toast('Copied sealed approval bundle')">Copy Approval Bundle</button>
+        <button class="sm u-mt-4" data-ui-click="[&quot;uiCopyInput&quot;,&quot;pairApproveBundle&quot;,&quot;Copied sealed approval bundle&quot;]">Copy Approval Bundle</button>
       </div>
     </div>
     <div class="card">
       <h4>Endpoint Auto-Unlock (Trusted Devices Only)</h4>
-      <div class="row-wrap" style="justify-content:space-between">
+      <div class="row-wrap u-row-between">
         <div>
           Status: ${d.passphrase_required === false
             ? '<span class="pill warn">No passphrase on this device</span>'
             : d.autounlock_enabled
             ? '<span class="pill warn">Auto-Unlock Enabled (unattended restart)</span>'
             : '<span class="pill ok">Passphrase Required (Argon2id Protected)</span>'}
-          <div class="muted" style="font-size:12px;margin-top:4px">
+          <div class="muted u-70179e30">
             ${d.passphrase_required === false
               ? 'This device was set up without a passphrase, so it unlocks from a local keyfile. Use only on a trusted, full-disk-encrypted machine.'
               : 'When enabled, restarts bypass the slow Argon2id passphrase check using a local <code>0600</code> keyfile. Only use on trusted, full-disk-encrypted machines.'}
@@ -4462,30 +4751,30 @@ async function renderSecurity(el) {
         ${d.passphrase_required === false
           ? ''
           : d.autounlock_enabled
-          ? `<button class="sm primary" onclick="setAutoUnlock(false)">Disable Auto-Unlock</button>`
-          : `<button class="sm danger" onclick="openConfirmModal('Enable Auto-Unlock on Trusted Endpoint?','WARNING: This stores the local keystore unlock key in autounlock.key (mode 0600) in your client data directory. Anyone who can read that file or Docker volume can access your account and decrypt your data without a passphrase. Only enable on a trusted endpoint.','I Understand — Enable Auto-Unlock',()=>setAutoUnlock(true))">Enable Auto-Unlock</button>`}
+          ? `<button class="sm primary" data-ui-click="[&quot;setAutoUnlock&quot;,false]">Disable Auto-Unlock</button>`
+          : `<button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Enable Auto-Unlock on Trusted Endpoint?&quot;,&quot;WARNING: This stores the local keystore unlock key in autounlock.key (mode 0600) in your client data directory. Anyone who can read that file or Docker volume can access your account and decrypt your data without a passphrase. Only enable on a trusted endpoint.&quot;,&quot;I Understand — Enable Auto-Unlock&quot;,&quot;setAutoUnlock&quot;,true]">Enable Auto-Unlock</button>`}
       </div>
     </div>
     <div class="card">
       <h4>OS Notifications</h4>
-      <div class="row-wrap" style="justify-content:space-between">
+      <div class="row-wrap u-row-between">
         <div>
           Status: ${osNotificationsEnabled()
             ? '<span class="pill ok">On for this browser</span>'
             : '<span class="pill warn">Off for this browser</span>'}
-          <div class="muted" style="font-size:12px;margin-top:4px">
+          <div class="muted u-70179e30">
             Local toggle for desktop notifications about messages, team changes, and calendar reminders. In-app alerts still appear when this is off.
           </div>
         </div>
         ${osNotificationsEnabled()
-          ? `<button class="sm" onclick="toggleOsNotifications(false)">Turn off OS notifications</button>`
-          : `<button class="sm primary" onclick="toggleOsNotifications(true)">Turn on OS notifications</button>`}
+          ? `<button class="sm" data-ui-click="[&quot;toggleOsNotifications&quot;,false]">Turn off OS notifications</button>`
+          : `<button class="sm primary" data-ui-click="[&quot;toggleOsNotifications&quot;,true]">Turn on OS notifications</button>`}
       </div>
     </div>
     <div class="card">
       <h4>Encrypted Snapshot Compaction (${esc(spaceLabel(state.space))})</h4>
-      <p class="muted" style="margin-top:0">Upload a signed, epoch-encrypted state snapshot so new joiners fast-sync without replaying full history.</p>
-      <button class="primary" onclick="triggerSnapshot()">Create &amp; Upload Signed Snapshot</button>
+      <p class="muted u-mt-0">Upload a signed, epoch-encrypted state snapshot so new joiners fast-sync without replaying full history.</p>
+      <button class="primary" data-ui-click="[&quot;triggerSnapshot&quot;]">Create &amp; Upload Signed Snapshot</button>
     </div>`;
 }
 async function toggleOsNotifications(enabled) {
@@ -4540,28 +4829,28 @@ async function renderAdmin(el) {
   el.innerHTML = `
     <div class="card">
       <h4>Owner Admin — Invites (Non-Owner Only; Server Stores Verifiers Only)</h4>
-      <div class="row-wrap" style="margin-bottom:10px">
-        <select id="invRole" style="width:140px">
+      <div class="row-wrap u-mb-10">
+        <select id="invRole" class="u-w-140">
           <option value="ordinary">ordinary</option>
           <option value="super">super</option>
         </select>
-        <input id="invUses" type="number" min="1" value="1" style="width:95px" title="Max uses" placeholder="Uses" />
-        <input id="invExp" type="number" min="1" value="24" style="width:130px" title="Expiry hours (blank = never)" placeholder="Hours (optional)" />
-        <button class="primary" onclick="adminCreateInvite()">Create Invite</button>
+        <input id="invUses" type="number" min="1" value="1" title="Max uses" placeholder="Uses" class="u-f5605611" />
+        <input id="invExp" type="number" min="1" value="24" title="Expiry hours (blank = never)" placeholder="Hours (optional)" class="u-c6fffdfe" />
+        <button class="primary" data-ui-click="[&quot;adminCreateInvite&quot;]">Create Invite</button>
       </div>
-      <div class="muted" style="font-size:12px;margin-bottom:8px">Owner invites can only be created via the server CLI for security.</div>
+      <div class="muted u-8d2c7096">Owner invites can only be created via the server CLI for security.</div>
       ${newCode ? `
-        <div class="invite-card" style="margin-bottom:10px">
-          <div class="row-wrap" style="justify-content:space-between">
+        <div class="invite-card u-mb-10">
+          <div class="row-wrap u-row-between">
             <div>
               <b>New Invite Code (shown ONCE — server never stores plaintext):</b><br/>
-              <code class="mono" style="font-size:15px;color:var(--accent-hi)">${esc(newCode.invite_code)}</code>
-              <span class="pill ok" style="margin-left:6px">${esc(newCode.target_role)}</span>
-              <span class="muted" style="font-size:12px;margin-left:6px">${newCode.remaining_uses} use(s)</span>
+              <code class="mono u-ddb0ba21">${esc(newCode.invite_code)}</code>
+              <span class="pill ok u-391ef124">${esc(newCode.target_role)}</span>
+              <span class="muted u-d005d945">${newCode.remaining_uses} use(s)</span>
             </div>
             <div class="row">
-              <button class="sm primary" onclick="navigator.clipboard?.writeText('${esc(newCode.invite_code)}');toast('Copied invite code')">Copy Code</button>
-              <button class="sm" onclick="window._lastCreatedInvite=null;render()">Dismiss</button>
+              <button class="sm primary" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(newCode.invite_code)}&quot;,&quot;Copied invite code&quot;]">Copy Code</button>
+              <button class="sm" data-ui-click="[&quot;uiClearLastInvite&quot;]">Dismiss</button>
             </div>
           </div>
         </div>` : ''}
@@ -4581,7 +4870,7 @@ async function renderAdmin(el) {
                 <td class="mono">${inv.expires_at_ms ? new Date(inv.expires_at_ms).toLocaleString() : 'Never'}</td>
                 <td><span class="pill ${stCls}">${status}</span></td>
                 <td class="mono">${new Date(inv.created_at_ms).toISOString()}</td>
-                <td>${status === 'active' ? `<button class="sm danger" onclick="adminDisableInvite('${esc(inv.invite_id)}')">Disable</button>` : '—'}</td>
+                <td>${status === 'active' ? `<button class="sm danger" data-ui-click="[&quot;adminDisableInvite&quot;,&quot;${esc(inv.invite_id)}&quot;]">Disable</button>` : '—'}</td>
               </tr>`;
           }).join('') || '<tr><td colspan="7" class="muted">No invites created yet.</td></tr>'}
         </tbody>
@@ -4595,10 +4884,10 @@ async function renderAdmin(el) {
           ${users.map(u => `
             <tr>
               <td class="mono">${esc(u.user_id)}</td>
-              <td><select style="width:120px" onchange="adminSetRole('${esc(u.user_id)}',this.value)">${['ordinary', 'super', 'owner'].map(r => `<option value="${r}" ${r === u.server_role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
+              <td><select data-ui-change="[&quot;adminSetRole&quot;,&quot;${esc(u.user_id)}&quot;,&quot;$value&quot;]" class="u-w-120">${['ordinary', 'super', 'owner'].map(r => `<option value="${r}" ${r === u.server_role ? 'selected' : ''}>${r}</option>`).join('')}</select></td>
               <td class="mono">${u.bytes_used}</td>
               <td class="mono">${new Date(u.created_at_ms).toISOString()}</td>
-              <td>${u.user_id !== state.me.user_id ? `<button class="sm danger" onclick="openConfirmModal('Delete User','Delete user ${esc(u.user_id)} on server?','Delete User',()=>adminDeleteUser('${esc(u.user_id)}'))">Delete</button>` : '<span class="muted">(you)</span>'}</td>
+              <td>${u.user_id !== state.me.user_id ? `<button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete User&quot;,&quot;Delete user ${esc(u.user_id)} on server?&quot;,&quot;Delete User&quot;,&quot;adminDeleteUser&quot;,&quot;${esc(u.user_id)}&quot;]">Delete</button>` : '<span class="muted">(you)</span>'}</td>
             </tr>`).join('')}
         </tbody>
       </table>
@@ -4612,7 +4901,7 @@ async function renderAdmin(el) {
             <tr>
               <td class="mono">${esc(t.team_id)}</td><td>${t.current_epoch}</td><td>${t.member_count}</td>
               <td class="mono">${t.bytes_used}</td><td class="mono">${new Date(t.created_at_ms).toISOString()}</td>
-              <td><button class="sm danger" onclick="openConfirmModal('Delete Team','Delete team ${esc(t.team_id)} on server?','Delete Team',()=>adminDeleteTeam('${esc(t.team_id)}'))">Delete</button></td>
+              <td><button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete Team&quot;,&quot;Delete team ${esc(t.team_id)} on server?&quot;,&quot;Delete Team&quot;,&quot;adminDeleteTeam&quot;,&quot;${esc(t.team_id)}&quot;]">Delete</button></td>
             </tr>`).join('')}
         </tbody>
       </table>

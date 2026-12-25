@@ -856,47 +856,47 @@ function renderSheetEditorHtml(filePath, rawContent) {
 
   return `
     <div class="card" id="sheetEditorRoot" data-path="${esc(filePath)}" tabindex="0">
-      <div class="row-wrap" style="justify-content:space-between;margin-bottom:8px">
+      <div class="row-wrap u-row-between u-mb-8">
         <div class="row-wrap">
-          <button class="sm" onclick="sheetUndo()" title="Undo (Ctrl+Z)">↶ Undo</button>
-          <button class="sm" onclick="sheetRedo()" title="Redo (Ctrl+Y)">↷ Redo</button>
+          <button class="sm" data-ui-click="[&quot;sheetUndo&quot;]" title="Undo (Ctrl+Z)">↶ Undo</button>
+          <button class="sm" data-ui-click="[&quot;sheetRedo&quot;]" title="Redo (Ctrl+Y)">↷ Redo</button>
           <span class="sheet-sep"></span>
-          <button class="sm" onclick="copySelectedCells()" title="Copy selection (Ctrl+C)">Copy</button>
-          <button class="sm" onclick="cutSelectedCells()" title="Cut selection (Ctrl+X)">Cut</button>
-          <button class="sm" onclick="pasteToSelection()" title="Paste (Ctrl+V)">Paste</button>
-          <button class="sm" onclick="pasteTransposedToSelection()" title="Paste transposed (Ctrl+Shift+V)">Paste transposed</button>
-          <button class="sm danger" onclick="clearSelectedCells()" title="Clear selected cells (Delete)">Clear</button>
+          <button class="sm" data-ui-click="[&quot;copySelectedCells&quot;]" title="Copy selection (Ctrl+C)">Copy</button>
+          <button class="sm" data-ui-click="[&quot;cutSelectedCells&quot;]" title="Cut selection (Ctrl+X)">Cut</button>
+          <button class="sm" data-ui-click="[&quot;pasteToSelection&quot;]" title="Paste (Ctrl+V)">Paste</button>
+          <button class="sm" data-ui-click="[&quot;pasteTransposedToSelection&quot;]" title="Paste transposed (Ctrl+Shift+V)">Paste transposed</button>
+          <button class="sm danger" data-ui-click="[&quot;clearSelectedCells&quot;]" title="Clear selected cells (Delete)">Clear</button>
           <span class="sheet-sep"></span>
-          <button class="sm ${activeStyle.bold ? 'primary' : ''}" onclick="toggleCellStyle('bold')" title="Bold"><b>B</b></button>
-          <button class="sm ${activeStyle.align === 'left' ? 'primary' : ''}" onclick="setCellStyle('align','left')" title="Align Left">◧</button>
-          <button class="sm ${activeStyle.align === 'center' ? 'primary' : ''}" onclick="setCellStyle('align','center')" title="Align Center">◫</button>
-          <button class="sm ${activeStyle.align === 'right' ? 'primary' : ''}" onclick="setCellStyle('align','right')" title="Align Right">◨</button>
-          <select style="width:105px;padding:3px 6px;font-size:12px" onchange="setCellStyle('numFmt',this.value)">
+          <button class="sm ${activeStyle.bold ? 'primary' : ''}" data-ui-click="[&quot;toggleCellStyle&quot;,&quot;bold&quot;]" title="Bold"><b>B</b></button>
+          <button class="sm ${activeStyle.align === 'left' ? 'primary' : ''}" data-ui-click="[&quot;setCellStyle&quot;,&quot;align&quot;,&quot;left&quot;]" title="Align Left">◧</button>
+          <button class="sm ${activeStyle.align === 'center' ? 'primary' : ''}" data-ui-click="[&quot;setCellStyle&quot;,&quot;align&quot;,&quot;center&quot;]" title="Align Center">◫</button>
+          <button class="sm ${activeStyle.align === 'right' ? 'primary' : ''}" data-ui-click="[&quot;setCellStyle&quot;,&quot;align&quot;,&quot;right&quot;]" title="Align Right">◨</button>
+          <select data-ui-change="[&quot;setCellStyle&quot;,&quot;numFmt&quot;,&quot;$value&quot;]" class="u-2bbf1ee7">
             <option value="auto" ${(activeStyle.numFmt || 'auto') === 'auto' ? 'selected' : ''}>Fmt: Auto</option>
             <option value="currency" ${activeStyle.numFmt === 'currency' ? 'selected' : ''}>Fmt: $ USD</option>
             <option value="percent" ${activeStyle.numFmt === 'percent' ? 'selected' : ''}>Fmt: %</option>
             <option value="fixed2" ${activeStyle.numFmt === 'fixed2' ? 'selected' : ''}>Fmt: 0.00</option>
           </select>
-          <select style="width:92px;padding:3px 6px;font-size:12px" onchange="setCellStyle('bg',this.value)">
+          <select data-ui-change="[&quot;setCellStyle&quot;,&quot;bg&quot;,&quot;$value&quot;]" class="u-ed72be4f">
             <option value="" ${!activeStyle.bg ? 'selected' : ''}>Fill: None</option>
             <option value="#17253b" ${activeStyle.bg === '#17253b' ? 'selected' : ''}>Blue</option>
             <option value="#142d1f" ${activeStyle.bg === '#142d1f' ? 'selected' : ''}>Green</option>
             <option value="#30240b" ${activeStyle.bg === '#30240b' ? 'selected' : ''}>Amber</option>
             <option value="#36161a" ${activeStyle.bg === '#36161a' ? 'selected' : ''}>Red</option>
           </select>
-          <button class="sm" onclick="sheetAutoSum()" title="Insert =SUM() over adjacent numbers">Σ AutoSum</button>
-          <button class="sm" onclick="openAddChartModal()" title="Create Bar, Line, Pie, or X-Y Chart">📊 Add Chart</button>
-          <button class="sm ${state.sheetMeta.freezeHeader ? 'primary' : ''}" onclick="state.sheetMeta.freezeHeader=!state.sheetMeta.freezeHeader;window.markDocDirty?.();render()">Freeze Row 1</button>
-          <button class="sm" onclick="openSheetFindReplaceModal()">Find/Replace</button>
+          <button class="sm" data-ui-click="[&quot;sheetAutoSum&quot;]" title="Insert =SUM() over adjacent numbers">Σ AutoSum</button>
+          <button class="sm" data-ui-click="[&quot;openAddChartModal&quot;]" title="Create Bar, Line, Pie, or X-Y Chart">📊 Add Chart</button>
+          <button class="sm ${state.sheetMeta.freezeHeader ? 'primary' : ''}" data-ui-click="[&quot;uiToggleFreezeHeader&quot;]">Freeze Row 1</button>
+          <button class="sm" data-ui-click="[&quot;openSheetFindReplaceModal&quot;]">Find/Replace</button>
         </div>
         <div class="row-wrap">
-          <label style="cursor:pointer">
-            <input type="file" accept=".csv,text/csv" style="display:none" onchange="importCsvIntoSheet(this)" />
+          <label class="u-pointer">
+            <input type="file" accept=".csv,text/csv" data-ui-change="[&quot;importCsvIntoSheet&quot;,&quot;$el&quot;]" class="hidden" />
             <span class="btn-like-sm">Import CSV</span>
           </label>
-          <button class="sm" onclick="exportSheetCsv(true)">Export CSV</button>
-          <button class="sm" onclick="exportSheetCsv(false)">Export Formulas</button>
-          <button class="sm primary" onclick="saveLiveDocText(serializeSheetPayload())">Save</button>
+          <button class="sm" data-ui-click="[&quot;exportSheetCsv&quot;,true]">Export CSV</button>
+          <button class="sm" data-ui-click="[&quot;exportSheetCsv&quot;,false]">Export Formulas</button>
+          <button class="sm primary" data-ui-click="[&quot;saveLiveDocText&quot;,serializeSheetPayload()]">Save</button>
         </div>
       </div>
 
@@ -911,14 +911,14 @@ function renderSheetEditorHtml(filePath, rawContent) {
         <table class="sheet-table" id="sheetTable">
           <thead>
             <tr>
-              <th class="sheet-corner" onclick="selectEntireSheet()" title="Select all (click) · Right-click row/col headers for options">#</th>
+              <th class="sheet-corner" data-ui-click="[&quot;selectEntireSheet&quot;]" title="Select all (click) · Right-click row/col headers for options">#</th>
               ${Array.from({ length: cols }, (_, c) => {
                 const w = state.sheetMeta.colWidths[c] || 110;
                 const colSel = c >= sel.minC && c <= sel.maxC;
-                return `<th class="sheet-col-hdr ${colSel ? 'hdr-active' : ''}" data-c="${c}" style="width:${w}px;min-width:${w}px"
-                  oncontextmenu="openSheetContextMenu(event,'col',${c})">
+                return `<th class="sheet-col-hdr ${colSel ? 'hdr-active' : ''}" data-c="${c}" data-ui-w="${w}px"
+                  data-ui-contextmenu="[&quot;openSheetContextMenu&quot;,&quot;$event&quot;,&quot;col&quot;,${c}]">
                   <span>${colIndexToLabel(c)}</span>
-                  <div class="col-resize-handle" onmousedown="startColResize(event,${c})" ondblclick="autoFitColumn(${c})"></div>
+                  <div class="col-resize-handle" data-ui-mousedown="[&quot;startColResize&quot;,&quot;$event&quot;,${c}]" data-ui-dblclick="[&quot;autoFitColumn&quot;,${c}]"></div>
                 </th>`;
               }).join('')}
             </tr>
@@ -929,7 +929,7 @@ function renderSheetEditorHtml(filePath, rawContent) {
               return `
               <tr class="${(r === 0 && state.sheetMeta.freezeHeader) ? 'frozen-row' : ''}">
                 <th class="sheet-row-hdr ${rowSel ? 'hdr-active' : ''}" data-r="${r}"
-                  oncontextmenu="openSheetContextMenu(event,'row',${r})">${r + 1}</th>
+                  data-ui-contextmenu="[&quot;openSheetContextMenu&quot;,&quot;$event&quot;,&quot;row&quot;,${r}]">${r + 1}</th>
                 ${row.map((val, c) => {
                   const coord = cellCoord(r, c);
                   const st = state.sheetMeta.styles[coord] || {};
@@ -943,10 +943,10 @@ function renderSheetEditorHtml(filePath, rawContent) {
                     (st.align ? `text-align:${st.align};` : (typeof evalCellRaw(r, c, grid, new Set()) === 'number' ? 'text-align:right;' : '')) +
                     (st.bg ? `background:${st.bg};` : '') +
                     (isFormulaErr ? 'color:#ffa198;' : '');
-                  return `<td style="width:${w}px;min-width:${w}px" class="${isActive ? 'cell-selected' : ''} ${inRange ? 'cell-in-range' : ''}">
-                    <input class="sheet-cell-input" data-r="${r}" data-c="${c}" style="${styleStr}"
+                  return `<td data-ui-w="${w}px" class="${isActive ? 'cell-selected' : ''} ${inRange ? 'cell-in-range' : ''}">
+                    <input class="sheet-cell-input" data-r="${r}" data-c="${c}" data-ui-css="${styleStr}"
                       value="${esc(disp)}"
-                      oncontextmenu="openSheetContextMenu(event,'cell',${r},${c})" />
+                      data-ui-contextmenu="[&quot;openSheetContextMenu&quot;,&quot;$event&quot;,&quot;cell&quot;,${r},${c}]" />
                   </td>`;
                 }).join('')}
               </tr>`;
@@ -955,7 +955,7 @@ function renderSheetEditorHtml(filePath, rawContent) {
         </table>
       </div>
       <div id="sheetChartsWrap">${renderSheetChartsHtml()}</div>
-      <div class="muted" style="font-size:11.5px;margin-top:6px">
+      <div class="muted u-fs-11-5 u-mt-6">
         Tip: Click or drag row numbers, column letters, or cells to select ranges (Shift+Click to extend). Press Delete to clear, Ctrl+C/X/V to copy/cut/paste, Ctrl+Shift+V to paste transposed. Right-click headers to insert/delete rows or columns.
       </div>
     </div>`;
@@ -1252,12 +1252,12 @@ function showAutocompletePopup(anchorEl, matches) {
   pop.style.display = 'block';
   pop.innerHTML = matches.map((f, idx) => `
     <div class="sheet-ac-item ${idx === state.sheetMeta.acIdx ? 'active' : ''}"
-      onmousedown="event.preventDefault();acceptSheetAc(${idx})">
-      <div class="row" style="justify-content:space-between">
-        <b class="mono" style="color:var(--accent-hi)">${esc(f.name)}</b>
-        <span class="mono muted" style="font-size:11px">${esc(f.sig)}</span>
+      data-ui-mousedown="[&quot;uiAcceptSheetAc&quot;,${idx}]">
+      <div class="row u-row-between">
+        <b class="mono u-accent">${esc(f.name)}</b>
+        <span class="mono muted u-fs-11">${esc(f.sig)}</span>
       </div>
-      <div class="muted" style="font-size:11.5px">${esc(f.desc)}</div>
+      <div class="muted u-fs-11-5">${esc(f.desc)}</div>
     </div>`).join('');
 }
 
@@ -1379,11 +1379,11 @@ function openSheetContextMenu(ev, kind, idx1, idx2 = 0) {
     const lbl = cnt > 1 ? `Rows ${rStart + 1}–${rEnd + 1} (${cnt})` : `Row ${rStart + 1}`;
     items = `
       <div class="ctx-hdr">${lbl}</div>
-      <div class="ctx-item" onclick="insertRowsAt(${rStart},${cnt})">Insert ${cnt} row(s) above</div>
-      <div class="ctx-item" onclick="insertRowsAt(${rEnd + 1},${cnt})">Insert ${cnt} row(s) below</div>
-      <div class="ctx-item" onclick="duplicateRowAt(${rStart})">Duplicate row ${rStart + 1}</div>
-      <div class="ctx-item" onclick="clearRowsRange(${rStart},${rEnd})">Clear ${cnt > 1 ? 'selected rows' : 'row'}</div>
-      <div class="ctx-item danger" onclick="deleteRowsRange(${rStart},${rEnd})">Delete ${cnt > 1 ? cnt + ' rows' : 'row'}</div>`;
+      <div class="ctx-item" data-ui-click="[&quot;insertRowsAt&quot;,${rStart},${cnt}]">Insert ${cnt} row(s) above</div>
+      <div class="ctx-item" data-ui-click="[&quot;insertRowsAt&quot;,${rEnd + 1},${cnt}]">Insert ${cnt} row(s) below</div>
+      <div class="ctx-item" data-ui-click="[&quot;duplicateRowAt&quot;,${rStart}]">Duplicate row ${rStart + 1}</div>
+      <div class="ctx-item" data-ui-click="[&quot;clearRowsRange&quot;,${rStart},${rEnd}]">Clear ${cnt > 1 ? 'selected rows' : 'row'}</div>
+      <div class="ctx-item danger" data-ui-click="[&quot;deleteRowsRange&quot;,${rStart},${rEnd}]">Delete ${cnt > 1 ? cnt + ' rows' : 'row'}</div>`;
   } else if (kind === 'col') {
     const cStart = (sel.mode === 'col' && idx1 >= sel.minC && idx1 <= sel.maxC) ? sel.minC : idx1;
     const cEnd = (sel.mode === 'col' && idx1 >= sel.minC && idx1 <= sel.maxC) ? sel.maxC : idx1;
@@ -1391,26 +1391,26 @@ function openSheetContextMenu(ev, kind, idx1, idx2 = 0) {
     const lbl = cnt > 1 ? `Columns ${colIndexToLabel(cStart)}–${colIndexToLabel(cEnd)} (${cnt})` : `Column ${colIndexToLabel(cStart)}`;
     items = `
       <div class="ctx-hdr">${lbl}</div>
-      <div class="ctx-item" onclick="insertColsAt(${cStart},${cnt})">Insert ${cnt} col(s) left</div>
-      <div class="ctx-item" onclick="insertColsAt(${cEnd + 1},${cnt})">Insert ${cnt} col(s) right</div>
-      <div class="ctx-item" onclick="autoFitColumn(${idx1})">Auto-fit width (${colIndexToLabel(idx1)})</div>
-      <div class="ctx-item" onclick="sortSheetByCol(${idx1}, true, true)">Sort A → Z (keep row 1)</div>
-      <div class="ctx-item" onclick="sortSheetByCol(${idx1}, false, true)">Sort Z → A (keep row 1)</div>
-      <div class="ctx-item" onclick="clearColsRange(${cStart},${cEnd})">Clear ${cnt > 1 ? 'selected cols' : 'column'}</div>
-      <div class="ctx-item danger" onclick="deleteColsRange(${cStart},${cEnd})">Delete ${cnt > 1 ? cnt + ' columns' : 'column ' + colIndexToLabel(cStart)}</div>`;
+      <div class="ctx-item" data-ui-click="[&quot;insertColsAt&quot;,${cStart},${cnt}]">Insert ${cnt} col(s) left</div>
+      <div class="ctx-item" data-ui-click="[&quot;insertColsAt&quot;,${cEnd + 1},${cnt}]">Insert ${cnt} col(s) right</div>
+      <div class="ctx-item" data-ui-click="[&quot;autoFitColumn&quot;,${idx1}]">Auto-fit width (${colIndexToLabel(idx1)})</div>
+      <div class="ctx-item" data-ui-click="[&quot;sortSheetByCol&quot;,${idx1},true,true]">Sort A → Z (keep row 1)</div>
+      <div class="ctx-item" data-ui-click="[&quot;sortSheetByCol&quot;,${idx1},false,true]">Sort Z → A (keep row 1)</div>
+      <div class="ctx-item" data-ui-click="[&quot;clearColsRange&quot;,${cStart},${cEnd}]">Clear ${cnt > 1 ? 'selected cols' : 'column'}</div>
+      <div class="ctx-item danger" data-ui-click="[&quot;deleteColsRange&quot;,${cStart},${cEnd}]">Delete ${cnt > 1 ? cnt + ' columns' : 'column ' + colIndexToLabel(cStart)}</div>`;
   } else {
     items = `
       <div class="ctx-hdr">Selection ${selectionLabel()}</div>
-      <div class="ctx-item" onclick="copySelectedCells()">Copy selection</div>
-      <div class="ctx-item" onclick="cutSelectedCells()">Cut selection</div>
-      <div class="ctx-item" onclick="pasteToSelection()">Paste</div>
-      <div class="ctx-item" onclick="pasteTransposedToSelection()">Paste transposed</div>
-      <div class="ctx-item" onclick="clearSelectedCells()">Clear selected cells</div>
+      <div class="ctx-item" data-ui-click="[&quot;copySelectedCells&quot;]">Copy selection</div>
+      <div class="ctx-item" data-ui-click="[&quot;cutSelectedCells&quot;]">Cut selection</div>
+      <div class="ctx-item" data-ui-click="[&quot;pasteToSelection&quot;]">Paste</div>
+      <div class="ctx-item" data-ui-click="[&quot;pasteTransposedToSelection&quot;]">Paste transposed</div>
+      <div class="ctx-item" data-ui-click="[&quot;clearSelectedCells&quot;]">Clear selected cells</div>
       <hr/>
-      <div class="ctx-item" onclick="insertRowsAt(${idx1},1)">Insert row above</div>
-      <div class="ctx-item" onclick="insertRowsAt(${idx1 + 1},1)">Insert row below</div>
-      <div class="ctx-item" onclick="insertColsAt(${idx2},1)">Insert column left</div>
-      <div class="ctx-item" onclick="insertColsAt(${idx2 + 1},1)">Insert column right</div>`;
+      <div class="ctx-item" data-ui-click="[&quot;insertRowsAt&quot;,${idx1},1]">Insert row above</div>
+      <div class="ctx-item" data-ui-click="[&quot;insertRowsAt&quot;,${idx1 + 1},1]">Insert row below</div>
+      <div class="ctx-item" data-ui-click="[&quot;insertColsAt&quot;,${idx2},1]">Insert column left</div>
+      <div class="ctx-item" data-ui-click="[&quot;insertColsAt&quot;,${idx2 + 1},1]">Insert column right</div>`;
   }
   menu.innerHTML = items;
   menu.style.display = 'block';
@@ -1792,9 +1792,9 @@ function openSheetFindReplaceModal() {
     <h3>Find &amp; Replace in Spreadsheet</h3>
     <label class="field-label">Find</label><input id="sfrFind" placeholder="Text or formula fragment" autofocus />
     <label class="field-label">Replace with</label><input id="sfrRepl" placeholder="Replacement" />
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="runSheetFindReplace()">Replace All</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;runSheetFindReplace&quot;]">Replace All</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 function runSheetFindReplace() {
@@ -1853,7 +1853,7 @@ function openAddChartModal() {
     <label class="field-label">Chart Title</label>
     <input id="chTitle" placeholder="Sales Overview" autofocus />
     <label class="field-label">Chart Type</label>
-    <select id="chType" onchange="updateChartModalFields()">
+    <select id="chType" data-ui-change="[&quot;updateChartModalFields&quot;]">
       <option value="bar">Bar Chart</option>
       <option value="line">Line Chart</option>
       <option value="pie">Pie Chart</option>
@@ -1863,7 +1863,7 @@ function openAddChartModal() {
       <div><label class="field-label">Labels Range</label><input id="chLabels" value="${esc(defLabels)}" placeholder="A2:A5" /></div>
       <div><label class="field-label" id="chValsLbl">Values Range(s)</label><input id="chVals" value="${esc(defY)}" placeholder="D2:D5 or B2:B5, D2:D5" /></div>
     </div>
-    <div id="chRangeXy" style="display:none">
+    <div id="chRangeXy" class="u-hidden-block">
       <div class="split">
         <div><label class="field-label">Labels Range (optional)</label><input id="chXyLabels" value="${esc(defLabels)}" placeholder="A2:A5" /></div>
         <div><label class="field-label">X Range</label><input id="chXyX" value="${esc(defX)}" placeholder="B2:B5" /></div>
@@ -1871,9 +1871,9 @@ function openAddChartModal() {
       <label class="field-label">Y Range</label>
       <input id="chXyY" value="${esc(defY)}" placeholder="C2:C5" />
     </div>
-    <div class="row" style="margin-top:14px">
-      <button class="primary" onclick="submitAddChart()">Create Chart</button>
-      <button onclick="closeModal()">Cancel</button>
+    <div class="row u-mt-14">
+      <button class="primary" data-ui-click="[&quot;submitAddChart&quot;]">Create Chart</button>
+      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
     </div>`);
 }
 
@@ -2061,13 +2061,13 @@ function renderSingleChartCard(ch, idx) {
 
   return `
     <div class="sheet-chart-card">
-      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+      <div class="row u-row-between">
         <b>${esc(ch.title)}</b>
         <div class="row">
           <span class="pill">${esc(ch.type.toUpperCase())}</span>
-          <button class="sm danger" onclick="deleteSheetChart(${idx})">×</button>
+          <button class="sm danger" data-ui-click="[&quot;deleteSheetChart&quot;,${idx}]">×</button>
         </div>
       </div>
-      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">${svgInner}</svg>
+      <svg viewBox="0 0 ${W} ${H}" class="u-sheet-svg">${svgInner}</svg>
     </div>`;
 }

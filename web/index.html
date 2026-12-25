@@ -9,28 +9,28 @@
 </head>
 <body>
 <aside>
-  <button id="navClose" class="sm nav-close" onclick="closeNav()">Close menu</button>
+  <button id="navClose" class="sm nav-close">Close menu</button>
   <div class="brand">
     <img class="brand-mark" src="/favicon.svg" width="30" height="30" alt="" />
     <div>
       <h3>encollab</h3>
-      <div class="muted" style="font-size:11px">Encrypted Collaboration · v{{ENCOLLAB_VERSION}}</div>
+      <div class="muted brand-ver">Encrypted Collaboration · v{{ENCOLLAB_VERSION}}</div>
     </div>
   </div>
   <div id="meBox" class="me-card mono muted">Loading identity...</div>
   <div class="row">
     <select id="spaceSelect" aria-label="Active workspace"></select>
-    <button onclick="syncNow()" title="Sync &amp; verify SigChain + Merkle">↻</button>
+    <button id="syncBtn" title="Sync &amp; verify SigChain + Merkle">↻</button>
   </div>
   <nav>
-    <button class="nav-btn" data-tab="chat" onclick="switchTab('chat')">Chat, Ephemeral &amp; Calls <span id="chatNavBadge" class="notif-count" style="display:none;margin-left:4px">0</span></button>
-    <button class="nav-btn" data-tab="issues" onclick="switchTab('issues')">Task Tracker</button>
-    <button class="nav-btn" data-tab="calendar" onclick="switchTab('calendar')">Calendar</button>
-    <button class="nav-btn" data-tab="files" onclick="switchTab('files')">Files &amp; Docs</button>
-    <button class="nav-btn" data-tab="git" onclick="switchTab('git')">Git Hosting</button>
-    <button class="nav-btn" data-tab="contacts" onclick="switchTab('contacts')">Contacts &amp; Teams</button>
-    <button class="nav-btn" data-tab="security" onclick="switchTab('security')">Devices &amp; Security</button>
-    <button class="nav-btn" data-tab="admin" id="adminNav" style="display:none" onclick="switchTab('admin')">Owner Admin</button>
+    <button class="nav-btn" data-tab="chat">Chat, Ephemeral &amp; Calls <span id="chatNavBadge" class="notif-count hidden-inline">0</span></button>
+    <button class="nav-btn" data-tab="issues">Task Tracker</button>
+    <button class="nav-btn" data-tab="calendar">Calendar</button>
+    <button class="nav-btn" data-tab="files">Files &amp; Docs</button>
+    <button class="nav-btn" data-tab="git">Git Hosting</button>
+    <button class="nav-btn" data-tab="contacts">Contacts &amp; Teams</button>
+    <button class="nav-btn" data-tab="security">Devices &amp; Security</button>
+    <button class="nav-btn hidden" data-tab="admin" id="adminNav">Owner Admin</button>
   </nav>
   <div class="sidebar-footer">
     <div id="wsStatus" class="muted">Connecting...</div>
@@ -40,26 +40,27 @@
 <main>
   <header>
     <div class="row header-left">
-      <button id="navToggle" class="sm nav-toggle" onclick="toggleNav()" aria-label="Open menu">Menu</button>
+      <button id="navToggle" class="sm nav-toggle" aria-label="Open menu">Menu</button>
       <div id="headerTitle" class="header-title">Workspace</div>
     </div>
     <div class="row header-actions">
-      <button id="chatNotifBtn" class="sm notif-btn" onclick="toggleChatNotifPopover(event)" title="New chat notifications">
-        🔔 <span id="chatNotifCount" class="notif-count" style="display:none">0</span>
+      <button id="chatNotifBtn" class="sm notif-btn" title="New chat notifications">
+        🔔 <span id="chatNotifCount" class="notif-count hidden-inline">0</span>
       </button>
       <div id="alertBadge" class="ok-text">No alerts</div>
-      <button class="sm" onclick="lockKeystore()" title="Lock this device">Lock</button>
+      <button id="lockBtn" class="sm" title="Lock this device">Lock</button>
     </div>
   </header>
-  <div id="chatNotifPopover" class="notif-popover" style="display:none"></div>
-  <div id="chatNotifPopup" class="notif-popup" style="display:none"></div>
+  <div id="chatNotifPopover" class="notif-popover hidden"></div>
+  <div id="chatNotifPopup" class="notif-popup hidden"></div>
   <div id="toast" class="toast"></div>
   <div id="content"></div>
 </main>
-<div id="modalBackdrop" class="modal-backdrop" style="display:none" onclick="if(event.target===this) closeModal()">
+<div id="modalBackdrop" class="modal-backdrop hidden">
   <div id="modalBody" class="modal-box"></div>
 </div>
-<div id="presenterOverlay" class="presenter-overlay" style="display:none"></div>
+<div id="presenterOverlay" class="presenter-overlay hidden"></div>
+<script src="/assets/csp.js"></script>
 <script src="/assets/sheet.js"></script>
 <script src="/assets/app.js"></script>
 </body>
