@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, StatusCode, HeaderMap};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -155,7 +155,7 @@ fn browser_open_supported() -> bool {
     }
 }
 
-fn open_browser(url: &str) {
+pub fn open_browser(url: &str) {
     if !browser_open_supported() {
         tracing::info!("Skipping browser open (no graphical display)");
         return;
@@ -195,14 +195,14 @@ async fn probe_existing_ui(bind_addr: SocketAddr) -> bool {
     body.contains("\"has_keystore\"") && body.contains("\"version\"")
 }
 
-fn unlock_engine(data_dir: &PathBuf, passphrase: &str) -> anyhow::Result<ClientEngine> {
+fn unlock_engine(data_dir: &PathBuf, passphrase: &str, url: String) -> anyhow::Result<ClientEngine> {
     if !passphrase.is_empty() {
-        return ClientEngine::open_existing(data_dir, passphrase);
+        return ClientEngine::open_existing(data_dir, passphrase, url);
     }
     if data_dir.join("autounlock.key").exists() {
-        return ClientEngine::open_autounlock(data_dir);
+        return ClientEngine::open_autounlock(data_dir, url);
     }
-    ClientEngine::open_existing(data_dir, passphrase)
+    ClientEngine::open_existing(data_dir, passphrase, url)
 }
 
 fn unlock_error_message(err: impl std::fmt::Display) -> String {
@@ -235,14 +235,15 @@ pub async fn serve_managed_web_ui(
         session: Arc::new(AtomicU64::new(0)),
         pending_paper: Arc::new(RwLock::new(None)),
     };
+    let url = ui_url(bind_addr);
 
     if let Some(pass) = initial_passphrase {
         if data_dir.join("keystore.enc").exists() {
-            let engine = ClientEngine::open_existing(&data_dir, &pass)?;
+            let engine = ClientEngine::open_existing(&data_dir, &pass, url.clone())?;
             state.activate(engine).await;
         }
     } else if data_dir.join("keystore.enc").exists() && data_dir.join("autounlock.key").exists() {
-        match ClientEngine::open_autounlock(&data_dir) {
+        match ClientEngine::open_autounlock(&data_dir, url.clone()) {
             Ok(engine) => {
                 tracing::info!("Auto-unlocked keystore from trusted endpoint keyfile");
                 state.activate(engine).await;
@@ -273,7 +274,6 @@ pub async fn serve_managed_web_ui(
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             if probe_existing_ui(bind_addr).await {
-                let url = ui_url(bind_addr);
                 println!("encollab-client is already running at {url}");
                 if open_browser_on_start {
                     open_browser(&url);
@@ -348,9 +348,12 @@ fn session_cookie_header(token: &str) -> axum::http::HeaderValue {
 
 async fn setup_unlock(
     State(st): State<ManagedState>,
+    headers: HeaderMap,
     Json(req): Json<UnlockReq>,
 ) -> Result<Response, (StatusCode, String)> {
-    let engine = unlock_engine(&st.data_dir, &req.passphrase)
+    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
+    let url = "http://".to_string() + host + "/";
+    let engine = unlock_engine(&st.data_dir, &req.passphrase, url)
         .map_err(|e| (StatusCode::UNAUTHORIZED, unlock_error_message(e)))?;
     if keystore_has_no_passphrase(&st.data_dir) {
         let _ = engine.enable_autounlock();
@@ -372,8 +375,11 @@ async fn setup_unlock(
 
 async fn setup_register(
     State(st): State<ManagedState>,
+    headers: HeaderMap,
     Json(req): Json<RegisterReq>,
 ) -> Result<Response, (StatusCode, String)> {
+    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
+    let url = "http://".to_string() + host + "/";
     let (engine, paper_key) = ClientEngine::register_with_invite_opt_ca(
         &st.data_dir,
         &req.server_url,
@@ -381,6 +387,7 @@ async fn setup_register(
         &req.invite_code,
         &req.display_name,
         &req.passphrase,
+        url,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, format!("Registration failed: {e}")))?;
@@ -443,8 +450,11 @@ struct RecoverReq {
 
 async fn setup_recover(
     State(st): State<ManagedState>,
+    headers: HeaderMap,
     Json(req): Json<RecoverReq>,
 ) -> Result<Response, (StatusCode, String)> {
+    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
+    let url = "http://".to_string() + host + "/";
     let uid = UserId::decode(&req.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let engine = ClientEngine::recover_with_paper_key_opt_ca(
         &st.data_dir,
@@ -454,6 +464,7 @@ async fn setup_recover(
         &req.paper_key,
         &req.display_name,
         &req.passphrase,
+        url,
     )
     .await
     .map_err(|e| (StatusCode::BAD_REQUEST, format!("Recovery failed: {e}")))?;
@@ -508,14 +519,18 @@ struct PairCompleteReq {
 
 async fn setup_pair_complete(
     State(st): State<ManagedState>,
+    headers: HeaderMap,
     Json(req): Json<PairCompleteReq>,
 ) -> Result<Response, (StatusCode, String)> {
+    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
+    let url = "http://".to_string() + host + "/";
     let engine = ClientEngine::complete_pairing_request_opt_ca(
         &st.data_dir,
         &req.server_url,
         st.ca_cert_pem.as_deref(),
         &req.approval_b64,
         &req.passphrase,
+        url,
     )
     .map_err(|e| (StatusCode::BAD_REQUEST, format!("Pairing failed: {e}")))?;
     let token = engine.local_api_token();

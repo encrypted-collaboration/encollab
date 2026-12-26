@@ -2,12 +2,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rand_core::{OsRng, RngCore};
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
 
+use crate::managed_ui::open_browser;
 use encollab_crypto::{
     aead_decrypt, aead_encrypt, client_blind_invite, from_cbor, open_box, seal_box, to_cbor,
     unwrap_prev_puk, verify_consistency, verify_inclusion, wrap_prev_ptk, wrap_prev_puk,
@@ -78,6 +80,10 @@ pub struct ClientEngine {
     ephemeral_buf: Arc<Mutex<HashMap<(TeamId, String), VecDeque<EphemeralMessageView>>>>,
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
+    /// Browser fallback configuration for notifications.
+    ui_browser: Arc<Mutex<Option<String>>>,
+    /// Prevent repeated browser launches during notification bursts.
+    ui_browser_last_launch: Arc<Mutex<Option<Instant>>>,
     /// Spaces currently being synced in the background.
     sync_inflight: Arc<Mutex<HashSet<String>>>,
     /// Last completed background sync time per space, in unix ms.
@@ -162,6 +168,7 @@ impl ClientEngine {
         invite_code: &str,
         display_name: &str,
         passphrase: &str,
+        url: String,
     ) -> anyhow::Result<(Self, String)> {
         Self::register_with_invite_opt_ca(
             data_dir,
@@ -170,6 +177,7 @@ impl ClientEngine {
             invite_code,
             display_name,
             passphrase,
+            url,
         )
         .await
     }
@@ -187,6 +195,7 @@ impl ClientEngine {
         invite_code: &str,
         display_name: &str,
         passphrase: &str,
+        url: String,
     ) -> anyhow::Result<(Self, String)> {
         std::fs::create_dir_all(data_dir)?;
         let (anon_client, cap_slot) = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
@@ -300,7 +309,7 @@ impl ClientEngine {
         let (salt, ks_key) =
             save_keystore_with_optional_passphrase(data_dir, &keystore_path, &ks, passphrase)?;
 
-        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)?;
+        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks, url)?;
         // Record Link 2 wrapping PUK_1 to the 24-word Backup Paper Key KEM so recovery
         // restores full decryption access to all history.
         let paper_aad = format!("paper-puk:{}:1", user_id);
@@ -342,18 +351,18 @@ impl ClientEngine {
         Ok((engine, paper_phrase))
     }
 
-    pub fn open_existing(data_dir: &Path, passphrase: &str) -> anyhow::Result<Self> {
+    pub fn open_existing(data_dir: &Path, passphrase: &str, url: String) -> anyhow::Result<Self> {
         let keystore_path = data_dir.join("keystore.enc");
         let (ks, salt, ks_key) = KeystorePlaintext::load_encrypted(&keystore_path, passphrase)?;
-        Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)
+        Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks, url)
     }
 
-    pub fn open_autounlock(data_dir: &Path) -> anyhow::Result<Self> {
+    pub fn open_autounlock(data_dir: &Path, url: String) -> anyhow::Result<Self> {
         let keystore_path = data_dir.join("keystore.enc");
         let auto_path = data_dir.join("autounlock.key");
         let ks_key = crate::keystore::load_autounlock_key(&auto_path)?;
         let (ks, salt) = KeystorePlaintext::load_with_derived_key(&keystore_path, &ks_key)?;
-        Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)
+        Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks, url)
     }
 
     pub fn is_autounlock_enabled(&self) -> bool {
@@ -384,6 +393,7 @@ impl ClientEngine {
         keystore_salt: [u8; 16],
         keystore_key: SymKey,
         ks: KeystorePlaintext,
+        url: String,
     ) -> anyhow::Result<Self> {
         let device = Arc::new(ks.device_keypair()?);
         let transport = Arc::new(MtlsClient::new_auto(
@@ -408,6 +418,8 @@ impl ClientEngine {
             team_cache: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
             ui_tx,
+            ui_browser: Arc::new(Mutex::new(Some(url))),
+            ui_browser_last_launch: Arc::new(Mutex::new(None)),
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
             last_sync_ms: Arc::new(Mutex::new(HashMap::new())),
             teams_refresh_inflight: Arc::new(AtomicBool::new(false)),
@@ -419,11 +431,42 @@ impl ClientEngine {
         self.ui_tx.subscribe()
     }
 
+    fn maybe_open_notification_browser(&self) {
+        // Do nothing if a browser WebSocket is already receiving events.
+        if self.ui_tx.receiver_count() > 0 {
+            return;
+        }
+
+        let config = self.ui_browser.lock().unwrap().clone();
+        let Some(url) = config else {
+            return;
+        };
+
+        let mut last = self.ui_browser_last_launch.lock().unwrap();
+        if last
+            .map(|t| t.elapsed() < Duration::from_secs(3))
+            .unwrap_or(false)
+        {
+            return;
+        }
+
+        *last = Some(Instant::now());
+        drop(last);
+
+        open_browser(&url);
+    }
+
     pub fn notify_ui(&self, kind: &str, space_id: &str) {
         self.notify_ui_payload(kind, space_id, None);
     }
 
     pub fn notify_ui_payload(&self, kind: &str, space_id: &str, payload: Option<String>) {
+        // If nobody is listening, bring up the UI so notifications can
+        // be delivered through its WebSocket connection.
+        if self.ui_tx.receiver_count() == 0 {
+            self.maybe_open_notification_browser();
+        }
+
         let _ = self.ui_tx.send(UiPushEvent {
             kind: kind.to_string(),
             space_id: space_id.to_string(),
@@ -615,6 +658,7 @@ impl ClientEngine {
         &self,
         new_device_dir: &Path,
         new_passphrase: &str,
+        url: String,
     ) -> anyhow::Result<Self> {
         let uid = self.user_id();
         let state = self.fetch_and_verify_user(&uid).await?;
@@ -705,7 +749,7 @@ impl ClientEngine {
             &new_ks,
             new_passphrase,
         )?;
-        Self::from_keystore(new_device_dir, ks_path, salt, ks_key, new_ks)
+        Self::from_keystore(new_device_dir, ks_path, salt, ks_key, new_ks, url)
     }
 
     /// Recover full account access on a brand-new device using UserID + 24-word Backup Paper Key.
@@ -717,6 +761,7 @@ impl ClientEngine {
         paper_phrase: &str,
         display_name: &str,
         passphrase: &str,
+        url: String,
     ) -> anyhow::Result<Self> {
         Self::recover_with_paper_key_opt_ca(
             data_dir,
@@ -726,6 +771,7 @@ impl ClientEngine {
             paper_phrase,
             display_name,
             passphrase,
+            url,
         )
         .await
     }
@@ -738,6 +784,7 @@ impl ClientEngine {
         paper_phrase: &str,
         display_name: &str,
         passphrase: &str,
+        url: String,
     ) -> anyhow::Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let (anon_client, cap_slot) = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
@@ -880,7 +927,7 @@ impl ClientEngine {
         let keystore_path = data_dir.join("keystore.enc");
         let (salt, ks_key) =
             save_keystore_with_optional_passphrase(data_dir, &keystore_path, &ks, passphrase)?;
-        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)?;
+        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks, url)?;
         engine
             .db
             .upsert_contact(&user_id, display_name, true, "Me")?;
@@ -1079,6 +1126,7 @@ impl ClientEngine {
         ca_cert_pem: &str,
         approval_b64: &str,
         passphrase: &str,
+        url: String,
     ) -> anyhow::Result<Self> {
         Self::complete_pairing_request_opt_ca(
             data_dir,
@@ -1086,6 +1134,7 @@ impl ClientEngine {
             Some(ca_cert_pem),
             approval_b64,
             passphrase,
+            url,
         )
     }
 
@@ -1095,6 +1144,7 @@ impl ClientEngine {
         ca_cert_pem: Option<&str>,
         approval_b64: &str,
         passphrase: &str,
+        url: String,
     ) -> anyhow::Result<Self> {
         use base64::Engine as _;
         let pending_path = data_dir.join("pending_pair.cbor");
@@ -1138,7 +1188,7 @@ impl ClientEngine {
         let (salt, ks_key) =
             save_keystore_with_optional_passphrase(data_dir, &keystore_path, &ks, passphrase)?;
         let _ = std::fs::remove_file(&pending_path);
-        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks)?;
+        let engine = Self::from_keystore(data_dir, keystore_path, salt, ks_key, ks, url)?;
         engine
             .db
             .upsert_contact(&payload.user_id, &payload.display_name, true, "Me")?;
