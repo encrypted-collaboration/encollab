@@ -12,17 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - name: Match Git object format to the repository
-        run: |
-          if [ "${#GITHUB_SHA}" -eq 64 ]; then
-            echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"
-          fi
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref }}
           persist-credentials: false
-      - name: Verify the branch still points to the triggering commit
-        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
