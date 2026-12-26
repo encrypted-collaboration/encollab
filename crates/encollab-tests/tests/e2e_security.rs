@@ -64,6 +64,7 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
         &inv_owner_code,
         "AliceDisplayNameSentinel",
         "alice-pass",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     assert_eq!(alice_paper.split_whitespace().count(), 24);
@@ -76,6 +77,7 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
         &inv_ord_code,
         "BobDisplayNameSentinel",
         "bob-pass",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     assert_eq!(bob.server_role(), ServerRole::Ordinary);
@@ -88,6 +90,7 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
         &inv_owner_code,
         "Eve",
         "eve-pass",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await
     .is_err());
@@ -401,6 +404,7 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -410,6 +414,7 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
         &inv_users,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (carol, _) = ClientEngine::register_with_invite(
@@ -419,6 +424,7 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
         &inv_users,
         "Carol",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -550,6 +556,7 @@ async fn test_multi_device_provisioning_and_revocation() -> anyhow::Result<()> {
         &inv,
         "Alice",
         "pass1",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice_dev1.create_team("MultiDevTeam", "", "MD").await?;
@@ -609,6 +616,7 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -618,6 +626,7 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
         &inv_bob,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -791,6 +800,7 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -800,6 +810,7 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
         &inv_bob,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -935,6 +946,7 @@ async fn test_web_ui_xss_sandbox_headers_on_uploaded_html_svg() -> anyhow::Resul
         &inv,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("WebSecTeam", "", "WS").await?;
@@ -1050,6 +1062,7 @@ async fn test_merkle_rollback_and_equivocation_detection() -> anyhow::Result<()>
         &inv,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let _tid = alice.create_team("AuditTeam", "", "AUD").await?;
@@ -1101,6 +1114,7 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (carol, _) = ClientEngine::register_with_invite(
@@ -1110,6 +1124,7 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
         &inv_carol,
         "Carol",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -1217,6 +1232,7 @@ async fn test_concurrent_convergence_three_way_fuzz() -> anyhow::Result<()> {
         &inv_owner,
         "A",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -1226,6 +1242,7 @@ async fn test_concurrent_convergence_three_way_fuzz() -> anyhow::Result<()> {
         &inv_peers,
         "B",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (carol, _) = ClientEngine::register_with_invite(
@@ -1235,6 +1252,7 @@ async fn test_concurrent_convergence_three_way_fuzz() -> anyhow::Result<()> {
         &inv_peers,
         "C",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -1350,6 +1368,7 @@ async fn test_local_api_csrf_auth_enforcement() -> anyhow::Result<()> {
         &inv,
         "A",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let token = alice.local_api_token();
@@ -1435,6 +1454,7 @@ async fn test_strict_csp_on_local_ui_and_api_responses() -> anyhow::Result<()> {
         &inv,
         "A",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let token = alice.local_api_token();
@@ -1545,6 +1565,7 @@ async fn test_issue_advanced_search_delete_and_spaced_image_preview() -> anyhow:
         &inv_a,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -1554,6 +1575,7 @@ async fn test_issue_advanced_search_delete_and_spaced_image_preview() -> anyhow:
         &inv_b,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("FilterTeam", "", "FLT").await?;
@@ -1678,6 +1700,7 @@ async fn test_git_branches_pull_requests_approvals_and_merge() -> anyhow::Result
         &inv_a,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -1687,6 +1710,7 @@ async fn test_git_branches_pull_requests_approvals_and_merge() -> anyhow::Result
         &inv_b,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("PrTeam", "", "PRJ").await?;
@@ -1853,6 +1877,7 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         &inv,
         "Alice",
         "pass1",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice1.create_team("RecoveryTeam", "", "REC").await?;
@@ -1879,6 +1904,7 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         &ca_pem,
         &approval_b64,
         "pass2",
+        "http://127.0.0.1:8080/".to_string(),
     )?;
     alice2.sync_space(SpaceId::Team(team_id)).await?;
     assert!(alice2
@@ -1900,6 +1926,7 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         &paper_phrase,
         "AliceRecovered",
         "pass3",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     alice_recovered.sync_space(SpaceId::Team(team_id)).await?;
@@ -1951,6 +1978,7 @@ async fn test_chat_edit_delete_reactions_pins_and_author_enforcement() -> anyhow
         &inv_a,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -1960,6 +1988,7 @@ async fn test_chat_edit_delete_reactions_pins_and_author_enforcement() -> anyhow
         &inv_b,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("ChatTeam", "", "CH").await?;
@@ -2039,21 +2068,22 @@ async fn test_trusted_endpoint_autounlock_lifecycle() -> anyhow::Result<()> {
         &inv,
         "Alice",
         "strong-pass",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     assert!(!alice.is_autounlock_enabled());
-    assert!(ClientEngine::open_autounlock(&client_dir).is_err());
+    assert!(ClientEngine::open_autounlock(&client_dir, "http://127.0.0.1:8080/".to_string()).is_err());
 
     // Enable trusted-endpoint auto-unlock -> opens with zero passphrase / zero Argon2id delay!
     alice.enable_autounlock()?;
     assert!(alice.is_autounlock_enabled());
-    let alice_fast = ClientEngine::open_autounlock(&client_dir)?;
+    let alice_fast = ClientEngine::open_autounlock(&client_dir, "http://127.0.0.1:8080/".to_string())?;
     assert_eq!(alice_fast.user_id(), alice.user_id());
 
     // Disable auto-unlock -> deletes keyfile; open_autounlock fails again
     alice_fast.disable_autounlock()?;
     assert!(!alice_fast.is_autounlock_enabled());
-    assert!(ClientEngine::open_autounlock(&client_dir).is_err());
+    assert!(ClientEngine::open_autounlock(&client_dir, "http://127.0.0.1:8080/".to_string()).is_err());
 
     running.shutdown();
     Ok(())
@@ -2080,6 +2110,7 @@ async fn test_threaded_chat_replies_and_custom_emoji_reactions() -> anyhow::Resu
         &inv_a,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -2089,6 +2120,7 @@ async fn test_threaded_chat_replies_and_custom_emoji_reactions() -> anyhow::Resu
         &inv_b,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("ThreadTeam", "", "TH").await?;
@@ -2164,6 +2196,7 @@ async fn test_issue_directional_links_and_git_autoclose() -> anyhow::Result<()> 
         &inv_a,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -2173,6 +2206,7 @@ async fn test_issue_directional_links_and_git_autoclose() -> anyhow::Result<()> 
         &inv_b,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("LinkTeam", "", "ENG").await?;
@@ -2423,11 +2457,12 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
         &inv_owner,
         "Alice",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     assert!(alice.is_autounlock_enabled());
     assert!(alice.ks.read().unwrap().server_cert_pem.is_some());
-    let alice_reopened = ClientEngine::open_autounlock(&alice_dir)?;
+    let alice_reopened = ClientEngine::open_autounlock(&alice_dir, "http://127.0.0.1:8080/".to_string())?;
     assert_eq!(alice_reopened.user_id(), alice.user_id());
 
     // 2. Owner manages invites via API (NO server shell access!)
@@ -2474,6 +2509,7 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
         &temp_inv.invite_code,
         "Blocked",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await
     .is_err());
@@ -2487,6 +2523,7 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
         &bob_inv.invite_code,
         "Bob",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     assert_eq!(bob.server_role(), ServerRole::Ordinary);
@@ -2572,7 +2609,7 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
     let (sas1, app_b64) = alice_reopened.approve_pairing_request(&req_b64).await?;
     assert_eq!(sas1, sas2);
     let alice2 =
-        ClientEngine::complete_pairing_request_opt_ca(&dev2_dir, &server_url, None, &app_b64, "")?;
+        ClientEngine::complete_pairing_request_opt_ca(&dev2_dir, &server_url, None, &app_b64, "", "http://127.0.0.1:8080/".to_string())?;
     assert!(alice2.is_autounlock_enabled());
     alice2.sync_space(SpaceId::Team(team_id)).await?;
     assert!(alice2
@@ -2610,6 +2647,7 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
         &inv_owner,
         "Alice",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite_opt_ca(
@@ -2619,6 +2657,7 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
         &inv_bob,
         "Bob",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (carol, _) = ClientEngine::register_with_invite_opt_ca(
@@ -2628,6 +2667,7 @@ async fn test_newly_added_member_auto_syncs_team_name_files_and_calendar() -> an
         &inv_carol,
         "Carol",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -2760,6 +2800,7 @@ async fn test_added_member_gets_live_ephemeral_without_opening_channel() -> anyh
         &inv_owner,
         "Alice",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite_opt_ca(
@@ -2769,6 +2810,7 @@ async fn test_added_member_gets_live_ephemeral_without_opening_channel() -> anyh
         &inv_bob,
         "Bob",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -2850,6 +2892,7 @@ async fn test_view_only_ephemeral_and_demotion_and_promotion() -> anyhow::Result
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -2859,6 +2902,7 @@ async fn test_view_only_ephemeral_and_demotion_and_promotion() -> anyhow::Result
         &inv_users,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (carol, _) = ClientEngine::register_with_invite(
@@ -2868,6 +2912,7 @@ async fn test_view_only_ephemeral_and_demotion_and_promotion() -> anyhow::Result
         &inv_users,
         "Carol",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -2984,6 +3029,7 @@ async fn test_event_log_and_sigchain_rollback_detection() -> anyhow::Result<()> 
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let team_id = alice.create_team("RollbackTeam", "", "RBK").await?;
@@ -3046,6 +3092,7 @@ async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -
         &inv_owner,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite(
@@ -3055,6 +3102,7 @@ async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -
         &inv_bob,
         "Bob",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -3150,6 +3198,7 @@ async fn test_local_api_raw_file_upload_streams_past_default_body_limit() -> any
         &inv,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let space = SpaceId::Personal(alice.user_id());
@@ -3205,6 +3254,7 @@ async fn test_mtls_http_reuses_connection_and_calendar_returns_local_first() -> 
         &inv,
         "Alice",
         "p",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 
@@ -3349,6 +3399,7 @@ async fn test_team_members_refresh_notifies_only_when_membership_or_epoch_change
         &inv_owner,
         "Alice",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (bob, _) = ClientEngine::register_with_invite_opt_ca(
@@ -3358,6 +3409,7 @@ async fn test_team_members_refresh_notifies_only_when_membership_or_epoch_change
         &inv_bob,
         "Bob",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
     let (carol, _) = ClientEngine::register_with_invite_opt_ca(
@@ -3367,6 +3419,7 @@ async fn test_team_members_refresh_notifies_only_when_membership_or_epoch_change
         &inv_carol,
         "Carol",
         "",
+        "http://127.0.0.1:8080/".to_string(),
     )
     .await?;
 

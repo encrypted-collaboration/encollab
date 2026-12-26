@@ -80,6 +80,8 @@ pub struct ClientEngine {
     ephemeral_buf: Arc<Mutex<HashMap<(TeamId, String), VecDeque<EphemeralMessageView>>>>,
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
+    /// Notifications waiting for a WebSocket subscriber (maximum 5).
+    ui_pending: Arc<Mutex<VecDeque<UiPushEvent>>>,
     /// Browser fallback configuration for notifications.
     ui_browser: Arc<Mutex<Option<String>>>,
     /// Prevent repeated browser launches during notification bursts.
@@ -418,6 +420,7 @@ impl ClientEngine {
             team_cache: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
             ui_tx,
+            ui_pending: Arc::new(Mutex::new(VecDeque::new())),
             ui_browser: Arc::new(Mutex::new(Some(url))),
             ui_browser_last_launch: Arc::new(Mutex::new(None)),
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -428,7 +431,16 @@ impl ClientEngine {
     }
 
     pub fn subscribe_ui_events(&self) -> tokio::sync::broadcast::Receiver<UiPushEvent> {
-        self.ui_tx.subscribe()
+        // Serialize subscription and queue flushing with notification delivery.
+        let mut pending = self.ui_pending.lock().unwrap();
+        let rx = self.ui_tx.subscribe();
+
+        // Flush queued notifications to the newly connected subscriber.
+        while let Some(event) = pending.pop_front() {
+            let _ = self.ui_tx.send(event);
+        }
+
+        rx
     }
 
     fn maybe_open_notification_browser(&self) {
@@ -461,17 +473,33 @@ impl ClientEngine {
     }
 
     pub fn notify_ui_payload(&self, kind: &str, space_id: &str, payload: Option<String>) {
-        // If nobody is listening, bring up the UI so notifications can
-        // be delivered through its WebSocket connection.
-        if self.ui_tx.receiver_count() == 0 {
-            self.maybe_open_notification_browser();
-        }
-
-        let _ = self.ui_tx.send(UiPushEvent {
+        let event = UiPushEvent {
             kind: kind.to_string(),
             space_id: space_id.to_string(),
             payload,
-        });
+        };
+
+        // Serialize notification delivery with subscription and queue flushing.
+        let queued = {
+            let mut pending = self.ui_pending.lock().unwrap();
+
+            if self.ui_tx.receiver_count() == 0 {
+                // Keep the five most recent notifications.
+                if pending.len() >= 5 {
+                    pending.pop_front();
+                }
+                pending.push_back(event);
+                true
+            } else {
+                let _ = self.ui_tx.send(event);
+                false
+            }
+        };
+
+        // Launch the browser outside the queue lock.
+        if queued {
+            self.maybe_open_notification_browser();
+        }
     }
 
     pub fn user_id(&self) -> UserId {
