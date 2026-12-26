@@ -4858,6 +4858,8 @@ async function renderSecurity(el) {
     </div>
     <div class="card">
       <h4>OS Notifications</h4>
+      ${navigator.userAgent.includes(' EncollabAndroid/') ?
+        '<a href="/android-notifications">Android notifications and background connection</a>' : `
       <div class="row-wrap u-row-between">
         <div>
           Status: ${osNotificationsEnabled()
@@ -4871,6 +4873,7 @@ async function renderSecurity(el) {
           ? `<button class="sm" data-ui-click="[&quot;toggleOsNotifications&quot;,false]">Turn off OS notifications</button>`
           : `<button class="sm primary" data-ui-click="[&quot;toggleOsNotifications&quot;,true]">Turn on OS notifications</button>`}
       </div>
+    `}
     </div>
     <div class="card">
       <h4>Encrypted Snapshot Compaction (${esc(spaceLabel(state.space))})</h4>
