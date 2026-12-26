@@ -2175,6 +2175,7 @@ async fn api_download_file(
     Ok((
         StatusCode::OK,
         [
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
             (
                 header::CONTENT_TYPE,
                 HeaderValue::from_str(&mime)
@@ -2244,6 +2245,7 @@ async fn api_preview_image(
     Ok((
         StatusCode::OK,
         [
+            (header::CACHE_CONTROL, "no-store"),
             (header::CONTENT_TYPE, effective_mime),
             (header::CONTENT_DISPOSITION, disp),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),

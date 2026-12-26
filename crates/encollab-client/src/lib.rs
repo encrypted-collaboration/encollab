@@ -1,4 +1,5 @@
 pub mod engine;
+mod file_cache;
 pub mod git_http;
 pub mod keystore;
 pub mod local_db;

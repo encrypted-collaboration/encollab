@@ -818,7 +818,23 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
     alice
         .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
         .await?;
+    alice
+        .upload_file(
+            SpaceId::Team(team_id),
+            "cached.bin",
+            "application/octet-stream",
+            b"Previously downloaded file",
+            None,
+            false,
+        )
+        .await?;
     bob.sync_space(SpaceId::Team(team_id)).await?;
+    assert_eq!(
+        bob.download_file(SpaceId::Team(team_id), "cached.bin")
+            .await?
+            .1,
+        b"Previously downloaded file"
+    );
 
     // Both connect live PQ-hybrid mTLS WebSockets
     let rt_alice = encollab_client::RealtimeHandle::connect(alice.clone()).await?;
@@ -903,6 +919,19 @@ async fn test_realtime_ws_event_push_and_ephemeral_chat_eviction() -> anyhow::Re
         bob.list_ephemeral_in_ram(team_id, "war-room").is_empty(),
         "Bob's ephemeral RAM buffer must be wiped upon revocation"
     );
+
+    assert!(
+        bob.download_file(SpaceId::Team(team_id), "cached.bin")
+            .await
+            .is_err(),
+        "live revocation must evict the team's cached file chunks"
+    );
+    assert!(!tmp
+        .path()
+        .join("bob")
+        .join("file-chunk-cache")
+        .join(team_id.encode())
+        .exists());
 
     rt_alice.close();
     rt_bob.close();
@@ -3204,8 +3233,12 @@ async fn test_local_api_raw_file_upload_streams_past_default_body_limit() -> any
     let space = SpaceId::Personal(alice.user_id());
     let app = encollab_client::build_web_ui_router(alice.clone());
 
-    // 3 MiB exceeds Axum's default 2 MiB buffered-body limit.
-    let payload = vec![0x5Au8; 3 * 1024 * 1024];
+    // Exceed Axum's default 2 MiB buffered-body limit and the transfer window.
+    // Distinct chunk contents and a short tail detect reordered or missing chunks.
+    const MIB: usize = 1024 * 1024;
+    let payload: Vec<u8> = (0..17 * MIB + 37)
+        .map(|i| (i / MIB) as u8 ^ (i % 251) as u8)
+        .collect();
     let upload = app
         .clone()
         .oneshot(
@@ -3222,9 +3255,118 @@ async fn test_local_api_raw_file_upload_streams_past_default_body_limit() -> any
     let upload_text = String::from_utf8(upload_body.to_vec())?;
     assert!(upload_text.contains("version_id"), "{upload_text}");
 
-    let (mime, downloaded) = alice.download_file(space, "docs/large stream.bin").await?;
+    let path = "docs/large stream.bin";
+    let rec = alice.db.get_file_record(&space, path)?.unwrap();
+    let chunks = encollab_client::local_db::decode_chunks_json(&rec.chunks_json)?;
+    assert_eq!(chunks.len(), 18);
+    assert_eq!(chunks.last().unwrap().plaintext_len, 37);
+
+    let data_dir = tmp.path().join("alice");
+    let cache_dir = data_dir.join("file-chunk-cache");
+    let hash = chunks[0].blob_hash.to_hex();
+    let cached_blob = cache_dir.join(space.as_str_id()).join(&hash);
+    let blobs = server_dir.join("blobs");
+    let hidden_blobs = server_dir.join("blobs-hidden");
+    let blob_path = blobs
+        .join(&hash[..2])
+        .join(&hash[2..4])
+        .join(&hash);
+    let ciphertext = std::fs::read(&blob_path)?;
+    assert_eq!(std::fs::read(&cached_blob)?, ciphertext);
+
+    // Uploaded ciphertext is cached and persists across ClientEngine opens.
+    std::fs::rename(&blobs, &hidden_blobs)?;
+    let upload_reader = ClientEngine::open_existing(
+        &data_dir,
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )?;
+    assert_eq!(upload_reader.download_file(space, path).await?.1, payload);
+    drop(upload_reader);
+    std::fs::rename(&hidden_blobs, &blobs)?;
+
+    // Force a cold read. Corrupt a server blob and make sure the client fails
+    // rather than caching unauthenticated data.
+    std::fs::remove_dir_all(&cache_dir)?;
+    let reader = ClientEngine::open_existing(
+        &data_dir,
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )?;
+    let mut corrupt = ciphertext.clone();
+    corrupt[0] ^= 0x80;
+    std::fs::write(&blob_path, &corrupt)?;
+    let err = reader.download_file(space, path).await.unwrap_err();
+    assert!(err.to_string().contains("blob integrity mismatch"), "{err}");
+    std::fs::write(&blob_path, &ciphertext)?;
+
+    let (mime, downloaded) = reader.download_file(space, path).await?;
     assert_eq!(mime, "application/octet-stream");
     assert_eq!(downloaded, payload);
+
+    // A corrupted local cache entry must be detected, evicted and refetched.
+    std::fs::write(&cached_blob, &corrupt)?;
+    assert_eq!(reader.download_file(space, path).await?.1, payload);
+    assert_eq!(std::fs::read(&cached_blob)?, ciphertext);
+    drop(reader);
+
+    // Make server blobs unavailable while leaving metadata intact. A client
+    // reopened with an empty cache fails; one reopened with the disk cache works.
+    std::fs::rename(&blobs, &hidden_blobs)?;
+    let hidden_cache = data_dir.join("file-chunk-cache-hidden");
+    std::fs::rename(&cache_dir, &hidden_cache)?;
+    let cold_reader = ClientEngine::open_existing(
+        &data_dir,
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )?;
+    assert!(cold_reader.download_file(space, path).await.is_err());
+    drop(cold_reader);
+    std::fs::rename(&hidden_cache, &cache_dir)?;
+
+    let reader = ClientEngine::open_existing(
+        &data_dir,
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )?;
+    let preview = encollab_client::build_web_ui_router(reader.clone())
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/spaces/{}/file_raw?path=docs%2Flarge%20stream.bin",
+                    space.as_str_id()
+                ))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(preview.status(), StatusCode::OK);
+    assert_eq!(
+        preview.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let preview_bytes = axum::body::to_bytes(preview.into_body(), payload.len()).await?;
+    assert_eq!(preview_bytes.as_ref(), payload.as_slice());
+    std::fs::rename(&hidden_blobs, &blobs)?;
+
+    // A replacement at the same virtual path must resolve its new manifest.
+    let replacement = b"new file version";
+    alice
+        .upload_file(
+            space,
+            path,
+            "application/octet-stream",
+            replacement,
+            Some(rec.version_id),
+            false,
+        )
+        .await?;
+    assert_eq!(reader.download_file(space, path).await?.1, replacement);
+
+    // An empty file still has a valid authenticated empty chunk.
+    alice
+        .upload_file(space, "empty.bin", "application/octet-stream", &[], None, false)
+        .await?;
+    assert!(reader.download_file(space, "empty.bin").await?.1.is_empty());
 
     running.shutdown();
     Ok(())

@@ -86,6 +86,7 @@ pub async fn spawn_server(
                     let acceptor = acceptor.clone();
                     let router = router.clone();
                     tokio::spawn(async move {
+                        let _ = stream.set_nodelay(true);
                         let tls_stream = match acceptor.accept(stream).await {
                             Ok(s) => s,
                             Err(e) => {
@@ -106,8 +107,10 @@ pub async fn spawn_server(
                         }));
 
                         let io = TokioIo::new(tls_stream);
-                        if let Err(e) = ConnBuilder::new(TokioExecutor::new())
-                            .serve_connection_with_upgrades(io, hyper_svc)
+                        let mut builder = ConnBuilder::new(TokioExecutor::new());
+                        // Let upload streams grow their receive windows on high-BDP links.
+                        builder.http2().adaptive_window(true);
+                        if let Err(e) = builder.serve_connection_with_upgrades(io, hyper_svc)
                             .await
                         {
                             let msg = e.to_string();

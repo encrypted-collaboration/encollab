@@ -261,13 +261,15 @@ Running `encollab-client` with no subcommand is the same as `serve`. The local U
 
 | Flag | Env Var | Default | Description |
 |---|---|---|---|
-| `--data-dir` | — | `~/.encollab_client` | Local keystore, SQLite DB, and Git cache directory |
+| `--data-dir` | — | `~/.encollab_client` | Local keystore, SQLite DB, Git cache, and encrypted file chunk cache |
 | `--bind` | — | `127.0.0.1:8080` | Bind address for Web UI & Git Smart HTTP bridge |
 | `--server-url` | `ENCOLLAB_SERVER_URL` | — | Default server URL pre-filled in onboarding UI |
 | `--ca-cert-file` | `ENCOLLAB_CA_CERT_FILE` | — | Optional CA certificate PEM for explicit CA pinning |
 | `--passphrase` | `ENCOLLAB_PASSPHRASE` | — | Optional passphrase to auto-unlock at startup |
 | `--web-dir` | `ENCOLLAB_WEB_DIR` | embedded | Serve `web/` from disk for zero-rebuild UI development |
 | `--no-open` | — | off | Do not open a browser after the local UI starts |
+
+File uploads and downloads pipeline up to 16 encrypted 1 MiB chunks over the existing HTTP/2 connection. Successfully transferred ciphertext is cached in `<data-dir>/file-chunk-cache/`, keyed by space and BLAKE3 hash. The cache survives restarts and is limited to 1 GiB and 4096 entries (least recently used first); it can be deleted safely while the client is stopped. Cache reads still verify the hash and authenticate/decrypt each chunk. Decrypted file contents are not saved in this cache, and file responses instruct the browser not to store them.
 
 You can also register headlessly from the CLI (`--ca-cert-file` and `--passphrase` are both optional):
 
