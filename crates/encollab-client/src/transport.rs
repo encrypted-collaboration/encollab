@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::http::{header, Method, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
@@ -208,6 +208,24 @@ impl MtlsClient {
         Ok(bytes.to_vec())
     }
 
+    /// Limit untrusted response bodies when the caller knows the maximum blob size.
+    pub(crate) async fn get_bytes_limited(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> TransportResult<Vec<u8>> {
+        let bytes = self
+            .send_raw_with_limit(
+                Method::GET,
+                path,
+                "application/octet-stream",
+                Bytes::new(),
+                Some(max_bytes),
+            )
+            .await?;
+        Ok(bytes.to_vec())
+    }
+
     async fn drop_connection(&self) {
         *self.conn.lock().await = None;
     }
@@ -229,10 +247,15 @@ impl MtlsClient {
 
         let io = TokioIo::new(tls_stream);
         if alpn_h2 {
-            let (sender, conn) =
-                hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
-                    .await
-                    .map_err(|e| TransportError::Http(format!("h2 handshake: {e}")))?;
+            // Grow HTTP/2 flow-control windows to the actual bandwidth-delay
+            // product instead of stalling a multiplexed transfer on small windows.
+            let (sender, conn) = hyper::client::conn::http2::Builder::new(
+                hyper_util::rt::TokioExecutor::new(),
+            )
+            .adaptive_window(true)
+            .handshake(io)
+            .await
+            .map_err(|e| TransportError::Http(format!("h2 handshake: {e}")))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
@@ -272,36 +295,63 @@ impl MtlsClient {
         path: &str,
         content_type: &str,
         body: Bytes,
+        max_response_bytes: Option<usize>,
     ) -> TransportResult<Bytes> {
         let req = self.build_request(method, path, content_type, body)?;
-        let resp = {
-            let mut guard = self.conn.lock().await;
-            if guard.as_ref().map(CachedSender::is_closed).unwrap_or(true) {
-                *guard = Some(self.connect_sender().await?);
-            }
-            match guard.as_mut().expect("connection just opened") {
-                CachedSender::H2(sender) => {
-                    let mut sender = sender.clone();
-                    drop(guard);
-                    sender
-                        .send_request(req)
-                        .await
-                        .map_err(|e| TransportError::Http(format!("h2 send: {e}")))?
-                }
-                CachedSender::H1(sender) => sender
+        let mut guard = self.conn.lock().await;
+        if guard.as_ref().map(CachedSender::is_closed).unwrap_or(true) {
+            *guard = Some(self.connect_sender().await?);
+        }
+        match guard.as_mut().expect("connection just opened") {
+            CachedSender::H2(sender) => {
+                let mut sender = sender.clone();
+                drop(guard);
+                sender
+                    .ready()
+                    .await
+                    .map_err(|e| TransportError::Http(format!("h2 ready: {e}")))?;
+                let resp = sender
                     .send_request(req)
                     .await
-                    .map_err(|e| TransportError::Http(format!("h1 send: {e}")))?,
+                    .map_err(|e| TransportError::Http(format!("h2 send: {e}")))?;
+                Self::collect_response(resp, max_response_bytes).await
             }
-        };
+            CachedSender::H1(sender) => {
+                // HTTP/1.1 cannot multiplex: keep the connection lock until the
+                // entire response has been consumed, including by concurrent callers.
+                sender
+                    .ready()
+                    .await
+                    .map_err(|e| TransportError::Http(format!("h1 ready: {e}")))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| TransportError::Http(format!("h1 send: {e}")))?;
+                let result = Self::collect_response(resp, max_response_bytes).await;
+                drop(guard);
+                result
+            }
+        }
+    }
 
+    async fn collect_response(
+        resp: hyper::Response<hyper::body::Incoming>,
+        max_response_bytes: Option<usize>,
+    ) -> TransportResult<Bytes> {
         let status = resp.status();
-        let collected = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| TransportError::Http(format!("body read: {e}")))?
-            .to_bytes();
+        let body = resp.into_body();
+        let collected = if let Some(max_bytes) = max_response_bytes {
+            Limited::new(body, max_bytes)
+                .collect()
+                .await
+                .map_err(|e| TransportError::Http(format!("body read: {e}")))?
+                .to_bytes()
+        } else {
+            body.collect()
+                .await
+                .map_err(|e| TransportError::Http(format!("body read: {e}")))?
+                .to_bytes()
+        };
 
         if !status.is_success() {
             let msg = String::from_utf8_lossy(&collected).into_owned();
@@ -322,9 +372,27 @@ impl MtlsClient {
         content_type: &str,
         body: Bytes,
     ) -> TransportResult<Bytes> {
+        self.send_raw_with_limit(method, path, content_type, body, None)
+            .await
+    }
+
+    async fn send_raw_with_limit(
+        &self,
+        method: Method,
+        path: &str,
+        content_type: &str,
+        body: Bytes,
+        max_response_bytes: Option<usize>,
+    ) -> TransportResult<Bytes> {
         debug!("Sending request to server {} {}", method, path);
         match self
-            .send_raw_once(method.clone(), path, content_type, body.clone())
+            .send_raw_once(
+                method.clone(),
+                path,
+                content_type,
+                body.clone(),
+                max_response_bytes,
+            )
             .await
         {
             Ok(bytes) => {
@@ -340,7 +408,9 @@ impl MtlsClient {
                     method, path, first
                 );
                 self.drop_connection().await;
-                let bytes = self.send_raw_once(method, path, content_type, body).await?;
+                let bytes = self
+                    .send_raw_once(method, path, content_type, body, max_response_bytes)
+                    .await?;
                 trace!("Request to server completed {}", path);
                 Ok(bytes)
             }

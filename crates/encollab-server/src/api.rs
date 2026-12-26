@@ -615,7 +615,9 @@ async fn blob_put(
     let (uid, _, _) = require_auth(&state, &peer)?;
     let space_id = parse_space_id(&space_str)?;
     let hash = Hash32::from_hex(&hash_hex).map_err(StoreError::Crypto)?;
-    state.store.put_blob(&uid, &space_id, &hash, &body)?;
+    tokio::task::spawn_blocking(move || state.store.put_blob(&uid, &space_id, &hash, &body))
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
     Ok(StatusCode::CREATED.into_response())
 }
 
@@ -627,7 +629,9 @@ async fn blob_get(
     let (uid, _, _) = require_auth(&state, &peer)?;
     let space_id = parse_space_id(&space_str)?;
     let hash = Hash32::from_hex(&hash_hex).map_err(StoreError::Crypto)?;
-    let data = state.store.get_blob(&uid, &space_id, &hash)?;
+    let data = tokio::task::spawn_blocking(move || state.store.get_blob(&uid, &space_id, &hash))
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
     Ok((
         StatusCode::OK,
         [(header::CONTENT_TYPE, "application/octet-stream")],

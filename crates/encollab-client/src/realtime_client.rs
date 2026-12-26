@@ -181,6 +181,7 @@ impl RealtimeHandle {
                     }
                     RealtimeServerFrame::TeamAccessRevoked { team_id } => {
                         info!("live notification: access revoked for team {}", team_id);
+                        engine_rx.invalidate_file_cache(SpaceId::Team(team_id)).await;
                         revoked_rx.lock().unwrap().push(team_id);
                         // Wipe any RAM-only ephemeral chat buffers for this team
                         let room_names: Vec<String> = rooms_rx

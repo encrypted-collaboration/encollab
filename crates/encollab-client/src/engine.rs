@@ -35,12 +35,15 @@ use encollab_proto::{
     SNAPSHOT_DOMAIN,
 };
 
+use crate::file_cache::{ChunkKey, FileChunkCache};
 use crate::keystore::KeystorePlaintext;
 use crate::local_db::{decode_chunks_json, LocalDb};
 use crate::transport::MtlsClient;
-use futures_util::StreamExt;
+use futures_util::{stream, StreamExt, TryStreamExt};
 
 const FILE_CHUNK_SIZE: usize = 1024 * 1024; // 1 MiB chunks
+const FILE_CHUNKS_IN_FLIGHT: usize = 16;
+const FILE_CHUNK_TAG_SIZE: usize = 16; // XChaCha20-Poly1305 authentication tag
 const CONTACT_SIG_DOMAIN: &str = "encollab-v1-contact-request";
 const EPHEMERAL_SIG_DOMAIN: &str = "encollab-v1-ephemeral-msg";
 
@@ -93,6 +96,8 @@ pub struct ClientEngine {
     team_cache: Arc<RwLock<HashMap<TeamId, (VerifiedTeamState, BTreeMap<u32, SymKey>)>>>,
     /// RAM-only ring buffer for NEVER-STORED ephemeral chat messages
     ephemeral_buf: Arc<Mutex<HashMap<(TeamId, String), VecDeque<EphemeralMessageView>>>>,
+    /// Persistent content-addressed ciphertext cache shared by engine clones.
+    file_chunk_cache: Arc<Mutex<FileChunkCache>>,
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
     /// Notifications waiting for a WebSocket subscriber (maximum 5).
@@ -434,6 +439,10 @@ impl ClientEngine {
             user_cache: Arc::new(RwLock::new(HashMap::new())),
             team_cache: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
+            file_chunk_cache: Arc::new(Mutex::new(FileChunkCache::open(
+                data_dir,
+                FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
+            ))),
             ui_tx,
             ui_pending: Arc::new(Mutex::new(VecDeque::new())),
             ui_browser: Arc::new(Mutex::new(Some(url))),
@@ -1368,7 +1377,7 @@ impl ClientEngine {
 
     pub async fn list_my_teams(&self) -> anyhow::Result<Vec<UserTeamMembership>> {
         let teams: Vec<UserTeamMembership> = self.transport.get_cbor("/v1/user/me/teams").await?;
-        let _ = self.store_my_teams(&teams);
+        let _ = self.store_my_teams(&teams).await;
         Ok(teams)
     }
 
@@ -1387,7 +1396,7 @@ impl ClientEngine {
         Ok(out)
     }
 
-    fn store_my_teams(&self, teams: &[UserTeamMembership]) -> anyhow::Result<()> {
+    async fn store_my_teams(&self, teams: &[UserTeamMembership]) -> anyhow::Result<()> {
         let rows: Vec<(String, String, u32)> = teams
             .iter()
             .map(|m| {
@@ -1398,7 +1407,21 @@ impl ClientEngine {
                 )
             })
             .collect();
+        // Reconcile the file cache even if the realtime revocation was missed.
+        let active: HashSet<TeamId> = teams.iter().map(|m| m.team_id).collect();
+        let previous = self.cached_my_teams()?;
         self.db.replace_team_memberships(&rows)?;
+        let cache = Arc::clone(&self.file_chunk_cache);
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut cache = cache.lock().unwrap();
+            for team in previous {
+                if !active.contains(&team.team_id) {
+                    cache.invalidate_space(SpaceId::Team(team.team_id));
+                }
+            }
+            cache.retain_teams(&active);
+        })
+        .await;
         Ok(())
     }
 
@@ -3235,15 +3258,19 @@ impl ClientEngine {
         let env = aead_encrypt(fek, chunk_aad.as_bytes(), chunk)?;
         let ct = env.ciphertext;
         let blob_hash = Hash32(*blake3::hash(&ct).as_bytes());
+        let generation = self.file_cache_generation().await;
         self.transport
             .put_bytes(
                 &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
                 ct.clone(),
             )
             .await?;
+        let ciphertext_len = ct.len() as u64;
+        self.cache_file_chunk(generation, (space_id, blob_hash), ct)
+            .await;
         Ok(FileChunkRef {
             blob_hash,
-            ciphertext_len: ct.len() as u64,
+            ciphertext_len,
             plaintext_len: chunk.len() as u64,
             nonce: env.nonce,
         })
@@ -3333,20 +3360,22 @@ impl ClientEngine {
     ) -> anyhow::Result<String> {
         let (fek, version_id, wrapped_fek) = self.begin_file_upload(space_id, virtual_path).await?;
 
-        let mut chunks = Vec::new();
-        for (idx, chunk) in bytes.chunks(FILE_CHUNK_SIZE).enumerate() {
-            chunks.push(
-                self.put_encrypted_file_chunk(space_id, &version_id, &fek, idx, chunk)
-                    .await?,
-            );
-        }
-        // Handle 0-byte empty file cleanly
-        if bytes.is_empty() {
-            chunks.push(
+        let chunks = if bytes.is_empty() {
+            vec![
                 self.put_encrypted_file_chunk(space_id, &version_id, &fek, 0, &[])
                     .await?,
-            );
-        }
+            ]
+        } else {
+            let version = &version_id;
+            let key = &fek;
+            stream::iter(bytes.chunks(FILE_CHUNK_SIZE).enumerate())
+                .map(|(idx, chunk)| {
+                    self.put_encrypted_file_chunk(space_id, version, key, idx, chunk)
+                })
+                .buffered(FILE_CHUNKS_IN_FLIGHT)
+                .try_collect::<Vec<_>>()
+                .await?
+        };
 
         self.finish_file_upload(
             space_id,
@@ -3377,45 +3406,54 @@ impl ClientEngine {
         E: std::fmt::Display,
     {
         let (fek, version_id, wrapped_fek) = self.begin_file_upload(space_id, virtual_path).await?;
-        let mut stream = stream;
-        let mut pending = Vec::with_capacity(FILE_CHUNK_SIZE);
-        let mut chunks = Vec::new();
-        let mut idx = 0usize;
-        let mut total_size = 0u64;
-
-        while let Some(item) = stream.next().await {
-            let data = item.map_err(|e| anyhow::anyhow!("upload stream error: {e}"))?;
-            total_size = total_size
-                .checked_add(data.len() as u64)
-                .ok_or_else(|| anyhow::anyhow!("upload size overflow"))?;
-            let mut offset = 0usize;
-            while offset < data.len() {
-                let space_left = FILE_CHUNK_SIZE - pending.len();
-                let take = space_left.min(data.len() - offset);
-                pending.extend_from_slice(&data[offset..offset + take]);
-                offset += take;
-                if pending.len() == FILE_CHUNK_SIZE {
-                    chunks.push(
-                        self.put_encrypted_file_chunk(space_id, &version_id, &fek, idx, &pending)
-                            .await?,
-                    );
-                    idx += 1;
-                    pending.clear();
+        // Assemble chunks lazily and poll the upload futures concurrently with the
+        // incoming stream. Buffered preserves chunk indices while bounding memory.
+        let input = stream::try_unfold(
+            (stream.fuse(), bytes::Bytes::new()),
+            |(mut stream, mut remainder)| async move {
+                let mut chunk = Vec::with_capacity(FILE_CHUNK_SIZE);
+                while chunk.len() < FILE_CHUNK_SIZE {
+                    if remainder.is_empty() {
+                        match stream.next().await {
+                            Some(item) => {
+                                remainder = item
+                                    .map_err(|e| anyhow::anyhow!("upload stream error: {e}"))?;
+                            }
+                            None => break,
+                        }
+                    }
+                    let take = (FILE_CHUNK_SIZE - chunk.len()).min(remainder.len());
+                    chunk.extend_from_slice(&remainder.split_to(take));
                 }
-            }
-        }
-
-        if chunks.is_empty() && pending.is_empty() {
+                if chunk.is_empty() {
+                    Ok::<_, anyhow::Error>(None)
+                } else {
+                    Ok(Some((chunk, (stream, remainder))))
+                }
+            },
+        );
+        let version = &version_id;
+        let key = &fek;
+        let mut chunks = input
+            .enumerate()
+            .map(|(idx, chunk)| async move {
+                let chunk = chunk?;
+                self.put_encrypted_file_chunk(space_id, version, key, idx, &chunk)
+                    .await
+            })
+            .buffered(FILE_CHUNKS_IN_FLIGHT)
+            .try_collect::<Vec<_>>()
+            .await?;
+        if chunks.is_empty() {
             chunks.push(
                 self.put_encrypted_file_chunk(space_id, &version_id, &fek, 0, &[])
                     .await?,
             );
-        } else if !pending.is_empty() {
-            chunks.push(
-                self.put_encrypted_file_chunk(space_id, &version_id, &fek, idx, &pending)
-                    .await?,
-            );
         }
+        let total_size = chunks.iter().try_fold(0u64, |size, chunk| {
+            size.checked_add(chunk.plaintext_len)
+                .ok_or_else(|| anyhow::anyhow!("upload size overflow"))
+        })?;
 
         self.finish_file_upload(
             space_id,
@@ -3430,6 +3468,40 @@ impl ClientEngine {
             None,
         )
         .await
+    }
+
+    // Keep synchronous filesystem operations and cache locking off async workers.
+    async fn file_cache_generation(&self) -> Option<u64> {
+        let cache = Arc::clone(&self.file_chunk_cache);
+        tokio::task::spawn_blocking(move || cache.lock().unwrap().generation())
+            .await
+            .ok()
+    }
+
+    async fn cached_file_chunk(&self, key: ChunkKey) -> Option<Vec<u8>> {
+        let cache = Arc::clone(&self.file_chunk_cache);
+        tokio::task::spawn_blocking(move || cache.lock().unwrap().get(key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn cache_file_chunk(&self, generation: Option<u64>, key: ChunkKey, ciphertext: Vec<u8>) {
+        let Some(generation) = generation else { return };
+        let cache = Arc::clone(&self.file_chunk_cache);
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.lock().unwrap().insert(generation, key, &ciphertext);
+        })
+        .await;
+    }
+
+    /// Drop previously cached ciphertext when the realtime server reports lost access.
+    pub(crate) async fn invalidate_file_cache(&self, space_id: SpaceId) {
+        let cache = Arc::clone(&self.file_chunk_cache);
+        let _ = tokio::task::spawn_blocking(move || {
+            cache.lock().unwrap().invalidate_space(space_id);
+        })
+        .await;
     }
 
     pub async fn download_file(
@@ -3471,31 +3543,76 @@ impl ClientEngine {
         let fek = SymKey::from_bytes(fek_arr);
 
         let chunks = decode_chunks_json(&rec.chunks_json)?;
-        let mut out = Vec::with_capacity(rec.total_size as usize);
-        for (idx, ch) in chunks.iter().enumerate() {
-            let ct = self
-                .transport
-                .get_bytes(&format!(
-                    "/v1/blob/{}/{}",
-                    space_id.as_str_id(),
-                    ch.blob_hash.to_hex()
-                ))
-                .await?;
-            // Verify content hash before decryption
-            let actual = Hash32(*blake3::hash(&ct).as_bytes());
-            if actual != ch.blob_hash {
-                anyhow::bail!("blob integrity mismatch for chunk {idx}");
+        // A signed manifest supplies lengths as well as hashes. Bound per-chunk
+        // network reads and check the total before allocating the result buffer.
+        let total_size = chunks.iter().try_fold(0u64, |size, ch| {
+            if ch.plaintext_len > FILE_CHUNK_SIZE as u64
+                || ch.ciphertext_len != ch.plaintext_len + FILE_CHUNK_TAG_SIZE as u64
+            {
+                anyhow::bail!("invalid file chunk length");
             }
-            let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), rec.version_id, idx);
-            let pt = aead_decrypt(
-                &fek,
-                chunk_aad.as_bytes(),
-                &EncryptedEnvelope {
+            size.checked_add(ch.plaintext_len)
+                .ok_or_else(|| anyhow::anyhow!("download size overflow"))
+        })?;
+        if total_size != rec.total_size {
+            anyhow::bail!("file manifest size mismatch");
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(usize::try_from(total_size)?)?;
+
+        let generation = self.file_cache_generation().await;
+        let version = &rec.version_id;
+        let key = &fek;
+        let results = stream::iter(chunks.into_iter().enumerate())
+            .map(|(idx, ch)| async move {
+                let cache_key = (space_id, ch.blob_hash);
+                // The disk cache verifies the ciphertext hash before returning a hit.
+                let cached = self.cached_file_chunk(cache_key).await;
+                let (ct, cache_miss) = match cached {
+                    Some(ct) => (ct, false),
+                    None => {
+                        let ct = self
+                            .transport
+                            .get_bytes_limited(
+                                &format!(
+                                    "/v1/blob/{}/{}",
+                                    space_id.as_str_id(),
+                                    ch.blob_hash.to_hex()
+                                ),
+                                FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
+                            )
+                            .await?;
+                        // The signed manifest is authoritative; reject tampered bytes
+                        // before they enter the shared cache.
+                        let actual = Hash32(*blake3::hash(&ct).as_bytes());
+                        if actual != ch.blob_hash {
+                            anyhow::bail!("blob integrity mismatch for chunk {idx}");
+                        }
+                        (ct, true)
+                    }
+                };
+                if ct.len() as u64 != ch.ciphertext_len {
+                    anyhow::bail!("ciphertext length mismatch for chunk {idx}");
+                }
+                let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version, idx);
+                let env = EncryptedEnvelope {
                     suite_version: encollab_crypto::SUITE_VERSION_V1,
-                    nonce: ch.nonce.clone(),
+                    nonce: ch.nonce,
                     ciphertext: ct,
-                },
-            )?;
+                };
+                let pt = aead_decrypt(key, chunk_aad.as_bytes(), &env)?;
+                if pt.len() as u64 != ch.plaintext_len {
+                    anyhow::bail!("plaintext length mismatch for chunk {idx}");
+                }
+                if cache_miss {
+                    self.cache_file_chunk(generation, cache_key, env.ciphertext)
+                        .await;
+                }
+                Ok::<_, anyhow::Error>(pt)
+            })
+            .buffered(FILE_CHUNKS_IN_FLIGHT);
+        futures_util::pin_mut!(results);
+        while let Some(pt) = results.try_next().await? {
             out.extend_from_slice(&pt);
         }
 
