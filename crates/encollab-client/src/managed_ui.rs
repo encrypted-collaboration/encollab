@@ -84,16 +84,19 @@ impl ManagedState {
                     teams = fresh;
                 }
 
-                let connection = tokio::time::timeout(std::time::Duration::from_secs(30),
-                    RealtimeHandle::connect(engine.clone())).await;
-                if let Ok(Ok(h)) = connection {
+                let connection = RealtimeHandle::connect(engine.clone());
+                #[cfg(target_os = "android")]
+                let connection = tokio::time::timeout(std::time::Duration::from_secs(30), connection)
+                    .await.ok().and_then(Result::ok);
+                #[cfg(not(target_os = "android"))]
+                let connection = connection.await.ok();
+                if let Some(h) = connection {
                     let mut slot = rt_slot.write().unwrap();
                     if session.load(Ordering::SeqCst) != session_gen {
                         h.close();
                         return;
                     }
                     *slot = Some(h.clone());
-                    drop(slot);
                 }
                 let handle = rt_slot.read().unwrap().clone();
                 if let Some(h) = handle {
@@ -101,7 +104,6 @@ impl ManagedState {
                     for m in &teams {
                         h.watch_team(&engine, m.team_id).await;
                     }
-
                 }
 
                 if let Ok((applied, _)) = engine.sync_space(personal).await {
@@ -121,7 +123,6 @@ impl ManagedState {
                         }
                     }
                 }
-
             }
         };
         #[cfg(not(target_os = "android"))]
