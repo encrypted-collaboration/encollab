@@ -86,6 +86,7 @@ public final class ClientService extends Service {
             screen.clientReady(bound);
             if (bound > 0) setActive(true);
         }
+        if (!manager.areNotificationsEnabled() && foreground) disable();
         if (unlocked && mode() == 2) enable();
     }
 
@@ -173,7 +174,7 @@ public final class ClientService extends Service {
             if (mode() == 2) enable();
             return;
         }
-        if (!unlocked || mode() == 0 || !manager.areNotificationsEnabled()) return;
+        if (!unlocked || (screen == null && !foreground) || mode() == 0 || !manager.areNotificationsEnabled()) return;
         if (!route.isEmpty() && screen != null && screen.reading(route)) return;
         String text = switch (kind) {
             case "chat_message" -> "New message";

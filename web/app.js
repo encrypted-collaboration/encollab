@@ -710,7 +710,11 @@ function computeCurrentHash() {
   if (!state.me) return '';
   if (state.tab === 'admin') return '#/admin';
   const sp = state.space === state.me.user_id ? 'me' : state.space;
-  if (state.tab === 'chat') return `#/${sp}/chat/${encodeURIComponent(state.channel || 'general')}`;
+  if (state.tab === 'chat') {
+    const route = `#/${sp}/chat/${encodeURIComponent(state.channel || 'general')}`;
+    return navigator.userAgent.includes(' EncollabAndroid/') && state.activeThreadId
+      ? `${route}/thread/${encodeURIComponent(state.activeThreadId)}` : route;
+  }
   if (state.tab === 'issues') {
     if (state.activeIssueId) {
       const ref = (state.allRefs || []).find(r => r.kind === 'issue' && r.id === state.activeIssueId);
@@ -776,6 +780,11 @@ async function applyHashRoute(href) {
     if (kind === 'chat') {
       state.tab = 'chat';
       if (parts[2]) state.channel = safeDecodeUri(parts[2]);
+      if (navigator.userAgent.includes(' EncollabAndroid/')) {
+        state.activeThreadId = parts[3] === 'thread' && parts[4] ? safeDecodeUri(parts[4]) : null;
+        state.chatQuery = '';
+        markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
+      }
       await render();
     } else if (kind === 'issues') {
       state.tab = 'issues';

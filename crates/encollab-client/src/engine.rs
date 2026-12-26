@@ -68,7 +68,15 @@ impl UiPushEvent {
     #[cfg(any(test, target_os = "android"))]
     fn native_route(&self) -> Option<String> {
         match self.kind.as_str() {
-            "chat_message" => self.chat_route(),
+            "chat_message" => {
+                let mut route = self.chat_route()?;
+                let payload: serde_json::Value = serde_json::from_str(self.payload.as_deref()?).ok()?;
+                if let Some(parent) = payload["parent_message_id"].as_str().filter(|s| !s.is_empty()) {
+                    route.push_str("/thread/");
+                    route.push_str(&urlencoding::encode(parent));
+                }
+                Some(route)
+            }
             "alert" | "inbox" | "calendar_reminder" | "team_revoked" => Some(String::new()),
             _ => None,
         }
@@ -4247,6 +4255,8 @@ mod tests {
         event.kind = "chat_message".into();
         event.payload = Some(r#"{"channel_id":"a/b","snippet":"private"}"#.into());
         assert_eq!(event.native_route().as_deref(), Some("/#/team/chat/a%2Fb"));
+        event.payload = Some(r#"{"channel_id":"a/b","parent_message_id":"reply 1"}"#.into());
+        assert_eq!(event.native_route().as_deref(), Some("/#/team/chat/a%2Fb/thread/reply%201"));
     }
 
     #[test]
