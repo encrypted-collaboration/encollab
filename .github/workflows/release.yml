@@ -259,9 +259,20 @@ jobs:
           name: encollab-client-macos-arm
           path: dist-client/*
 
+  build-android:
+    name: Build Android client
+    permissions:
+      contents: read
+    uses: ./.github/workflows/android.yml
+    with:
+      release_label: ${{ inputs.version || github.ref_name }}
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-musl, build-windows, build-macos-arm]
+    needs: [build-linux-musl, build-windows, build-macos-arm, build-android]
     runs-on: ubuntu-latest
 
     steps:
@@ -281,6 +292,7 @@ jobs:
 
       - name: Generate split checksums
         run: |
+          test -s "$(find dist-client -maxdepth 1 -name 'encollab-client-*-android*.apk' -print -quit)"
           mkdir -p dist-release
           (cd dist-server && sha256sum encollab-server-* > SHA256SUMS-server.txt && cat SHA256SUMS-server.txt)
           (cd dist-client && sha256sum encollab-client-* > SHA256SUMS-client.txt && cat SHA256SUMS-client.txt)
@@ -308,9 +320,11 @@ jobs:
           body: |
             Standalone post-quantum hybrid E2EE binaries with web assets embedded.
 
-            Download only the archive you need:
+            Download the package for your platform:
             - **Server:** `encollab-server-<tag>-x86_64-linux-musl.tar.gz`, `encollab-server-<tag>-x86_64-windows.zip`, or `encollab-server-<tag>-aarch64-apple-darwin.tar.gz`
             - **Client:** `encollab-client-<tag>-x86_64-linux-musl.tar.gz`, `encollab-client-<tag>-x86_64-windows.zip`, or `encollab-client-<tag>-aarch64-apple-darwin.tar.gz`
+
+            - **Android 8+ (ARM64 and x86_64):** `encollab-client-<tag>-android.apk`. If the filename ends in `-unsigned.apk`, you must sign it before installation.
 
             Workflow artifacts are also split: download `encollab-client` or `encollab-server` without the other binary.
 
