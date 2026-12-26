@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "encollab-android"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+encollab-client = { path = "../../crates/encollab-client" }
+jni = "0.21"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }

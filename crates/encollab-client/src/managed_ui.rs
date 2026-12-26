@@ -145,6 +145,9 @@ fn ui_url(addr: SocketAddr) -> String {
 }
 
 fn browser_open_supported() -> bool {
+    if cfg!(target_os = "android") {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -223,53 +226,10 @@ pub async fn serve_managed_web_ui(
     web_dir: Option<PathBuf>,
     open_browser_on_start: bool,
 ) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&data_dir)?;
-    let state = ManagedState {
-        data_dir: data_dir.clone(),
-        default_server_url,
-        ca_cert_pem,
-        assets: WebAssets {
-            web_dir: web_dir.clone(),
-        },
-        inner: Arc::new(RwLock::new(None)),
-        session: Arc::new(AtomicU64::new(0)),
-        pending_paper: Arc::new(RwLock::new(None)),
-    };
+    let app = managed_router(
+        data_dir, bind_addr, default_server_url, ca_cert_pem, initial_passphrase, web_dir.clone(),
+    ).await?;
     let url = ui_url(bind_addr);
-
-    if let Some(pass) = initial_passphrase {
-        if data_dir.join("keystore.enc").exists() {
-            let engine = ClientEngine::open_existing(&data_dir, &pass, url.clone())?;
-            state.activate(engine).await;
-        }
-    } else if data_dir.join("keystore.enc").exists() && data_dir.join("autounlock.key").exists() {
-        match ClientEngine::open_autounlock(&data_dir, url.clone()) {
-            Ok(engine) => {
-                tracing::info!("Auto-unlocked keystore from trusted endpoint keyfile");
-                state.activate(engine).await;
-            }
-            Err(e) => {
-                tracing::warn!("Failed auto-unlock (falling back to passphrase prompt): {e}");
-            }
-        }
-    }
-
-    let app = Router::new()
-        .route("/setup/status", get(setup_status))
-        .route("/setup/unlock", post(setup_unlock))
-        .route("/setup/lock", post(setup_lock))
-        .route("/setup/register", post(setup_register))
-        .route("/setup/recover", post(setup_recover))
-        .route("/setup/pair/request", post(setup_pair_request))
-        .route("/setup/pair/complete", post(setup_pair_complete))
-        .route("/setup/paper-key-ack", post(setup_paper_key_ack))
-        .route("/favicon.svg", get(serve_favicon))
-        .route("/assets/onboarding.css", get(serve_onboarding_css))
-        .route("/assets/onboarding.js", get(serve_onboarding_js))
-        .fallback(dispatch_to_unlocked_or_onboarding)
-        .layer(middleware::from_fn(csp_middleware))
-        .with_state(state);
-
     let listener = match TcpListener::bind(bind_addr).await {
         Ok(listener) => listener,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
@@ -572,5 +532,127 @@ async fn dispatch_to_unlocked_or_onboarding(
         resp
     } else {
         Html(st.assets.load("onboarding.html")).into_response()
+    }
+}
+
+async fn managed_router(
+    data_dir: PathBuf,
+    bind_addr: SocketAddr,
+    default_server_url: Option<String>,
+    ca_cert_pem: Option<String>,
+    initial_passphrase: Option<String>,
+    web_dir: Option<PathBuf>,
+) -> anyhow::Result<Router> {
+    std::fs::create_dir_all(&data_dir)?;
+    let state = ManagedState {
+        data_dir: data_dir.clone(),
+        default_server_url,
+        ca_cert_pem,
+        assets: WebAssets {
+            web_dir: web_dir.clone(),
+        },
+        inner: Arc::new(RwLock::new(None)),
+        session: Arc::new(AtomicU64::new(0)),
+        pending_paper: Arc::new(RwLock::new(None)),
+    };
+    let url = ui_url(bind_addr);
+
+    if let Some(pass) = initial_passphrase {
+        if data_dir.join("keystore.enc").exists() {
+            let engine = ClientEngine::open_existing(&data_dir, &pass, url.clone())?;
+            state.activate(engine).await;
+        }
+    } else if data_dir.join("keystore.enc").exists() && data_dir.join("autounlock.key").exists() {
+        match ClientEngine::open_autounlock(&data_dir, url.clone()) {
+            Ok(engine) => {
+                tracing::info!("Auto-unlocked keystore from trusted endpoint keyfile");
+                state.activate(engine).await;
+            }
+            Err(e) => {
+                tracing::warn!("Failed auto-unlock (falling back to passphrase prompt): {e}");
+            }
+        }
+    }
+
+    let app = Router::new()
+        .route("/setup/status", get(setup_status))
+        .route("/setup/unlock", post(setup_unlock))
+        .route("/setup/lock", post(setup_lock))
+        .route("/setup/register", post(setup_register))
+        .route("/setup/recover", post(setup_recover))
+        .route("/setup/pair/request", post(setup_pair_request))
+        .route("/setup/pair/complete", post(setup_pair_complete))
+        .route("/setup/paper-key-ack", post(setup_paper_key_ack))
+        .route("/favicon.svg", get(serve_favicon))
+        .route("/assets/onboarding.css", get(serve_onboarding_css))
+        .route("/assets/onboarding.js", get(serve_onboarding_js))
+        .fallback(dispatch_to_unlocked_or_onboarding)
+        .layer(middleware::from_fn(csp_middleware))
+        .with_state(state);
+
+    Ok(app)
+}
+
+/// Used by the embedded Android runtime. Protect even pre-login and fallback routes.
+#[cfg(any(target_os = "android", test))]
+pub async fn android_router(
+    data_dir: PathBuf,
+    addr: SocketAddr,
+    secret: String,
+) -> anyhow::Result<Router> {
+    anyhow::ensure!(addr.ip().is_loopback() && addr.port() != 0);
+    anyhow::ensure!(secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()));
+    let host = addr.to_string();
+    let cookie = format!("encollab_android={secret}");
+    let app = managed_router(data_dir, addr, None, None, None, None).await?;
+    Ok(app.layer(middleware::from_fn(
+        move |req: axum::extract::Request, next: middleware::Next| {
+            let headers = req.headers();
+            let allowed = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+                == Some(host.as_str())
+                && headers.get_all(header::COOKIE).iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .flat_map(|v| v.split(';'))
+                    .any(|part| part.trim() == cookie.as_str());
+            async move {
+                if !allowed {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let mut response = next.run(req).await;
+                response.headers_mut().insert(header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"));
+                response
+            }
+        },
+    )))
+}
+
+#[cfg(test)]
+mod android_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn android_requires_process_cookie_before_setup_and_dispatch() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let addr = "127.0.0.1:41234".parse()?;
+        let secret = "ab".repeat(32);
+        let app = android_router(dir.clone(), addr, secret.clone()).await?;
+        for path in ["/", "/setup/status", "/api/ws", "/assets/onboarding.js"] {
+            for (host, token, permitted) in [
+                ("127.0.0.1:41234", "", false),
+                ("127.0.0.1:41234", "wrong", false),
+                ("other.invalid", secret.as_str(), false),
+                ("127.0.0.1:41234", secret.as_str(), true),
+            ] {
+                let req = axum::http::Request::builder().uri(path)
+                    .header(header::HOST, host)
+                    .header(header::COOKIE, format!("other=1; encollab_android={token}"))
+                    .body(axum::body::Body::empty())?;
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status() == StatusCode::OK, permitted, "{path}");
+            }
+        }
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 }
