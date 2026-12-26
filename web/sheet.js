@@ -861,12 +861,6 @@ function renderSheetEditorHtml(filePath, rawContent) {
           <button class="sm" data-ui-click="[&quot;sheetUndo&quot;]" title="Undo (Ctrl+Z)">↶ Undo</button>
           <button class="sm" data-ui-click="[&quot;sheetRedo&quot;]" title="Redo (Ctrl+Y)">↷ Redo</button>
           <span class="sheet-sep"></span>
-          <button class="sm" data-ui-click="[&quot;copySelectedCells&quot;]" title="Copy selection (Ctrl+C)">Copy</button>
-          <button class="sm" data-ui-click="[&quot;cutSelectedCells&quot;]" title="Cut selection (Ctrl+X)">Cut</button>
-          <button class="sm" data-ui-click="[&quot;pasteToSelection&quot;]" title="Paste (Ctrl+V)">Paste</button>
-          <button class="sm" data-ui-click="[&quot;pasteTransposedToSelection&quot;]" title="Paste transposed (Ctrl+Shift+V)">Paste transposed</button>
-          <button class="sm danger" data-ui-click="[&quot;clearSelectedCells&quot;]" title="Clear selected cells (Delete)">Clear</button>
-          <span class="sheet-sep"></span>
           <button class="sm ${activeStyle.bold ? 'primary' : ''}" data-ui-click="[&quot;toggleCellStyle&quot;,&quot;bold&quot;]" title="Bold"><b>B</b></button>
           <button class="sm ${activeStyle.align === 'left' ? 'primary' : ''}" data-ui-click="[&quot;setCellStyle&quot;,&quot;align&quot;,&quot;left&quot;]" title="Align Left">◧</button>
           <button class="sm ${activeStyle.align === 'center' ? 'primary' : ''}" data-ui-click="[&quot;setCellStyle&quot;,&quot;align&quot;,&quot;center&quot;]" title="Align Center">◫</button>
@@ -884,12 +878,10 @@ function renderSheetEditorHtml(filePath, rawContent) {
             <option value="#30240b" ${activeStyle.bg === '#30240b' ? 'selected' : ''}>Amber</option>
             <option value="#36161a" ${activeStyle.bg === '#36161a' ? 'selected' : ''}>Red</option>
           </select>
-          <button class="sm" data-ui-click="[&quot;sheetAutoSum&quot;]" title="Insert =SUM() over adjacent numbers">Σ AutoSum</button>
+          <button class="sm" data-ui-click="[&quot;sheetAutoFill&quot;]" title="Extend forumla from upper-left cell">Auto-fill</button>
           <button class="sm" data-ui-click="[&quot;openAddChartModal&quot;]" title="Create Bar, Line, Pie, or X-Y Chart">📊 Add Chart</button>
           <button class="sm ${state.sheetMeta.freezeHeader ? 'primary' : ''}" data-ui-click="[&quot;uiToggleFreezeHeader&quot;]">Freeze Row 1</button>
           <button class="sm" data-ui-click="[&quot;openSheetFindReplaceModal&quot;]">Find/Replace</button>
-        </div>
-        <div class="row-wrap">
           <label class="u-pointer">
             <input type="file" accept=".csv,text/csv" data-ui-change="[&quot;importCsvIntoSheet&quot;,&quot;$el&quot;]" class="hidden" />
             <span class="btn-like-sm">Import CSV</span>
@@ -1766,24 +1758,42 @@ function clearSelectedCells() {
   render();
 }
 
-function sheetAutoSum() {
-  const { r, c } = state.sheetMeta.active;
-  // Look upward for contiguous numbers first, then left
-  let top = r - 1;
-  while (top >= 0 && typeof evalCellRaw(top, c, state.sheetData, new Set()) === 'number') top--;
-  top++;
-  let formula = '';
-  if (top <= r - 1) {
-    formula = `=SUM(${cellCoord(top, c)}:${cellCoord(r - 1, c)})`;
-  } else {
-    let left = c - 1;
-    while (left >= 0 && typeof evalCellRaw(r, left, state.sheetData, new Set()) === 'number') left--;
-    left++;
-    if (left <= c - 1) formula = `=SUM(${cellCoord(r, left)}:${cellCoord(r, c - 1)})`;
+function letterIncrement(letter, amount){
+  if(amount == 0) return letter;
+  for(let j = letter.length - 1; j >= 0; j--){
+    if(letter[j] === 'Z'){
+      letter = letter.substr(0,j)+'A'+ letter.substr(j+1);
+    } else {
+      return letterIncrement(letter.substr(0,j)+ String.fromCharCode(letter.charCodeAt(j)+1) + letter.substr(j+1), amount-1);
+    }
   }
-  if (!formula) return toast('No adjacent numbers found for AutoSum', true);
+  return letterIncrement('A' + letter, amount - 1);
+}
+
+function sheetAutoFill() {
+  const { r1, c1, r2, c2, mode } = state.sheetMeta.selection;
+  const formula = state.sheetData[r1][c1];
+  if(formula.length == 0 || formula[0] != '=') return;
   pushSheetUndo();
-  state.sheetData[r][c] = formula;
+  let subs = [];
+  let i = 0;
+  while(1){
+    let m = formula.substr(i).match(/\b[A-Z]+[0-9]+\b/);
+    if(!m) break;
+    subs.push([m[0].match(/[A-Za-z]+|\d+/g), i + m.index]);
+    i += m.index + m[0].length;
+  }
+  for(let y = r1; y <= r2; y++){
+    for(let x = c1; x <= c2; x++){
+      let newformula = '';
+      let i = 0;
+      for(let sub of subs){
+        newformula += formula.substring(i, sub[1]) + letterIncrement(sub[0][0], x - c1) +(parseInt(sub[0][1])+(y-r1));
+        i = sub[0][0].length + sub[0][1].length + sub[1];
+      }
+      state.sheetData[y][x] = newformula +  formula.substring(i);
+    }
+  }
   render();
 }
 
