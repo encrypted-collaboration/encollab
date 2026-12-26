@@ -563,7 +563,7 @@ async fn test_multi_device_provisioning_and_revocation() -> anyhow::Result<()> {
 
     // Provision Device 2 onto Alice's SigChain
     let alice_dev2 = alice_dev1
-        .provision_new_device(&tmp.path().join("alice_dev2"), "pass2")
+        .provision_new_device(&tmp.path().join("alice_dev2"), "pass2", "http://127.0.0.1:8080/".to_string())
         .await?;
     assert_eq!(alice_dev1.user_id(), alice_dev2.user_id());
     assert_ne!(alice_dev1.device_id(), alice_dev2.device_id());
