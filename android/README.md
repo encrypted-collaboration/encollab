@@ -17,6 +17,21 @@ adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 
 The first build compiles the crypto dependencies for both ABIs. Android Studio can open this directory with a local Gradle 8.9 installation and the same environment. No release signing keys are needed for debug builds.
 
+## GitHub releases
+
+The Release workflow builds a universal ARM64 and x86_64 APK for `v*` tags and manual runs. The tag or manual label becomes the version name. The Release run number plus one becomes the version code. The APK is in the `encollab-client-android` and combined client artifacts, and on tagged releases with the client and combined checksums.
+
+For installable APKs, create one single-key PKCS12 keystore locally. For example, run this outside the repository and use the same password for the store and key.
+
+```sh
+keytool -genkeypair -storetype PKCS12 -keystore encollab.p12 -alias encollab \
+  -keyalg RSA -keysize 3072 -validity 10000
+base64 < encollab.p12 | tr -d '\n' | gh secret set ANDROID_KEYSTORE_BASE64 --repo encrypted-collaboration/encollab
+gh secret set ANDROID_KEYSTORE_PASSWORD --repo encrypted-collaboration/encollab
+```
+
+Back up the keystore and password securely. Android updates require the same signing key. Never commit either value. With both secrets absent, the workflow produces an `-android-unsigned.apk` that requires signing before installation. Partial or invalid credentials fail the release. Debug builds use a different key and cannot be upgraded directly to a release build. Preserve a recovery method before uninstalling.
+
 ## Smoke test
 
 1. Launch on Android 8+ (arm64 phone or x86_64 emulator). Pair as a **new device** from an existing Encollab account or use an invite. Use the server's reachable HTTPS address. On the standard emulator, 10.0.2.2 reaches the development host. Use a hostname matching the server certificate when CA validation is enabled.

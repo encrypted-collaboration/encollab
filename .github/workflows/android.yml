@@ -1,10 +1,20 @@
-name: Android debug APK
+name: Android APK
 on:
   push:
     paths:
       - 'android/**'
       - '.github/workflows/android.yml'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_label:
+        type: string
+        required: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
 permissions:
   contents: read
 jobs:
@@ -28,11 +38,60 @@ jobs:
       - name: Install Android build tools
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
-      - run: gradle -p android :app:assembleDebug --stacktrace
+      - name: Build debug APK and check release packaging
+        if: ${{ !inputs.release_label }}
+        run: gradle -p android :app:assembleDebug :app:assembleRelease --stacktrace
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.release_label }}
         with:
           name: encollab-android-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+
+      - name: Build versioned release APK
+        if: inputs.release_label
+        env:
+          LABEL: ${{ inputs.release_label }}
+        run: |
+          [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "Invalid release label"; exit 1; }
+          gradle -p android :app:assembleRelease --stacktrace \
+            "-PencollabVersionName=$LABEL" "-PencollabVersionCode=$((GITHUB_RUN_NUMBER + 1))"
+
+      - name: Package APK and verify signing when configured
+        if: inputs.release_label
+        env:
+          LABEL: ${{ inputs.release_label }}
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          for abi in arm64-v8a x86_64; do
+            unzip -t "$apk" "lib/$abi/libencollab_android.so"
+          done
+          mkdir -p dist-client
+          out="dist-client/encollab-client-$LABEL-android"
+          if [[ -z "$KEYSTORE" && -z "$STORE_PASSWORD" ]]; then
+            echo "::warning::Android signing is unconfigured. Sign the unsigned APK before installation."
+            cp "$apk" "$out-unsigned.apk"
+          else
+            : "${KEYSTORE:?Missing ANDROID_KEYSTORE_BASE64}" "${STORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD}"
+            key=$(mktemp "$RUNNER_TEMP/encollab.XXXXXXXX")
+            trap 'rm -f "$key"' EXIT
+            printf '%s' "$KEYSTORE" | base64 --decode > "$key"
+            unset KEYSTORE
+            signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+            "$signer" sign --ks "$key" --ks-type PKCS12 --ks-pass env:STORE_PASSWORD \
+              --key-pass env:STORE_PASSWORD --out "$out.apk" "$apk"
+            "$signer" verify --verbose "$out.apk"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.release_label
+        with:
+          name: encollab-client-android
+          path: dist-client/*.apk
           if-no-files-found: error
