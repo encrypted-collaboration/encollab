@@ -61,6 +61,21 @@ pub struct UiPushEvent {
     pub payload: Option<String>,
 }
 
+impl UiPushEvent {
+    fn chat_route(&self) -> Option<String> {
+        if self.kind != "chat_message" || self.space_id.is_empty() {
+            return None;
+        }
+        let data: serde_json::Value = serde_json::from_str(self.payload.as_deref()?).ok()?;
+        let channel = data.get("channel_id")?.as_str()?;
+        Some(format!(
+            "/#/{}/chat/{}",
+            urlencoding::encode(&self.space_id),
+            urlencoding::encode(channel)
+        ))
+    }
+}
+
 #[derive(Clone)]
 pub struct ClientEngine {
     pub data_dir: PathBuf,
@@ -443,14 +458,14 @@ impl ClientEngine {
         rx
     }
 
-    fn maybe_open_notification_browser(&self) {
+    fn maybe_open_notification_browser(&self, event: &UiPushEvent) {
         // Do nothing if a browser WebSocket is already receiving events.
         if self.ui_tx.receiver_count() > 0 {
             return;
         }
 
         let config = self.ui_browser.lock().unwrap().clone();
-        let Some(url) = config else {
+        let Some(mut url) = config else {
             return;
         };
 
@@ -465,6 +480,9 @@ impl ClientEngine {
         *last = Some(Instant::now());
         drop(last);
 
+        if let Some(route) = event.chat_route() {
+            url.push_str(&route);
+        }
         open_browser(&url);
     }
 
@@ -480,7 +498,7 @@ impl ClientEngine {
         };
 
         // Serialize notification delivery with subscription and queue flushing.
-        let queued = {
+        {
             let mut pending = self.ui_pending.lock().unwrap();
 
             if self.ui_tx.receiver_count() == 0 {
@@ -488,18 +506,15 @@ impl ClientEngine {
                 if pending.len() >= 5 {
                     pending.pop_front();
                 }
-                pending.push_back(event);
-                true
+                pending.push_back(event.clone());
             } else {
                 let _ = self.ui_tx.send(event);
-                false
+                return;
             }
-        };
+        }
 
         // Launch the browser outside the queue lock.
-        if queued {
-            self.maybe_open_notification_browser();
-        }
+        self.maybe_open_notification_browser(&event);
     }
 
     pub fn user_id(&self) -> UserId {
@@ -4071,7 +4086,22 @@ struct PairingApprovalSecret {
 
 #[cfg(test)]
 mod tests {
-    use super::default_issue_prefix;
+    use super::{default_issue_prefix, UiPushEvent};
+
+    #[test]
+    fn notification_route_uses_chat_space_and_channel() {
+        let mut event = UiPushEvent {
+            kind: "chat_message".into(),
+            space_id: "team2".into(),
+            payload: Some(r#"{"channel_id":"ops/dev","is_ephemeral":true}"#.into()),
+        };
+        assert_eq!(event.chat_route().as_deref(), Some("/#/team2/chat/ops%2Fdev"));
+        event.kind = "event".into();
+        assert_eq!(event.chat_route(), None);
+        event.kind = "chat_message".into();
+        event.payload = None;
+        assert_eq!(event.chat_route(), None);
+    }
 
     #[test]
     fn default_issue_prefix_uses_first_three_letters() {
