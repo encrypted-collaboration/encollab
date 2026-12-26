@@ -20,7 +20,7 @@ android {
 
 def nativeBuild = tasks.register('buildRust', Exec) {
     workingDir rootProject.file('native')
-    commandLine 'cargo', 'ndk', '-p', '26', '-t', 'arm64-v8a', '-t', 'x86_64',
+    commandLine 'cargo', 'ndk', '--platform', '26', '-t', 'arm64-v8a', '-t', 'x86_64',
         '-o', project.file('src/main/jniLibs').absolutePath, 'build', '--release'
 }
 tasks.named('preBuild').configure { dependsOn nativeBuild }
