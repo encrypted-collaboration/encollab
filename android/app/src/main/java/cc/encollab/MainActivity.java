@@ -9,49 +9,113 @@ import android.view.WindowManager;
 import android.webkit.*;
 import android.widget.TextView;
 import java.io.ByteArrayInputStream;
-import java.security.SecureRandom;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import android.content.*;
+import android.os.*;
+import android.app.*;
 
-public final class MainActivity extends Activity {
-    private static final ExecutorService STARTUP = Executors.newSingleThreadExecutor();
-    private static final int PICK = 42;
-    private static final String SECRET = newSecret();
-    private static int port; // accessed only by STARTUP
+public final class MainActivity extends Activity implements ServiceConnection {
+    private static final int PICK = 42, NOTIFY = 43;
     private WebView browser;
     private ValueCallback<Uri[]> pending;
-
-    private static native int startClient(String directory, String token);
-
-    private static String newSecret() {
-        byte[] random = new byte[32];
-        new SecureRandom().nextBytes(random);
-        StringBuilder hex = new StringBuilder();
-        for (byte b : random) hex.append(String.format(java.util.Locale.ROOT, "%02x", b & 255));
-        return hex.toString();
-    }
+    private ClientService service;
+    private boolean bound;
+    private String root, target = "";
+    private int requested;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         message("Starting Encollab…");
-        String directory = getNoBackupFilesDir().getAbsolutePath();
-        STARTUP.execute(() -> {
-            try {
-                if (port == 0) {
-                    System.loadLibrary("encollab_android");
-                    port = startClient(directory, SECRET);
-                }
-                int bound = port;
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    if (bound > 0) openClient(bound);
-                    else message("Could not start the local client. Restart Encollab.");
-                });
-            } catch (LinkageError e) {
-                runOnUiThread(() -> message("Native client unavailable for this device."));
-            }
-        });
+        requested = state == null ? 0 : state.getInt("requested");
+        navigate(getIntent());
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putInt("requested", requested);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override protected void onStart() {
+        super.onStart();
+        bound = bindService(new Intent(this, ClientService.class), this, BIND_AUTO_CREATE);
+        if (!bound) message("Could not bind to the local client.");
+    }
+
+    @Override protected void onStop() {
+        if (service != null) service.detach(this);
+        service = null;
+        if (bound) unbindService(this);
+        bound = false;
+        super.onStop();
+    }
+
+    @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+        service = ((ClientService.Local)binder).service();
+        service.attach(this);
+        if (requested > 0 && getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            service.choose(requested);
+            requested = 0;
+        }
+    }
+
+    @Override public void onServiceDisconnected(ComponentName name) { service = null; }
+
+    void clientReady(int port) {
+        if (port == 0) message("Could not start the local client. Restart Encollab.");
+        else if (browser == null) openClient(port);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        navigate(intent);
+    }
+
+    private void navigate(Intent intent) {
+        String route = intent.getStringExtra("route");
+        if (route == null || !route.matches("/#/[A-Za-z0-9._~%+-]+/chat/[A-Za-z0-9._~%+-]+")) return;
+        target = route.substring(1);
+        if (browser != null && browser.getUrl() != null) browser.loadUrl(root + target);
+    }
+
+    boolean reading(String route) {
+        if (!hasWindowFocus() || browser == null || browser.getUrl() == null) return false;
+        return Uri.decode(browser.getUrl()).equals(Uri.decode(root + route.substring(1)));
+    }
+
+    private void notificationSettings() {
+        if (service == null) return;
+        new AlertDialog.Builder(this).setTitle("Android notifications")
+            .setSingleChoiceItems(new String[]{"Off", "While open", "Keep connected in background"},
+                service.mode(), (dialog, choice) -> {
+                    dialog.dismiss();
+                    if (service == null) return;
+                    requested = 0;
+                    if (choice == 0 || getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+                        service.choose(choice);
+                    } else if (Build.VERSION.SDK_INT >= 33 &&
+                            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+                            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                        requested = choice;
+                        requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFY);
+                    } else {
+                        requested = choice;
+                        startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                            .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName()));
+                    }
+                }).setNegativeButton("Cancel", null).show();
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] names, int[] grants) {
+        super.onRequestPermissionsResult(code, names, grants);
+        if (code != NOTIFY) return;
+        if (grants.length == 0 || grants[0] != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requested = 0;
+            android.widget.Toast.makeText(this, "Enable notifications in Android app settings", 1).show();
+        } else if (service != null && requested > 0) {
+            service.choose(requested);
+            requested = 0;
+        }
     }
 
     private void message(String text) {
@@ -62,7 +126,7 @@ public final class MainActivity extends Activity {
     }
 
     private void openClient(int bound) {
-        String root = "http://127.0.0.1:" + bound + "/";
+        root = "http://127.0.0.1:" + bound + "/";
         WebView view = new WebView(this);
         browser = view;
         view.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -72,6 +136,7 @@ public final class MainActivity extends Activity {
             return insets;
         });
         WebSettings settings = view.getSettings();
+        settings.setUserAgentString(settings.getUserAgentString() + " EncollabAndroid/1");
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setAllowFileAccess(false);
@@ -84,6 +149,11 @@ public final class MainActivity extends Activity {
                     && uri.getPort() == bound && uri.getUserInfo() == null;
             }
             @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                if (req.isForMainFrame() && local(req.getUrl())
+                        && "/android-notifications".equals(req.getUrl().getPath())) {
+                    notificationSettings();
+                    return true;
+                }
                 return !local(req.getUrl());
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
@@ -114,10 +184,10 @@ public final class MainActivity extends Activity {
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(view, false);
-        cookies.setCookie(root, "encollab_android=" + SECRET + "; Path=/; HttpOnly; SameSite=Lax",
+        cookies.setCookie(root, "encollab_android=" + ClientService.SECRET + "; Path=/; HttpOnly; SameSite=Lax",
             ok -> {
                 if (browser != view) return;
-                if (ok) view.loadUrl(root);
+                if (ok) view.loadUrl(root + target);
                 else message("Could not establish a private local session.");
             });
     }

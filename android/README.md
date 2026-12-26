@@ -38,6 +38,14 @@ Back up the keystore and password securely. Android updates require the same sig
 2. Send chat messages in both directions. Select an image with the system picker and preview it. Rotate and confirm the client reconnects. Force-stop and reopen to verify keystore persistence, then test lock/unlock.
 3. Run `cargo test -p encollab-client android_tests` on the host to check that setup and fallback routes reject missing or incorrect credentials and unexpected hosts.
 
+## Android alerts
+
+In the web UI settings, open **OS Notifications → Android notifications and background connection**. The default is Off. Choose While open for native alerts while the Activity is visible, or Keep connected in background for a user-initiated foreground service. Grant notification permission on Android 13+. The persistent notification's Stop action returns to While open. Locking stops the background connection and clears notifications. Unlocking restores the selected mode.
+
+Alerts show generic text for chat, reminders, inbox activity, security alerts and team removal. Tapping a chat alert opens its channel. The embedded client reconnects and resyncs on return and network changes. Offline sync does not recreate missed OS alerts. There is no push provider, boot receiver or wake lock. Doze, force-stop, process death or vendor battery controls can interrupt delivery. Reopen the app to resume. The specialUse foreground service needs review for Google Play distribution.
+
+Test with a second account on a device or emulator. Check that a focused channel stays quiet and a different channel produces a tappable alert. Switch apps in background mode, send another message, and tap the alert to return. Change networks and verify subsequent delivery. Check Stop, lock, permission denial and rotation for duplicate or lingering alerts.
+
 ## Scope
 
-Foreground prototype. The runtime lives until process exit, including while the Activity is hidden. Leaving the app does not lock it. Use the existing lock command. Android can suspend or kill the process. There is no background delivery guarantee, native notification service, biometric unlock, native download export, camera/mic permission handling or bundled Git executable. External navigation is blocked. WebView origin storage is port-specific and may reset on process restart. Uninstalling removes the local identity, so keep a recovery method.
+The runtime lives until process exit, including while the Activity is hidden. Leaving the app does not lock it. Use the existing lock command. Android can suspend or kill the process. There is no background delivery guarantee, biometric unlock, native download export, camera/mic permission handling or bundled Git executable. External navigation is blocked. WebView origin storage is port-specific and may reset on process restart. Uninstalling removes the local identity, so keep a recovery method.

@@ -61,7 +61,18 @@ impl RealtimeHandle {
 
         let join_handle = tokio::spawn(async move {
             let writer = tokio::spawn(async move {
-                while let Some(frame) = rx.recv().await {
+                loop {
+                    #[cfg(target_os = "android")]
+                    let frame = match tokio::time::timeout(std::time::Duration::from_secs(90), rx.recv()).await {
+                        Ok(frame) => frame,
+                        Err(_) => {
+                            if ws_tx.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                            continue;
+                        }
+                    };
+                    #[cfg(not(target_os = "android"))]
+                    let frame = rx.recv().await;
+                    let Some(frame) = frame else { break; };
                     debug!("sending frame to server");
                     if let Ok(bytes) = to_cbor(&frame) {
                         if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
@@ -71,7 +82,21 @@ impl RealtimeHandle {
                 }
             });
 
-            while let Some(Ok(msg)) = ws_rx.next().await {
+            // Closing the reader must also close its writer, even on task cancellation.
+            struct Writer(tokio::task::JoinHandle<()>);
+            impl Drop for Writer {
+                fn drop(&mut self) { self.0.abort(); }
+            }
+            let _writer = Writer(writer);
+            loop {
+                #[cfg(target_os = "android")]
+                let next = match tokio::time::timeout(std::time::Duration::from_secs(210), ws_rx.next()).await {
+                    Ok(next) => next,
+                    Err(_) => break,
+                };
+                #[cfg(not(target_os = "android"))]
+                let next = ws_rx.next().await;
+                let Some(Ok(msg)) = next else { break; };
                 let Message::Binary(data) = msg else {
                     continue;
                 };
@@ -286,7 +311,7 @@ impl RealtimeHandle {
                     RealtimeServerFrame::EphemeralPresence { .. } | RealtimeServerFrame::Pong => {}
                 }
             }
-            writer.abort();
+
         });
 
         Ok(Self {
@@ -358,6 +383,11 @@ impl RealtimeHandle {
 
     pub fn was_team_revoked(&self, team_id: &TeamId) -> bool {
         self.revoked_teams.lock().unwrap().contains(team_id)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn connected(&self) -> bool {
+        !self.tx.is_closed() && self.task.lock().unwrap().as_ref().is_some_and(|h| !h.is_finished())
     }
 
     pub fn close(&self) {

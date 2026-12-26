@@ -41,6 +41,17 @@ struct ManagedState {
 
 impl ManagedState {
     async fn activate(&self, engine: ClientEngine) {
+        let session_gen = self.session.fetch_add(1, Ordering::SeqCst) + 1;
+        #[cfg(target_os = "android")]
+        let mut changes = ANDROID_ACTIVE.subscribe();
+        #[cfg(target_os = "android")]
+        let engine = {
+            let mut engine = engine;
+            engine.android_session = Some((self.session.clone(), session_gen));
+            android_event("unlocked", "");
+            ANDROID_ACTIVE.send_modify(|_| {});
+            engine
+        };
         let rt_slot: Arc<RwLock<Option<RealtimeHandle>>> = Arc::new(RwLock::new(None));
         let router = build_web_ui_router_with_state(WebUiState {
             engine: engine.clone(),
@@ -49,48 +60,98 @@ impl ManagedState {
             require_auth: true,
         });
         *self.inner.write().unwrap() = Some((engine.clone(), router, rt_slot.clone()));
-        let session_gen = self.session.fetch_add(1, Ordering::SeqCst) + 1;
+        let self_session = self.session.clone();
+        #[cfg(target_os = "android")]
+        let (live, generation) = (rt_slot.clone(), self.session.clone());
         let session = self.session.clone();
         engine.spawn_reminder_loop(move || session.load(Ordering::SeqCst) == session_gen);
 
-        // Connect live PQ-hybrid mTLS WebSocket and perform initial background sync so unlock returns immediately!
-        tokio::spawn(async move {
-            let personal = SpaceId::Personal(engine.user_id());
-            let mut teams = engine.cached_my_teams().unwrap_or_default();
-            if let Ok(fresh) = engine.list_my_teams().await {
-                if fresh.len() != teams.len()
-                    || fresh
-                        .iter()
-                        .any(|m| !teams.iter().any(|c| c.team_id == m.team_id))
-                {
-                    engine.notify_ui("membership_changed", &engine.user_id().encode());
+        let connect = move || {
+            let engine = engine.clone();
+            let rt_slot = rt_slot.clone();
+            let session = self_session.clone();
+            async move {
+                let personal = SpaceId::Personal(engine.user_id());
+                let mut teams = engine.cached_my_teams().unwrap_or_default();
+                if let Ok(fresh) = engine.list_my_teams().await {
+                    if fresh.len() != teams.len()
+                        || fresh
+                            .iter()
+                            .any(|m| !teams.iter().any(|c| c.team_id == m.team_id))
+                    {
+                        engine.notify_ui("membership_changed", &engine.user_id().encode());
+                    }
+                    teams = fresh;
                 }
-                teams = fresh;
-            }
 
-            if let Ok(h) = RealtimeHandle::connect(engine.clone()).await {
-                h.subscribe_space(personal);
-                for m in &teams {
-                    h.watch_team(&engine, m.team_id).await;
+                let connection = tokio::time::timeout(std::time::Duration::from_secs(30),
+                    RealtimeHandle::connect(engine.clone())).await;
+                if let Ok(Ok(h)) = connection {
+                    let mut slot = rt_slot.write().unwrap();
+                    if session.load(Ordering::SeqCst) != session_gen {
+                        h.close();
+                        return;
+                    }
+                    *slot = Some(h.clone());
+                    drop(slot);
                 }
-                *rt_slot.write().unwrap() = Some(h);
-            }
-
-            if let Ok((applied, _)) = engine.sync_space(personal).await {
-                if applied > 0 {
-                    engine.notify_ui("event", &personal.as_str_id());
-                }
-            }
-            for m in teams {
-                let space = SpaceId::Team(m.team_id);
-                if let Ok((applied, _)) = engine.sync_space(space).await {
-                    let handle = rt_slot.read().unwrap().clone();
-                    if let Some(h) = handle {
+                let handle = rt_slot.read().unwrap().clone();
+                if let Some(h) = handle {
+                    h.subscribe_space(personal);
+                    for m in &teams {
                         h.watch_team(&engine, m.team_id).await;
                     }
+
+                }
+
+                if let Ok((applied, _)) = engine.sync_space(personal).await {
                     if applied > 0 {
-                        engine.notify_ui("membership_changed", &m.team_id.encode());
+                        engine.notify_ui("event", &personal.as_str_id());
                     }
+                }
+                for m in teams {
+                    let space = SpaceId::Team(m.team_id);
+                    if let Ok((applied, _)) = engine.sync_space(space).await {
+                        let handle = rt_slot.read().unwrap().clone();
+                        if let Some(h) = handle {
+                            h.watch_team(&engine, m.team_id).await;
+                        }
+                        if applied > 0 {
+                            engine.notify_ui("membership_changed", &m.team_id.encode());
+                        }
+                    }
+                }
+
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        tokio::spawn(connect());
+        #[cfg(target_os = "android")]
+        tokio::spawn(async move {
+            use std::time::Duration;
+            let mut retry = 2;
+            'reconnect: loop {
+                if let Some(h) = live.write().unwrap().take() { h.close(); }
+                if generation.load(Ordering::SeqCst) != session_gen { break; }
+                if !*changes.borrow_and_update() {
+                    if changes.changed().await.is_err() { break; }
+                    continue;
+                }
+                tokio::select! {
+                    _ = changes.changed() => continue,
+                    _ = connect() => {}
+                }
+                while live.read().unwrap().as_ref().is_some_and(RealtimeHandle::connected) {
+                    retry = 2;
+                    tokio::select! {
+                        _ = changes.changed() => continue 'reconnect,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                }
+                if changes.has_changed().unwrap_or(true) { continue; }
+                tokio::select! {
+                    _ = changes.changed() => retry = 2,
+                    _ = tokio::time::sleep(Duration::from_secs(retry)) => retry = (retry * 2).min(60),
                 }
             }
         });
@@ -380,6 +441,11 @@ async fn setup_paper_key_ack(State(st): State<ManagedState>) -> StatusCode {
 
 async fn setup_lock(State(st): State<ManagedState>) -> Response {
     st.session.fetch_add(1, Ordering::SeqCst);
+    #[cfg(target_os = "android")]
+    {
+        ANDROID_ACTIVE.send_modify(|_| {});
+        android_event("locked", "");
+    }
     let old = st.inner.write().unwrap().take();
     if let Some((_, _, rt_slot)) = old {
         if let Some(rt) = rt_slot.write().unwrap().take() {
@@ -655,4 +721,17 @@ mod android_tests {
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
+}
+
+#[cfg(target_os = "android")]
+pub static ANDROID_ACTIVE: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+
+#[cfg(target_os = "android")]
+pub static ANDROID_CALLBACK: std::sync::OnceLock<Box<dyn Fn(&str, &str) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_event(kind: &str, route: &str) {
+    if let Some(callback) = ANDROID_CALLBACK.get() { callback(kind, route); }
 }

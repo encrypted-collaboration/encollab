@@ -65,6 +65,15 @@ pub struct UiPushEvent {
 }
 
 impl UiPushEvent {
+    #[cfg(any(test, target_os = "android"))]
+    fn native_route(&self) -> Option<String> {
+        match self.kind.as_str() {
+            "chat_message" => self.chat_route(),
+            "alert" | "inbox" | "calendar_reminder" | "team_revoked" => Some(String::new()),
+            _ => None,
+        }
+    }
+
     fn chat_route(&self) -> Option<String> {
         if self.kind != "chat_message" || self.space_id.is_empty() {
             return None;
@@ -100,6 +109,8 @@ pub struct ClientEngine {
     file_chunk_cache: Arc<Mutex<FileChunkCache>>,
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
+    #[cfg(target_os = "android")]
+    pub(crate) android_session: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
     /// Notifications waiting for a WebSocket subscriber (maximum 5).
     ui_pending: Arc<Mutex<VecDeque<UiPushEvent>>>,
     /// Browser fallback configuration for notifications.
@@ -444,6 +455,8 @@ impl ClientEngine {
                 FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
             ))),
             ui_tx,
+            #[cfg(target_os = "android")]
+            android_session: None,
             ui_pending: Arc::new(Mutex::new(VecDeque::new())),
             ui_browser: Arc::new(Mutex::new(Some(url))),
             ui_browser_last_launch: Arc::new(Mutex::new(None)),
@@ -506,6 +519,15 @@ impl ClientEngine {
             payload,
         };
 
+        #[cfg(target_os = "android")]
+        if let Some((generation, current)) = &self.android_session {
+            if generation.load(Ordering::SeqCst) == *current {
+                if let Some(route) = event.native_route() {
+                    crate::managed_ui::android_event(&event.kind, &route);
+                }
+            }
+        }
+
         // Serialize notification delivery with subscription and queue flushing.
         {
             let mut pending = self.ui_pending.lock().unwrap();
@@ -523,6 +545,7 @@ impl ClientEngine {
         }
 
         // Launch the browser outside the queue lock.
+        #[cfg(not(target_os = "android"))]
         self.maybe_open_notification_browser(&event);
     }
 
@@ -4209,6 +4232,22 @@ struct PairingApprovalSecret {
 #[cfg(test)]
 mod tests {
     use super::{default_issue_prefix, UiPushEvent};
+
+    #[test]
+    fn native_alerts_ignore_sync_and_malformed_chat() {
+        let mut event = UiPushEvent { kind: String::new(), space_id: "team".into(), payload: None };
+        for kind in ["chat_message", "event", "membership_changed", "ephemeral", "webrtc_signal"] {
+            event.kind = kind.into();
+            assert!(event.native_route().is_none());
+        }
+        for kind in ["inbox", "alert", "calendar_reminder", "team_revoked"] {
+            event.kind = kind.into();
+            assert_eq!(event.native_route().as_deref(), Some(""));
+        }
+        event.kind = "chat_message".into();
+        event.payload = Some(r#"{"channel_id":"a/b","snippet":"private"}"#.into());
+        assert_eq!(event.native_route().as_deref(), Some("/#/team/chat/a%2Fb"));
+    }
 
     #[test]
     fn notification_route_uses_chat_space_and_channel() {
