@@ -3368,9 +3368,14 @@ impl ClientEngine {
         } else {
             let version = &version_id;
             let key = &fek;
-            stream::iter(bytes.chunks(FILE_CHUNK_SIZE).enumerate())
-                .map(|(idx, chunk)| {
-                    self.put_encrypted_file_chunk(space_id, version, key, idx, chunk)
+            // Stream owned indices, not borrowed slices. All chunk borrows then
+            // originate from the same outer bytes slice, which keeps the async
+            // handler future Send without a higher-ranked closure lifetime.
+            stream::iter(0..bytes.len().div_ceil(FILE_CHUNK_SIZE))
+                .map(|idx| {
+                    let start = idx * FILE_CHUNK_SIZE;
+                    let end = (start + FILE_CHUNK_SIZE).min(bytes.len());
+                    self.put_encrypted_file_chunk(space_id, version, key, idx, &bytes[start..end])
                 })
                 .buffered(FILE_CHUNKS_IN_FLIGHT)
                 .try_collect::<Vec<_>>()
