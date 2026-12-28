@@ -126,6 +126,7 @@ ROUTE_DOCS = {
     },
     "/api/spaces/{space_id}/git/{repo}/download": {"methods":["GET"],"group":"Git browse and pull requests","doc":"Download original bytes by commit ID (`ref`) and `path`."},
     "/api/direct": {"methods":["GET","POST"],"group":"Identity and devices","doc":"GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Storage charged to sender."},
+    "/api/devices/pair/qr": {"methods":["POST"],"group":"Identity and devices","doc":"POST `{op: create}` for a 180-second QR matrix. Poll with `{op: peek, token}`. Compare the SAS before submitting `{op: approve, token, request}`. Treat token and sealed approval as sensitive."},
     "/api/me": {
         "methods": ["GET"],
         "group": "Identity and devices",

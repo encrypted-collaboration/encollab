@@ -66,6 +66,7 @@ pub struct ServerStore {
     server_cert_pem: String,
     server_key_pem: String,
     server_leaf_cert_hash: [u8; 32],
+    pair_rooms: Mutex<HashMap<String, PairRoom>>,
     challenges: Mutex<HashMap<[u8; 32], PendingChallenge>>,
 }
 
@@ -114,6 +115,7 @@ impl ServerStore {
             server_cert_pem,
             server_key_pem,
             server_leaf_cert_hash,
+            pair_rooms: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
         }))
     }
@@ -1926,5 +1928,51 @@ fn str_to_team_role(s: &str) -> TeamRole {
         "admin" => TeamRole::Admin,
         "write" => TeamRole::Write,
         _ => TeamRole::ViewOnly,
+    }
+}
+
+// A QR capability is short-lived and single use. No private key material
+// passes through the relay, only the public request and sealed response.
+struct PairRoom {
+    owner: (UserId, DeviceId),
+    created: std::time::Instant,
+    request: Option<String>,
+    approval: Option<String>,
+}
+
+impl ServerStore {
+    pub fn pairing_relay(&self, who: Option<(UserId, DeviceId)>, op: &str, token: String, value: String) -> StoreResult<String> {
+        if op == "certificate" { return Ok(self.server_cert_pem.clone()); }
+        let invalid = || StoreError::BadRequest("QR pairing expired or invalid".into());
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
+        let mut rooms = self.pair_rooms.lock().unwrap();
+        rooms.retain(|_, r| r.created.elapsed().as_secs() < 180);
+        if op == "create" {
+            let owner = who.ok_or_else(invalid)?;
+            rooms.retain(|_, r| r.owner != owner);
+            if rooms.len() >= 256 || rooms.contains_key(&token) { return Err(invalid()); }
+            rooms.insert(token, PairRoom { owner, created: std::time::Instant::now(), request: None, approval: None });
+            return Ok(self.server_cert_pem.clone());
+        }
+        let room = rooms.get_mut(&token).ok_or_else(invalid)?;
+        match op {
+            "claim" if room.request.is_none() && !value.is_empty() && value.len() <= 65536 => {
+                room.request = Some(value);
+                Ok(String::new())
+            }
+            "peek" if who == Some(room.owner) && room.approval.is_none() => Ok(room.request.clone().unwrap_or_default()),
+            "approve" if who == Some(room.owner) && room.request.is_some() && room.approval.is_none() => {
+                room.approval = Some(value);
+                Ok(String::new())
+            }
+            "receive" => {
+                if let Some(bundle) = room.approval.take() {
+                    rooms.remove(&token);
+                    return Ok(bundle);
+                }
+                Ok(String::new())
+            }
+            _ => Err(invalid()),
+        }
     }
 }

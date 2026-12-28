@@ -67,6 +67,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/spaces/{space_id}/git/{repo}/download` |
 | `GET` | `/api/direct` |
 | `POST` | `/api/direct` |
+| `POST` | `/api/devices/pair/qr` |
 | `GET` | `/api/me` |
 | `GET` | `/api/devices` |
 | `POST` | `/api/devices/pair/approve` |
@@ -225,6 +226,10 @@ Download original bytes by commit ID (`ref`) and `path`.
 #### `GET`, `POST` `/api/direct`
 
 GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Storage charged to sender.
+
+#### `POST` `/api/devices/pair/qr`
+
+POST `{op: create}` for a 180-second QR matrix. Poll with `{op: peek, token}`. Compare the SAS before submitting `{op: approve, token, request}`. Treat token and sealed approval as sensitive.
 
 #### `GET` `/api/me`
 
@@ -589,6 +594,8 @@ into tool output.
 | `POST` | `/setup/lock` |
 | `POST` | `/setup/register` |
 | `POST` | `/setup/recover` |
+| `POST` | `/setup/pair/scan` |
+| `POST` | `/setup/pair/qr` |
 | `POST` | `/setup/pair/request` |
 | `POST` | `/setup/pair/complete` |
 | `POST` | `/setup/paper-key-ack` |

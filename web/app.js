@@ -1563,7 +1563,7 @@ async function render() {
   const el = document.getElementById('content');
   document.getElementById('headerTitle').textContent = `${state.tab.toUpperCase()} — ${spaceLabel(state.space)}`;
   try {
-    if (state.tab === 'chat') await renderChat(el);
+    if (state.tab === 'chat') { await renderChat(el); hydrateProfiles(el); }
     else if (state.tab === 'issues') await renderIssues(el);
     else if (state.tab === 'calendar') await renderCalendar(el);
     else if (state.tab === 'files') await renderFiles(el);
@@ -1619,7 +1619,7 @@ function renderChatMsgCard(m, opts) {
     <div class="row u-row-between">
       ${grouped ? `<span class="mono muted u-fs-11">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>` : `
         <div class="row u-62da0679">
-          <span class="msg-avatar" data-ui-bg="${spaceColor(m.author_id)}">${esc(initial)}</span>
+          <span class="msg-avatar" data-profile="${esc(m.author_id)}" data-ui-bg="${spaceColor(m.author_id)}">${esc(initial)}</span>
           <b class="u-accent u-fs-12-5">${esc(authorName)}</b>
           <span class="mono muted u-fs-11 no-thread-hover">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>
           ${q ? `<span class="tag u-pointer" data-chat-action="jump-chan" data-chan="${esc(m.channel_id)}" data-thread="${m.reply_to ? esc(rootId) : ''}">#${esc(m.channel_id)}</span>` : ''}
@@ -1715,6 +1715,7 @@ async function renderChat(el) {
           <b>Channels</b>
           <button class="sm" data-ui-click="[&quot;openCreateChannelModal&quot;]">+</button>
         </div>
+        <button class="nav-btn u-mb-4" data-ui-click="[&quot;openDirect&quot;]">✉ Direct messages</button>
         ${channels.map(c => `
           <button class="nav-btn ${c.channel_id === state.channel ? 'active' : ''} u-mb-4"
             title="${esc(c.topic || '')}"
@@ -4897,7 +4898,10 @@ async function renderSecurity(el) {
       </table>
     </div>
     <div class="card">
-      <h4>Approve New Device Pairing</h4>
+      <h4>Pair by QR code</h4>
+      <p>Choose Pair Device on your new device and select a picture of this code. It expires after three minutes.</p>
+      <button class="primary" data-ui-click="[&quot;generatePairQr&quot;]">Generate QR code</button>
+      <h4>Manual pairing</h4>
       <p class="muted u-mt-0">On your new device, choose <b>Pair Device</b> at setup, paste the Pairing Request below, confirm the 8-char SAS code matches, and send the sealed Approval Bundle back.</p>
       <textarea id="pairReqIn" rows="3" placeholder="Paste Pairing Request from new device..."></textarea>
       <button class="sm primary u-mt-8" data-ui-click="[&quot;approvePairing&quot;]">Verify &amp; Generate Sealed Approval</button>
@@ -5120,5 +5124,203 @@ async function adminDisableInvite(id) {
 async function adminSetRole(uid, new_role) { await api('/api/admin/role', { method: 'POST', body: JSON.stringify({ target_user_id: uid, new_role }) }); toast(`Updated role to ${new_role}`); render(); }
 async function adminDeleteUser(uid) { await api(`/api/admin/user/${encodeURIComponent(uid)}`, { method: 'DELETE' }); toast('User deleted'); render(); }
 async function adminDeleteTeam(tid) { await api(`/api/admin/team/${encodeURIComponent(tid)}`, { method: 'DELETE' }); toast('Team deleted'); await refreshSpaces(); render(); }
+
+
+
+const profileCache = new Map();
+const directUrl = uid => '/api/direct?peer=' + encodeURIComponent(uid);
+const directPost = data => api('/api/direct', { method:'POST', body:JSON.stringify(data) });
+const acceptedPeers = () => state.contacts.filter(c => c.accepted && c.user_id !== state.me.user_id).map(c => c.user_id);
+
+async function profileFor(uid) {
+  const old = profileCache.get(uid);
+  if (old && Date.now() - old.at < 60000) return old.value;
+  const value = api(directUrl(uid) + '&profile=true').then(rows => rows[0] || {name:'', text:''});
+  profileCache.set(uid, {at:Date.now(), value});
+  try { return await value; } catch (e) { profileCache.delete(uid); throw e; }
+}
+
+async function paintProfile(node, profile) {
+  node.title = profile.text;
+  if (!profile.name.startsWith('data:image/jpeg;base64,')) return;
+  const bytes = Uint8Array.from(atob(profile.name.split(',')[1]), c => c.charCodeAt(0));
+  const img = await createImageBitmap(new Blob([bytes], {type:'image/jpeg'}), {resizeWidth:96,resizeHeight:96});
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 96;
+  canvas.getContext('2d').drawImage(img,0,0,96,96);
+  img.close();
+  node.replaceChildren(canvas);
+}
+
+async function hydrateProfiles(el) {
+  const allowed = new Set([state.me.user_id, ...acceptedPeers()]);
+  const avatars = [...el.querySelectorAll('[data-profile]'), document.getElementById('myAvatar')];
+  for (const avatar of avatars) {
+    const uid = avatar.dataset.profile || state.me.user_id;
+    if (!allowed.has(uid) || !avatar.isConnected) continue;
+    try { await paintProfile(avatar, await profileFor(uid)); } catch { /* keep initials */ }
+  }
+}
+
+document.getElementById('editProfile').onclick = async () => {
+  try {
+    const self = state.me.user_id;
+    const current = await profileFor(self);
+    let name = current.name;
+    closeNav();
+    openModal(`<h3>Edit profile</h3><span id="previewFace" class="msg-avatar profile-preview">●</span>
+      <input id="photo" type="file" accept="image/jpeg,image/png,image/webp">
+      <button id="clearFace">Remove picture</button>
+      <p><label>Status <input id="statusText" maxlength="120" value="${esc(current.text)}" placeholder="Available, away, or a short note"></label></p>
+      <p class="muted">Encrypted for your devices and current accepted contacts. Save again to share with new contacts.</p>
+      <button class="primary" id="saveProfile">Save &amp; share</button> <button id="cancelProfile">Cancel</button>`);
+    const face = document.getElementById('previewFace');
+    document.getElementById('cancelProfile').onclick = closeModal;
+    document.getElementById('clearFace').onclick = () => { name = ''; face.textContent = '●'; };
+    const save = document.getElementById('saveProfile');
+    document.getElementById('photo').onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      save.disabled = true;
+      try {
+        const image = await createImageBitmap(file);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 96;
+        const s = Math.min(image.width,image.height);
+        canvas.getContext('2d').drawImage(image,(image.width-s)/2,(image.height-s)/2,s,s,0,0,96,96);
+        image.close();
+        name = canvas.toDataURL('image/jpeg',0.82);
+        face.replaceChildren(canvas);
+      } catch { toast('Could not open picture', true); } finally { save.disabled = false; }
+    };
+    save.onclick = async () => {
+      save.disabled = true;
+      const text = document.getElementById('statusText').value;
+      const failed = [];
+      for (const peer of [self,...acceptedPeers()]) {
+        try { await directPost({profile:true,peer,text,name}); }
+        catch { failed.push(resolveName(peer)); }
+      }
+      profileCache.delete(self);
+      document.getElementById('myAvatar').textContent = '●';
+      if (!failed.length) closeModal();
+      else toast('Unable to update ' + failed.join(', '),true);
+      save.disabled = false;
+      render();
+    };
+    await paintProfile(face,current);
+  } catch(e) { toast(e.message,true); }
+};
+
+function openDirect(peer = acceptedPeers()[0]) {
+  const contacts = acceptedPeers();
+  openModal(`<div class="row u-row-between"><h3>Direct messages</h3><button id="dmClose">Close</button></div>
+    ${!peer ? 'Accept a contact to start a conversation.' : `
+    <select aria-label="Contact" id="dmPeer">${contacts.map(id => `<option value="${esc(id)}" ${id===peer?'selected':''}>${esc(resolveName(id))}</option>`).join('')}</select>
+    <p class="row"><span class="msg-avatar" id="dmAvatar">●</span><span id="dmStatus" class="muted"></span></p>
+    <div class="dm-history" id="historyDM" role="log"></div>
+    <p class="muted" id="dmInfo">Loading…</p>
+    <textarea id="dmText" rows="2" placeholder="Encrypted message" maxlength="4000"></textarea>
+    <input type="file" id="dmFile"><p class="muted">Up to 8 MiB · Uses your personal storage</p>
+    <button class="primary" id="dmSend">Send</button>`}`);
+  document.getElementById('dmClose').onclick = closeModal;
+  if (!peer) return;
+  document.getElementById('dmPeer').onchange = e => openDirect(e.target.value);
+  const log = document.getElementById('historyDM'), info = document.getElementById('dmInfo');
+  const avatar = document.getElementById('dmAvatar'), status = document.getElementById('dmStatus');
+  profileFor(peer).then(p => { status.textContent = p.text; return paintProfile(avatar,p); }).catch(()=>{});
+  const active = () => log.isConnected && !document.getElementById('modalBackdrop').classList.contains('hidden');
+  let after = 0, pending = false, timer;
+  async function refresh() {
+    if (!active() || pending) return;
+    clearTimeout(timer);
+    pending = true;
+    let delay = 3000;
+    try {
+      const rows = await api(directUrl(peer) + '&after=' + after);
+      const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 40;
+      for (const m of rows) {
+        if (m.id <= after) continue;
+        log.insertAdjacentHTML('beforeend', `<article class="${m.sender===state.me.user_id?'mine':''}">
+          <b>${esc(resolveName(m.sender))}</b> <small>${esc(new Date(m.timestamp).toLocaleString())}</small>
+          <p>${esc(m.text)}</p>${m.name ? `<a download="${esc(m.name)}" href="${directUrl(peer)}&amp;attachment=${m.id}">↓ ${esc(m.name)}</a>` : ''}</article>`);
+        after = m.id;
+      }
+      if (atBottom) log.scrollTop = log.scrollHeight;
+      if (rows.length === 32) delay = 0;
+      info.textContent = after ? '' : 'Start a conversation independent of any team.';
+    } catch(e) { info.textContent = e.message; }
+    finally { pending = false; if (active()) timer = setTimeout(refresh,delay); }
+  }
+  refresh();
+  const send = document.getElementById('dmSend'), input = document.getElementById('dmText'), upload = document.getElementById('dmFile');
+  send.onclick = async () => {
+    const file = upload.files[0], text = input.value.trim();
+    if (!text && !file) return;
+    if (file && file.size > 8388608) return toast('File exceeds 8 MiB',true);
+    send.disabled = input.disabled = upload.disabled = true;
+    try {
+      const data = file ? await new Promise((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+      }) : null;
+      await directPost({peer, profile:false, name:file?.name || '', text, file:data});
+      input.value = upload.value = '';
+      refresh();
+    } catch(e) { toast(e.message,true); }
+    finally { send.disabled = input.disabled = upload.disabled = false; }
+  };
+}
+
+async function generatePairQr() {
+  const send = data => api('/api/devices/pair/qr',{method:'POST',body:JSON.stringify(data)});
+  openModal('<h3>Pair device</h3><div id="qrRoom">Creating code…</div><button data-ui-click="[&quot;closeModal&quot;]">Close</button>');
+  const room = document.getElementById('qrRoom');
+  const active = () => room.isConnected && !document.getElementById('modalBackdrop').classList.contains('hidden');
+  try {
+    const {token,size,cells} = await send({op:'create'});
+    if (!active()) return;
+    const canvas = document.createElement('canvas');
+    canvas.className = 'pair-qr';
+    canvas.width = canvas.height = (size+8)*6;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = '#000';
+    cells.forEach((black,i) => { if (black) ctx.fillRect((4+i%size)*6,(4+Math.floor(i/size))*6,6,6); });
+    room.textContent = 'On your new device, choose Pair Device → Join by QR image. Valid for 3 minutes.';
+    room.append(canvas);
+    const download = document.createElement('a');
+    download.href = canvas.toDataURL();
+    download.download = 'encollab-pair.png';
+    download.textContent = 'Save QR image';
+    room.append(download);
+    while (active()) {
+      await new Promise(r => setTimeout(r,2000));
+      if (!active()) return;
+      const {sas,request} = await send({op:'peek',token});
+      if (!request || !active()) continue;
+      room.innerHTML = `<h2 class="mono">${esc(sas)}</h2><p>Only approve if the same code appears on your new device. Approval grants access to your account.</p>
+        <button id="qrApprove" class="primary">Codes match · Approve device</button>`;
+      document.getElementById('qrApprove').onclick = async e => {
+        e.target.disabled = true;
+        try {
+          const result = await send({op:'approve',token,request});
+          if (result.manual) {
+            room.textContent = 'Device authorized, but delivery failed. Paste this sealed approval into the manual pairing field on the new device.';
+            const box = document.createElement('textarea');
+            box.readOnly = true;
+            box.value = result.manual;
+            room.append(box);
+          } else room.textContent = 'Approved. Finish setup on your new device.';
+          render();
+        } catch(err) { room.textContent = err.message; }
+      };
+      return;
+    }
+  } catch(e) { room.textContent = e.message; }
+}
 
 init();

@@ -136,6 +136,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/ws", get(api_local_ws))
         .route("/api/spaces/{space_id}/git/{repo}/download", get(api_git_download))
         .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
+        .route("/api/devices/pair/qr", post(pair_qr))
         .route("/api/me", get(api_me))
         .route("/api/devices", get(api_devices))
         .route("/api/devices/pair/approve", post(api_pair_approve))
@@ -2923,4 +2924,51 @@ async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
         return Err((StatusCode::BAD_REQUEST, "message or file too large".into()));
     }
     Ok(Json(st.engine.send_direct(peer, p.profile, p.text, p.name, data).await.map_err(internal_err)?))
+}
+
+#[derive(Deserialize)]
+struct QrAction {
+    op: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    request: String,
+}
+
+async fn pair_qr(State(st): State<WebUiState>, Json(q): Json<QrAction>)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use base64::Engine as _;
+    use rand_core::{OsRng, RngCore};
+    let transport = &st.engine.transport;
+    let route = "/v1/auth/qr";
+    if q.op == "create" {
+        let mut random = [0;32];
+        OsRng.fill_bytes(&mut random);
+        let token = hex::encode(random);
+        let pem: String = transport.post_cbor(route, &("create",&token,"")).await.map_err(internal_err)?;
+        let data = serde_json::json!({
+            "version":"encollab-1","token":token,"user_id":st.engine.user_id().encode(),
+            "server_url":st.engine.ks.read().unwrap().server_url.clone(),
+            "pin":blake3::hash(pem.as_bytes()).to_hex().to_string(),
+            "expires":chrono::Utc::now().timestamp()+180,
+        });
+        let code = qrcode::QrCode::new(data.to_string().as_bytes()).map_err(internal_err)?;
+        let cells: Vec<bool> = code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect();
+        return Ok(Json(serde_json::json!({"token":token,"size":code.width(),"cells":cells})));
+    }
+    let request: String = transport.post_cbor(route, &("peek",&q.token,"")).await.map_err(internal_err)?;
+    if q.op == "approve" {
+        if request.is_empty() || request != q.request {
+            return Err((StatusCode::BAD_REQUEST, "pairing request changed".into()));
+        }
+        let (_, bundle) = st.engine.approve_pairing_request(&request).await.map_err(internal_err)?;
+        let result: Result<String,_> = transport.post_cbor(route, &("approve",&q.token,&bundle)).await;
+        if result.is_err() {
+            return Ok(Json(serde_json::json!({"manual":bundle})));
+        }
+        return Ok(Json(serde_json::json!({"approved":true})));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&request).map_err(internal_err)?;
+    let sas = encollab_crypto::Hash32::hash_domain("encollab-v1-pair-sas", &bytes).to_hex()[..8].to_uppercase();
+    Ok(Json(serde_json::json!({"request":request,"sas":sas})))
 }

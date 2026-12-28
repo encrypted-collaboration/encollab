@@ -105,6 +105,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/ca.pem", get(get_ca_pem))
         // Unauthenticated PQ-hybrid TLS invite registration & paper-key recovery
         .route("/v1/auth/oprf_eval", post(auth_oprf_eval))
+        .route("/v1/auth/qr", post(pairing_relay))
         .route("/v1/auth/register", post(auth_register))
         .route("/v1/auth/sigchain/{user_id}", get(auth_sigchain_get))
         .route("/v1/auth/recover", post(auth_recover))
@@ -830,4 +831,14 @@ async fn direct_read(State(state): State<AppState>, Extension(peer): Extension<P
     -> Result<Response, ApiError> {
     let (uid, _, _) = require_auth(&state, &peer)?;
     cbor_resp(&state.store.direct_read(uid, decode_cbor(&body)?)?)
+}
+
+async fn pairing_relay(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
+    -> Result<Response, ApiError> {
+    let (op, token, value): (String,String,String) = decode_cbor(&body)?;
+    let owner = if matches!(op.as_str(), "create" | "peek" | "approve") {
+        let (uid,did,_) = require_auth(&state,&peer)?;
+        Some((uid,did))
+    } else { None };
+    cbor_resp(&state.store.pairing_relay(owner,&op,token,value)?)
 }

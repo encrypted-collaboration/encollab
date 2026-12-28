@@ -647,6 +647,8 @@ async fn managed_router(
         .route("/setup/lock", post(setup_lock))
         .route("/setup/register", post(setup_register))
         .route("/setup/recover", post(setup_recover))
+        .route("/setup/pair/scan", post(scan_pair_qr))
+        .route("/setup/pair/qr", post(join_qr))
         .route("/setup/pair/request", post(setup_pair_request))
         .route("/setup/pair/complete", post(setup_pair_complete))
         .route("/setup/paper-key-ack", post(setup_paper_key_ack))
@@ -735,4 +737,77 @@ pub static ANDROID_CALLBACK: std::sync::OnceLock<Box<dyn Fn(&str, &str) + Send +
 #[cfg(target_os = "android")]
 pub(crate) fn android_event(kind: &str, route: &str) {
     if let Some(callback) = ANDROID_CALLBACK.get() { callback(kind, route); }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct PairCode {
+    version: String,
+    user_id: String,
+    server_url: String,
+    token: String,
+    pin: String,
+    expires: i64,
+}
+
+impl PairCode {
+    fn validate(&self) -> anyhow::Result<UserId> {
+        let uri: axum::http::Uri = self.server_url.parse()?;
+        anyhow::ensure!(self.version == "encollab-1" && uri.scheme_str() == Some("https")
+            && uri.host().is_some() && uri.path() == "/" && uri.query().is_none()
+            && !self.server_url.contains('@') && self.token.len() == 64 && self.pin.len() == 64,
+            "Invalid pairing QR");
+        let now = chrono::Utc::now().timestamp();
+        anyhow::ensure!(self.expires > now && self.expires <= now + 210, "QR expired or clock incorrect");
+        Ok(UserId::decode(&self.user_id)?)
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanSize { width: usize, height: usize }
+
+async fn scan_pair_qr(axum::extract::Query(size): axum::extract::Query<ScanSize>, pixels: axum::body::Bytes)
+    -> Result<Json<PairCode>, (StatusCode,String)> {
+    let (w,h) = (size.width,size.height);
+    let bad = || (StatusCode::BAD_REQUEST, "Select a clear image of a valid pairing QR".to_string());
+    if !(32..=1280).contains(&w) || !(32..=1280).contains(&h) || w*h != pixels.len() { return Err(bad()); }
+    let code = tokio::task::spawn_blocking(move || {
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(w,h,|x,y| pixels[y*w+x]);
+        image.detect_grids().into_iter().find_map(|grid| {
+            let (_, raw) = grid.decode().ok()?;
+            serde_json::from_str::<PairCode>(&raw).ok()
+        })
+    }).await.map_err(|_| bad())?.ok_or_else(bad)?;
+    code.validate().map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))?;
+    Ok(Json(code))
+}
+
+#[derive(Deserialize)]
+struct JoinQr { code: PairCode, start: bool }
+
+async fn join_qr(State(st): State<ManagedState>, Json(input): Json<JoinQr>)
+    -> Result<Json<serde_json::Value>,(StatusCode,String)> {
+    join_qr_inner(st,input).await.map(Json).map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))
+}
+
+async fn join_qr_inner(st: ManagedState, input: JoinQr) -> anyhow::Result<serde_json::Value> {
+    use crate::transport::MtlsClient;
+    let code = input.code;
+    let uid = code.validate()?;
+    let route = "/v1/auth/qr";
+    // Never send the token over the unauthenticated bootstrap connection.
+    let bootstrap = match st.ca_cert_pem.as_deref().filter(|s| !s.is_empty()) {
+        Some(ca) => MtlsClient::new(&code.server_url, ca, None)?,
+        None => MtlsClient::new_bootstrap(&code.server_url)?.0,
+    };
+    let pem: String = bootstrap.post_cbor(route, &("certificate","","")).await?;
+    anyhow::ensure!(blake3::hash(pem.as_bytes()).to_hex().to_string() == code.pin, "QR server certificate mismatch");
+    let client = MtlsClient::new_pinned_leaf(&code.server_url,&pem,None)?;
+    if input.start {
+        let (request, sas) = ClientEngine::pairing_request_with_pin(&st.data_dir,&code.server_url,None,uid,Some(&pem)).await?;
+        let _: String = client.post_cbor(route, &("claim",&code.token,&request)).await?;
+        Ok(serde_json::json!({"request":request,"sas":sas}))
+    } else {
+        let approval: String = client.post_cbor(route, &("receive",&code.token,"")).await?;
+        Ok(serde_json::json!({"approval":approval}))
+    }
 }

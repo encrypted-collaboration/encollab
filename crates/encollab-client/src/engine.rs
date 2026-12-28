@@ -1041,15 +1041,23 @@ impl ClientEngine {
         ca_cert_pem: Option<&str>,
         user_id: UserId,
     ) -> anyhow::Result<(String, String)> {
+        Self::pairing_request_with_pin(data_dir,server_url,ca_cert_pem,user_id,None).await
+    }
+
+    pub(crate) async fn pairing_request_with_pin(
+        data_dir: &Path, server_url: &str, ca_cert_pem: Option<&str>, user_id: UserId, pin: Option<&str>,
+    ) -> anyhow::Result<(String,String)> {
         use base64::Engine as _;
         std::fs::create_dir_all(data_dir)?;
-        let (anon_client, cap_slot) = match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
+        let (anon_client, cap_slot) = if let Some(pem) = pin {
+            (MtlsClient::new_pinned_leaf(server_url,pem,None)?,None)
+        } else { match ca_cert_pem.filter(|s| !s.trim().is_empty()) {
             Some(pem) => (MtlsClient::new(server_url, pem, None)?, None),
             None => {
                 let (c, slot) = MtlsClient::new_bootstrap(server_url)?;
                 (c, Some(slot))
             }
-        };
+        }};
         let sig_resp: UserSigChainResponse = anon_client
             .get_cbor(&format!("/v1/auth/sigchain/{}", user_id.encode()))
             .await?;
@@ -1071,7 +1079,7 @@ impl ClientEngine {
                     })?;
                 Some(encollab_crypto::tls::cert_der_to_pem(&leaf_der))
             }
-            None => None,
+            None => pin.map(str::to_owned),
         };
         let tls_leaf_hash = pinned_leaf_pem
             .as_deref()
