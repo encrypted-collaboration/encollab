@@ -434,7 +434,7 @@ Body `{ invite, status, notify_source }`. `status` is `accepted`, `tentative`, o
 
 #### `GET`, `POST`, `PUT`, `DELETE` `/api/spaces/{space_id}/files`
 
-`GET` lists file entries.
+`GET` lists file entries. For edited live documents, `total_size` is the UTF-8 byte count of the latest locally merged text.
 
 `POST` and `PUT` upload a file as a raw request body. Required header `X-Encollab-Path` is the percent-encoded destination path. `Content-Type` is the file MIME type. Optional header `X-Encollab-Parent-Version` is the previous version id. The local client streams the body, encrypts 1 MiB chunks, and returns `{ version_id }`.
 
@@ -453,7 +453,7 @@ Body `{ path, content }`. `204`.
 
 #### `GET` `/api/spaces/{space_id}/file_download`
 
-Query `path`. Returns file bytes as an attachment with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.
+Query `path`. Returns the latest locally merged UTF-8 content for edited live documents, otherwise the uploaded bytes, as an attachment with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.
 
 #### `GET` `/api/spaces/{space_id}/file_raw`
 

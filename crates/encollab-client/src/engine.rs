@@ -3591,9 +3591,9 @@ impl ClientEngine {
         space_id: SpaceId,
         virtual_path: &str,
     ) -> anyhow::Result<(String, Vec<u8>)> {
-        let rec = self
+        let (rec, live_text) = self
             .db
-            .get_file_record(&space_id, virtual_path)?
+            .file_for_download(&space_id, virtual_path)?
             .ok_or_else(|| anyhow::anyhow!("file not found: {virtual_path}"))?;
         let space_key = self.get_space_key_for_epoch(space_id, rec.epoch).await?;
         let file_wrap_key = space_key.derive_subkey("encollab-v1-file-wrap");
@@ -3624,6 +3624,11 @@ impl ClientEngine {
             .map_err(|_| anyhow::anyhow!("invalid FEK length"))?;
         let fek = SymKey::from_bytes(fek_arr);
 
+        // Keep manifest access/key checks, but never re-download the original
+        // chunks for a document whose signed edits have already been merged.
+        if let Some(text) = live_text {
+            return Ok((rec.mime_type, text.into_bytes()));
+        }
         let chunks = decode_chunks_json(&rec.chunks_json)?;
         // A signed manifest supplies lengths as well as hashes. Bound per-chunk
         // network reads and check the total before allocating the result buffer.
