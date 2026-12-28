@@ -14,6 +14,8 @@ public final class MainActivity extends Activity implements ServiceConnection {
     private static final int PICK = 42, NOTIFY = 43;
     private static final int SAVE = 44;
     private String download;
+    private static final int CAMERA = 45;
+    private PermissionRequest pendingCamera;
     private WebView browser;
     private ValueCallback<Uri[]> pending;
     private ClientService service;
@@ -115,6 +117,16 @@ public final class MainActivity extends Activity implements ServiceConnection {
 
     @Override public void onRequestPermissionsResult(int code, String[] names, int[] grants) {
         super.onRequestPermissionsResult(code, names, grants);
+        if (code == CAMERA) {
+            PermissionRequest req = pendingCamera;
+            pendingCamera = null;
+            if (req != null) {
+                if (grants.length > 0 && grants[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+                        && localVideo(req)) req.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                else req.deny();
+            }
+            return;
+        }
         if (code != NOTIFY) return;
         if (grants.length == 0 || grants[0] != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             requested = 0;
@@ -130,6 +142,12 @@ public final class MainActivity extends Activity implements ServiceConnection {
         status.setGravity(android.view.Gravity.CENTER);
         status.setText(text);
         setContentView(status);
+    }
+
+    private boolean localVideo(PermissionRequest req) {
+        String[] resources = req.getResources();
+        return browser != null && root != null && root.equals(req.getOrigin().toString().replaceAll("/+$", "") + "/")
+                && resources.length == 1 && PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resources[0]);
     }
 
     private void openClient(int bound) {
@@ -186,6 +204,19 @@ public final class MainActivity extends Activity implements ServiceConnection {
             } catch (ActivityNotFoundException e) { download = null; }
         });
         view.setWebChromeClient(new WebChromeClient() {
+            @Override public void onPermissionRequest(PermissionRequest req) {
+                if (view != browser || pendingCamera != null || !localVideo(req)) { req.deny(); return; }
+                if (checkSelfPermission(android.Manifest.permission.CAMERA)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    req.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+                } else {
+                    pendingCamera = req;
+                    requestPermissions(new String[]{android.Manifest.permission.CAMERA}, CAMERA);
+                }
+            }
+            @Override public void onPermissionRequestCanceled(PermissionRequest req) {
+                if (req == pendingCamera) pendingCamera = null;
+            }
             @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback,
                     FileChooserParams params) {
                 if (pending != null) return false;
@@ -278,6 +309,7 @@ public final class MainActivity extends Activity implements ServiceConnection {
     }
 
     @Override protected void onDestroy() {
+        if (pendingCamera != null) { pendingCamera.deny(); pendingCamera = null; }
         if (pending != null) pending.onReceiveValue(null);
         if (browser != null) {
             if (browser.getParent() instanceof android.view.ViewGroup parent) parent.removeView(browser);

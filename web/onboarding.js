@@ -5,6 +5,7 @@ function bindFormActions() {
   const area = document.getElementById('formArea');
   area.querySelector('#unlockBtn')?.addEventListener('click', doUnlock);
   area.querySelector('#regBtn')?.addEventListener('click', doRegister);
+  area.querySelector('#qrCamera')?.addEventListener('click', startQrCamera);
   area.querySelector('#qrImage')?.addEventListener('change', readPairQr);
   area.querySelector('#pairReqBtn')?.addEventListener('click', doPairRequest);
   area.querySelector('#pairDoneBtn')?.addEventListener('click', doPairComplete);
@@ -86,6 +87,7 @@ function setMode(m, btn) {
 }
 
 function renderMode() {
+  stopQrCamera();
   const area = document.getElementById('formArea');
   if (mode === 'register') {
     document.getElementById('subtitle').textContent = 'Register with an invite code.';
@@ -105,6 +107,8 @@ function renderMode() {
     area.innerHTML = `
       <label>Local keystore passphrase (optional · leave blank only on a trusted device)</label>
       <input id="pairPass" type="password" autocomplete="new-password">
+      <button id="qrCamera">Scan QR with camera</button>
+      <video id="qrVideo" width="300" muted playsinline hidden></video>
       <label>Join by QR image · from Devices &amp; Security</label>
       <input type="file" id="qrImage" accept="image/*">
       <div id="qrJoin"></div>
@@ -273,9 +277,66 @@ document.querySelectorAll('#tabBar .tab').forEach((btn) => {
 });
 loadState();
 
-async function readPairQr(e) {
+let qrSession = null;
+function stopQrCamera() {
+  if (!qrSession) return;
+  const {video,button} = qrSession;
+  qrSession = null;
+  video.srcObject?.getTracks().forEach(t => t.stop());
+  video.srcObject = null;
+  video.hidden = true;
+  button.textContent = 'Scan QR with camera';
+}
+window.addEventListener('pagehide',stopQrCamera);
+document.addEventListener('visibilitychange',()=>{ if (document.hidden) stopQrCamera(); });
+
+async function startQrCamera() {
+  if (qrSession) return stopQrCamera();
+  const video = document.getElementById('qrVideo'), button = document.getElementById('qrCamera');
+  const join = document.getElementById('qrJoin');
+  const session = qrSession = {video,button};
+  button.textContent = 'Stop camera';
+  join.textContent = 'Point the camera at the pairing code.';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('Camera requires HTTPS or localhost.');
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}, width:{ideal:1280}},audio:false});
+    if (qrSession !== session) { stream.getTracks().forEach(t => t.stop()); return; }
+    video.srcObject = stream;
+    video.hidden = false;
+    await video.play();
+    while (session === qrSession) {
+      const response = await scanQrFrame(video,video.videoWidth,video.videoHeight);
+      if (session !== qrSession) return;
+      if (response.ok) {
+        stopQrCamera();
+        return readPairQr({target:document.getElementById('qrImage')},response);
+      }
+      join.textContent = await response.text();
+      await new Promise(r=>setTimeout(r,450));
+    }
+  } catch(e) {
+    if (session === qrSession) {
+      stopQrCamera();
+      join.textContent = e.message + ' You can also select a QR image.';
+    }
+  }
+}
+
+function scanQrFrame(image,width,height) {
+  const canvas = document.createElement('canvas');
+  const ratio = Math.min(1,1280/Math.max(width,height));
+  const w = canvas.width = Math.round(width*ratio), h = canvas.height = Math.round(height*ratio);
+  const ctx = canvas.getContext('2d');
+  ctx.drawImage(image,0,0,w,h);
+  const rgba = ctx.getImageData(0,0,w,h).data, gray = new Uint8Array(w*h);
+  for (let i=0;i<gray.length;i++) gray[i]=(rgba[i*4]+2*rgba[i*4+1]+rgba[i*4+2])/4;
+  return fetch('/setup/pair/scan?width='+w+'&height='+h,{method:'POST',body:gray});
+}
+
+async function readPairQr(e, response = null) {
+  stopQrCamera();
   const picker = e.target, file = picker.files[0];
-  if (!file) return;
+  if (!file && !response) return;
   const join = document.getElementById('qrJoin');
   const manual = document.getElementById('pairReqBtn');
   const server = document.getElementById('srv'), uid = document.getElementById('uid');
@@ -287,16 +348,13 @@ async function readPairQr(e) {
   picker.disabled = true;
   join.textContent = 'Reading code…';
   try {
-    const image = await createImageBitmap(file);
-    const canvas = document.createElement('canvas');
-    const ratio = Math.min(1,1280/Math.max(image.width,image.height));
-    const w = canvas.width = Math.round(image.width*ratio), h = canvas.height = Math.round(image.height*ratio);
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(image,0,0,w,h);
-    image.close();
-    const rgba = ctx.getImageData(0,0,w,h).data, gray = new Uint8Array(w*h);
-    for (let i=0;i<gray.length;i++) gray[i]=(rgba[i*4]+2*rgba[i*4+1]+rgba[i*4+2])/4;
-    const code = await json('/setup/pair/scan?width='+w+'&height='+h,{body:gray});
+    if (!response) {
+      const image = await createImageBitmap(file);
+      try { response = await scanQrFrame(image,image.width,image.height); }
+      finally { image.close(); }
+    }
+    if (!response.ok) throw new Error(await response.text());
+    const code = await response.json();
     if (!join.isConnected) return;
     server.value = code.server_url;
     uid.value = code.user_id;
@@ -306,6 +364,7 @@ async function readPairQr(e) {
     join.append(button);
     const relay = start => json('/setup/pair/qr',{headers:{'Content-Type':'application/json'},body:JSON.stringify({code,start})});
     button.onclick = async () => {
+      document.getElementById('qrCamera').disabled = true;
       server.value = code.server_url;
       uid.value = code.user_id;
       manual.disabled = server.disabled = uid.disabled = picker.disabled = true;
@@ -331,6 +390,7 @@ async function readPairQr(e) {
       } catch(err) {
         join.textContent = err.message;
         document.getElementById('pairStep2').style.display = 'block';
+        document.getElementById('qrCamera').disabled = false;
         manual.disabled = server.disabled = uid.disabled = picker.disabled = false;
         document.getElementById('pairPass').readOnly = false;
       }
