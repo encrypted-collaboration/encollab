@@ -3939,3 +3939,69 @@ async fn test_repo_create_replay_concurrency_and_counter_recovery() -> anyhow::R
     running.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn accepted_contacts_follow_pairing_and_personal_replay() -> anyhow::Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    use encollab_client::web_ui::build_web_ui_router;
+
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let store = ServerStore::open(&root.join("server"), &["localhost".into()])?;
+    let ca = store.ca_cert_pem().to_string();
+    let (_, invite) = store.admin_create_invite(ServerRole::Ordinary, 2, None)?;
+    let running = spawn_server("127.0.0.1:0".parse()?, store.clone()).await?;
+    let server = format!("https://localhost:{}", running.local_addr.port());
+    let local = "http://127.0.0.1:8080/";
+    let (alice, _) = ClientEngine::register_with_invite(&root.join("alice"), &server,
+        &ca, &invite, "AliceContactSentinel", "pass", local.into()).await?;
+    let (bob, _) = ClientEngine::register_with_invite(&root.join("bob"), &server,
+        &ca, &invite, "BobContactSentinel", "pass", local.into()).await?;
+    let earlier = bob.provision_new_device(&root.join("earlier"), "pass", local.into()).await?;
+    alice.send_contact_request(bob.user_id(), "private note", false, None).await?;
+    bob.pull_inbox().await?;
+    assert!(!bob.db.get_contact(&alice.user_id())?.unwrap().accepted);
+
+    let accept = Request::post("/api/contacts/accept").header("content-type","application/json")
+        .body(Body::from(format!(r#"{{"target_user_id":"{}","display_name":"AliceContactSentinel"}}"#,
+            alice.user_id().encode())))?;
+    assert!(build_web_ui_router(bob.clone()).oneshot(accept).await?.status().is_success());
+    alice.pull_inbox().await?;
+    assert!(alice.db.get_contact(&bob.user_id())?.unwrap().accepted);
+
+    // Also cover contacts saved before the upgrade and an unaccepted request.
+    let legacy = encollab_crypto::UserId([4;32]);
+    let pending = encollab_crypto::UserId([5;32]);
+    bob.db.upsert_contact(&legacy, "LegacyContactSentinel", true, "Accepted")?;
+    bob.db.upsert_contact(&pending, "Pending", false, "request")?;
+    let new_dir = root.join("new");
+    let (request, _) = ClientEngine::create_pairing_request(&new_dir, &server, &ca, bob.user_id()).await?;
+    let (_, approval) = bob.approve_pairing_request(&request).await?;
+    let linked = ClientEngine::complete_pairing_request(&new_dir, &server, &ca, &approval,
+        "pass", local.into())?;
+    // The new device can send a DM before its first background sync.
+    assert_eq!(linked.db.get_contact(&legacy)?.unwrap().display_name, "LegacyContactSentinel");
+    assert!(linked.db.get_contact(&pending)?.is_none());
+    let dm = Request::post("/api/direct").header("content-type","application/json")
+        .body(Body::from(format!(r#"{{"peer":"{}","profile":false,"text":"hello","name":""}}"#,
+            alice.user_id().encode())))?;
+    assert!(build_web_ui_router(linked.clone()).oneshot(dm).await?.status().is_success());
+
+    let space = SpaceId::Personal(bob.user_id());
+    bob.sync_accepted_contacts().await?;
+    let (_, head, _) = store.fetch_events(&bob.user_id(), &space, 0, 100)?;
+    for device in [&earlier, &linked] {
+        assert_eq!(device.sync_space(space).await?.1, 0);
+        device.sync_accepted_contacts().await?;
+        let contact = device.db.get_contact(&alice.user_id())?.unwrap();
+        assert!(contact.accepted);
+        assert_eq!(contact.display_name, "AliceContactSentinel");
+        assert!(device.db.get_contact(&legacy)?.unwrap().accepted);
+        assert!(device.db.get_contact(&pending)?.is_none());
+        assert_eq!(device.db.list_contacts()?.len(), 3);
+    }
+    assert_eq!(store.fetch_events(&bob.user_id(), &space, 0, 100)?.1, head);
+    assert_no_plaintext_on_server(&root.join("server"), &["AliceContactSentinel","LegacyContactSentinel"]);
+    Ok(())
+}

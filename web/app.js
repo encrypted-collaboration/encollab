@@ -1004,6 +1004,14 @@ function connectLocalWs() {
         await handleInboundWebRtcSignal(msg.space_id, JSON.parse(msg.payload));
         return;
       }
+      if (msg.kind === 'contacts_changed') {
+        state.contacts = await api('/api/contacts');
+        updateContactsNavBadge();
+        memberLists.clear();
+        refreshDirectList();
+        if (state.tab === 'contacts') await render();
+        return;
+      }
       if (msg.kind === 'direct_resync') {
         profileCache.clear();
         hydrateProfiles(document);

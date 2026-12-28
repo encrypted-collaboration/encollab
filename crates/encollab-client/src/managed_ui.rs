@@ -105,7 +105,12 @@ impl ManagedState {
                     }
                 }
 
-                if let Ok((applied, _)) = engine.sync_space(personal).await {
+                if let Ok((applied, rejected)) = engine.sync_space(personal).await {
+                    if rejected == 0 {
+                        if let Err(e) = engine.sync_accepted_contacts().await {
+                            tracing::warn!("Could not publish accepted contacts: {e}");
+                        }
+                    }
                     if applied > 0 {
                         engine.notify_ui("event", &personal.as_str_id());
                     }

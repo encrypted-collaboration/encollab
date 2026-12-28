@@ -1110,6 +1110,7 @@ async fn api_accept_contact_request(
         .db
         .upsert_contact(&uid, &body.display_name, true, "Accepted")
         .map_err(internal_err)?;
+    st.engine.sync_accepted_contacts().await.map_err(internal_err)?;
     st.engine
         .send_contact_request(uid, "Accepted your contact request", true, None)
         .await
