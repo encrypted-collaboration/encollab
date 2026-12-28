@@ -1977,6 +1977,22 @@ impl ClientEngine {
         // Hold through append and local application so two sends cannot sign
         // different events with the same next_author_seq.
         let _writer = self.event_writer(space_id).await;
+        self.reconcile_pending(space_id).await?;
+        self.publish_locked(space_id, payload).await
+    }
+
+    async fn reconcile_pending(&self, space_id: SpaceId) -> anyhow::Result<()> {
+        // A cancelled request, crash or lost response may have committed remotely.
+        // Reconcile before allocating another device counter.
+        if self.db.pending_append(&space_id)? {
+            let cursor = self.db.get_sync_cursor(&space_id)?;
+            let (_, rejected) = self.replay_locked(space_id, cursor, None).await?;
+            anyhow::ensure!(rejected == 0, "could not reconcile previous append");
+        }
+        Ok(())
+    }
+
+    async fn publish_locked(&self, space_id: SpaceId, payload: EventPayload) -> anyhow::Result<u64> {
         if let SpaceId::Team(tid) = space_id {
             self.refresh_team(&tid).await?;
         }
@@ -1996,6 +2012,7 @@ impl ClientEngine {
             author_seq,
             &payload,
         )?;
+        self.db.mark_append_pending(&space_id)?;
         let resp: AppendEventsResponse = self
             .transport
             .post_cbor(
@@ -2006,7 +2023,11 @@ impl ClientEngine {
                 },
             )
             .await?;
-        let seq = resp.assigned_seqs.first().copied().unwrap_or(0);
+        let [seq] = resp.assigned_seqs.as_slice() else {
+            anyhow::bail!("expected one assigned event sequence");
+        };
+        let seq = *seq;
+        anyhow::ensure!(seq > 0, "invalid assigned event sequence");
         // Apply locally right away so UI reflects immediately
         self.db.apply_event(
             &space_id,
@@ -2016,9 +2037,10 @@ impl ClientEngine {
             &self.user_id(),
             &ev.event_hash,
             &payload,
+            &self.device_id().encode(),
+            author_seq,
+            true,
         )?;
-        self.db
-            .set_author_seq(&space_id, &self.device_id().encode(), author_seq)?;
         self.notify_ui("event", &space_id.as_str_id());
         Ok(seq)
     }
@@ -2196,6 +2218,9 @@ impl ClientEngine {
                 match self.apply_verified_locked(&ev).await {
                     Ok((true, _)) => applied += 1,
                     Ok((false, _)) => {}
+                    // Storage failures are retryable. Never skip an event whose
+                    // local transaction rolled back, or label it an invalid signature.
+                    Err(e) if e.is::<rusqlite::Error>() => return Err(e),
                     Err(e) => {
                         rejected += 1;
                         self.db.record_security_alert(
@@ -2362,30 +2387,6 @@ impl ClientEngine {
             }
         }
 
-        if ev.header.author_seq > 0 {
-            let last = self.db.get_author_seq(&space_id, &author_did.encode())?;
-            if ev.header.author_seq <= last {
-                anyhow::bail!(
-                    "author counter regression for device {} user {} ({} <= {})",
-                    author_did,
-                    author_uid,
-                    ev.header.author_seq,
-                    last
-                );
-            }
-            if last > 0 && ev.header.author_seq > last + 1 {
-                let _ = self.db.record_security_alert(
-                    &space_id.as_str_id(),
-                    &format!(
-                        "author counter gap for device {}: expected {}, got {}",
-                        author_did,
-                        last + 1,
-                        ev.header.author_seq
-                    ),
-                );
-            }
-        }
-
         // 3. Verify PQ-hybrid signature + AAD + decrypt payload
         let epoch_key = self
             .get_space_key_for_epoch(space_id, ev.header.epoch)
@@ -2410,11 +2411,10 @@ impl ClientEngine {
             &author_uid,
             &ev.event_hash,
             &payload,
+            &author_did.encode(),
+            ev.header.author_seq,
+            false,
         )?;
-        if applied && ev.header.author_seq > 0 {
-            self.db
-                .set_author_seq(&space_id, &author_did.encode(), ev.header.author_seq)?;
-        }
         Ok((applied, Some(payload)))
     }
 
@@ -3767,9 +3767,17 @@ impl ClientEngine {
         repo_name: &str,
         description: &str,
     ) -> anyhow::Result<String> {
+        let space = SpaceId::Team(team_id);
+        let _writer = self.event_writer(space).await;
+        self.reconcile_pending(space).await?;
+        let repo_name = repo_name.trim().trim_end_matches(".git");
+        anyhow::ensure!(!repo_name.is_empty(), "empty repository name");
+        if let Some(repo) = self.db.list_git_repos(&space)?.into_iter().find(|r| r.repo_name == repo_name) {
+            return Ok(repo.repo_id);
+        }
         let repo_id = uuid::Uuid::new_v4().to_string();
-        self.publish_event(
-            SpaceId::Team(team_id),
+        self.publish_locked(
+            space,
             EventPayload::GitRepoCreate {
                 repo_id: repo_id.clone(),
                 repo_name: repo_name.to_string(),
@@ -3926,10 +3934,11 @@ impl ClientEngine {
             Hash32(*blake3::keyed_hash(git_name_key.as_bytes(), ref_name.as_bytes()).as_bytes());
 
         // Preserve prior packs for this ref so clones receive full object history
-        let mut pack_blobs = self
-            .fetch_decrypted_git_refs(team_id)
-            .await?
-            .into_iter()
+        let refs = self.fetch_decrypted_git_refs(team_id).await?;
+        let floor = refs.iter()
+            .filter(|(head, _)| head.author_device_id == self.device_id())
+            .map(|(head, _)| head.author_seq).max().unwrap_or(0);
+        let mut pack_blobs = refs.into_iter()
             .find(|(_, st)| st.repo_name == repo_name && st.ref_name == ref_name)
             .map(|(_, st)| st.pack_blobs)
             .unwrap_or_default();
@@ -3951,7 +3960,9 @@ impl ClientEngine {
         let encrypted_ref_state = aead_encrypt(&git_wrap_key, ref_aad.as_bytes(), &ref_pt)?;
 
         let team_link_seq = self.current_team_link_seq(SpaceId::Team(team_id));
-        let author_seq = self.next_author_seq(SpaceId::Team(team_id))?;
+        let author_seq = self.db.reserve_git_counter(
+            &SpaceId::Team(team_id), &self.device_id().encode(), floor,
+        )?;
         let state_cbor = to_cbor(&encrypted_ref_state)?;
         let sig_input = git_ref_sig_input(
             &team_id,
