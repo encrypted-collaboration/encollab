@@ -111,6 +111,7 @@ pub struct ClientEngine {
     user_cache: Arc<RwLock<HashMap<UserId, VerifiedUserState>>>,
     /// Cached verified Team SigChains & recovered PTK rings
     team_cache: Arc<RwLock<HashMap<TeamId, (VerifiedTeamState, BTreeMap<u32, SymKey>)>>>,
+    team_refresh: Arc<Mutex<HashMap<TeamId, Arc<tokio::sync::Mutex<()>>>>>,
     /// RAM-only ring buffer for NEVER-STORED ephemeral chat messages
     ephemeral_buf: Arc<Mutex<HashMap<(TeamId, String), VecDeque<EphemeralMessageView>>>>,
     /// Persistent content-addressed ciphertext cache shared by engine clones.
@@ -456,6 +457,7 @@ impl ClientEngine {
             db,
             hlc_last: Arc::new(Mutex::new(None)),
             user_cache: Arc::new(RwLock::new(HashMap::new())),
+            team_refresh: Arc::new(Mutex::new(HashMap::new())),
             team_cache: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
             file_chunk_cache: Arc::new(Mutex::new(FileChunkCache::open(
@@ -1619,7 +1621,20 @@ impl ClientEngine {
         Ok(team_id)
     }
 
+    fn team_refresh_lock(&self, team_id: TeamId) -> Arc<tokio::sync::Mutex<()>> {
+        self.team_refresh.lock().unwrap().entry(team_id).or_default().clone()
+    }
+
     pub async fn refresh_team(
+        &self,
+        team_id: &TeamId,
+    ) -> anyhow::Result<(VerifiedTeamState, BTreeMap<u32, SymKey>)> {
+        let lock = self.team_refresh_lock(*team_id);
+        let _guard = lock.lock().await;
+        self.refresh_team_locked(team_id).await
+    }
+
+    async fn refresh_team_locked(
         &self,
         team_id: &TeamId,
     ) -> anyhow::Result<(VerifiedTeamState, BTreeMap<u32, SymKey>)> {
@@ -4014,11 +4029,29 @@ impl ClientEngine {
         &self,
         team_id: TeamId,
     ) -> anyhow::Result<Vec<(SignedGitRefHead, GitRefPlaintextState)>> {
-        self.refresh_team(&team_id).await?;
-        let heads: Vec<SignedGitRefHead> = self
-            .transport
-            .get_cbor(&format!("/v1/git/{}/refs", team_id.encode()))
-            .await?;
+        // A live membership notification can race the HTTP reply. Only reuse
+        // independently verified state matching the exact head read with the refs.
+        let url = format!("/v1/git/{}/refs", team_id.encode());
+        let lock = self.team_refresh_lock(team_id);
+        let mut attempts = 0;
+        let (heads, verified, ring) = loop {
+            let reply: encollab_proto::GitRefsResponse = self.transport.get_cbor(&url).await?;
+            let _guard = lock.lock().await;
+            let cached = self.team_cache.read().unwrap().get(&team_id).cloned();
+            let (team, ring) = match cached {
+                Some(pair) if pair.0.head_seq >= reply.team_seq => pair,
+                _ => self.refresh_team_locked(&team_id).await?,
+            };
+            if team.head_seq > reply.team_seq && attempts == 0 {
+                attempts += 1;
+                continue;
+            }
+            anyhow::ensure!(team.head_seq == reply.team_seq && team.head_hash.to_hex() == reply.team_hash,
+                "Git refs do not match the verified team head");
+            anyhow::ensure!(reply.refs.iter().all(|h| h.team_id == team_id && h.team_link_seq <= team.head_seq),
+                "Git ref belongs to another team or requires a newer team chain");
+            break (reply.refs, team, ring);
+        };
 
         let mut out = Vec::new();
         for h in heads {
@@ -4038,13 +4071,7 @@ impl ClientEngine {
                 .get(&h.author_user_id)
                 .and_then(|u| u.device_sign_key(&h.author_device_id))
                 .cloned();
-            let can_write = self
-                .team_cache
-                .read()
-                .unwrap()
-                .get(&team_id)
-                .map(|(st, _)| st.authorize_write_at(&h.author_user_id, h.epoch, h.team_link_seq))
-                .unwrap_or(false);
+            let can_write = verified.authorize_write_at(&h.author_user_id, h.epoch, h.team_link_seq);
             let Some(pk) = author_pk else { continue };
             if !can_write {
                 continue;
@@ -4065,9 +4092,8 @@ impl ClientEngine {
                 continue;
             }
 
-            let ptk = self
-                .get_space_key_for_epoch(SpaceId::Team(team_id), h.epoch)
-                .await?;
+            let ptk = ring.get(&h.epoch)
+                .ok_or_else(|| anyhow::anyhow!("missing PTK for epoch {}", h.epoch))?;
             let git_wrap_key = ptk.derive_subkey("encollab-v1-git-wrap");
             let ref_aad = format!("git-ref:{}:{}:{}", team_id, h.epoch, h.version);
             let pt = aead_decrypt(&git_wrap_key, ref_aad.as_bytes(), &h.encrypted_ref_state)?;

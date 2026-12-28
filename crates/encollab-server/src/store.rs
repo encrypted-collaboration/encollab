@@ -1259,9 +1259,14 @@ impl ServerStore {
         &self,
         caller: &UserId,
         team_id: &TeamId,
-    ) -> StoreResult<Vec<SignedGitRefHead>> {
+    ) -> StoreResult<encollab_proto::GitRefsResponse> {
         let conn = self.conn.lock().unwrap();
         check_space_access_locked(&conn, caller, &SpaceId::Team(*team_id), false)?;
+        let (team_seq, team_hash): (u64, String) = conn.query_row(
+            "SELECT sigchain_head_seq, sigchain_head_hash FROM teams WHERE team_id = ?1 AND deleted = 0",
+            params![team_id.encode()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
         let mut stmt = conn.prepare("SELECT raw_head FROM git_refs WHERE team_id = ?1")?;
         let raws: Vec<Vec<u8>> = stmt
             .query_map(params![team_id.encode()], |r| r.get(0))?
@@ -1270,7 +1275,7 @@ impl ServerStore {
         for raw in raws {
             out.push(from_cbor(&raw)?);
         }
-        Ok(out)
+        Ok(encollab_proto::GitRefsResponse { team_seq, team_hash, refs: out })
     }
 
     // ========================================================================

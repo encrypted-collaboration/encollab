@@ -515,6 +515,10 @@ pub async fn browse_branches(
     repo_name: &str,
 ) -> anyhow::Result<Vec<GitBranchInfo>> {
     let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
+    local_branches(&repo_dir).await
+}
+
+async fn local_branches(repo_dir: &Path) -> anyhow::Result<Vec<GitBranchInfo>> {
     let head_ref = Command::new("git")
         .arg("--git-dir")
         .arg(&repo_dir)
@@ -810,6 +814,10 @@ pub async fn browse_tree(
 ) -> anyhow::Result<Vec<GitTreeEntry>> {
     let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
     let resolved = resolve_git_ref(&repo_dir, git_ref).await;
+    local_tree(&repo_dir, resolved, subpath).await
+}
+
+async fn local_tree(repo_dir: &Path, resolved: String, subpath: Option<&str>) -> anyhow::Result<Vec<GitTreeEntry>> {
     let tree_spec = match subpath
         .map(|s| s.trim_matches('/'))
         .filter(|s| !s.is_empty())
@@ -855,6 +863,10 @@ pub async fn browse_blob(
 ) -> anyhow::Result<String> {
     let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
     let resolved = resolve_git_ref(&repo_dir, git_ref).await;
+    local_blob(&repo_dir, resolved, path).await
+}
+
+async fn local_blob(repo_dir: &Path, resolved: String, path: &str) -> anyhow::Result<String> {
     let clean_path = path.trim_start_matches('/');
     let spec = format!("{resolved}:{clean_path}");
     let out = Command::new("git")
@@ -952,4 +964,41 @@ pub async fn find_prs_for_commit(
         }
     }
     Ok(matched)
+}
+
+#[derive(Serialize)]
+pub struct GitBrowsePage {
+    branches: Vec<GitBranchInfo>,
+    tree: Vec<GitTreeEntry>,
+    blob: Option<String>,
+    readme: Option<String>,
+}
+
+/// Refresh refs once per navigation. Use a commit ID for all reads so a
+/// concurrent branch movement cannot mix the listing and README.
+pub async fn browse_page(
+    engine: &ClientEngine, team_id: TeamId, repo: &str, branch: Option<&str>,
+    folder: Option<&str>, path: Option<&str>,
+) -> anyhow::Result<GitBrowsePage> {
+    let (dir, _) = hydrate_local_git_cache(engine, team_id, repo).await?;
+    let branches = local_branches(&dir).await?;
+    let oid = branches.iter().find(|b| Some(b.name.as_str()) == branch)
+        .or_else(|| branches.iter().find(|b| b.is_head))
+        .or_else(|| branches.first())
+        .map(|b| b.oid.clone()).unwrap_or_else(|| "HEAD".into());
+    let mut page = GitBrowsePage { branches, tree: Vec::new(), blob: None, readme: None };
+    if let Some(file) = path {
+        page.blob = Some(local_blob(&dir, oid, file).await?);
+    } else {
+        page.tree = local_tree(&dir, oid.clone(), folder).await?;
+        if folder.unwrap_or_default().is_empty() {
+            for name in ["README.md", "README.txt"] {
+                if let Some(item) = page.tree.iter().find(|e| e.kind == "blob" && e.name.eq_ignore_ascii_case(name)) {
+                    page.readme = local_blob(&dir, oid, &item.name).await.ok();
+                    break;
+                }
+            }
+        }
+    }
+    Ok(page)
 }
