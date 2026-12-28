@@ -1299,6 +1299,53 @@ impl ServerStore {
     // Sealed Inbox (Contact Requests / Direct Calendar Invites)
     // ========================================================================
 
+    pub fn direct_send(&self, uid: UserId, did: DeviceId, msg: encollab_proto::DirectRecord,
+        attachment: Option<encollab_crypto::EncryptedEnvelope>) -> StoreResult<u64> {
+        let raw = to_cbor(&msg)?;
+        if msg.sender != uid || msg.device != did || raw.len() > 128 * 1024 ||
+            (msg.profile && attachment.is_some()) {
+            return Err(StoreError::BadRequest("invalid direct message".into()));
+        }
+        let data = match attachment { Some(file) => to_cbor(&file)?, None => Vec::new() };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sender = uid.encode();
+        let recipient = msg.recipient.encode();
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE user_id=? AND deleted=0)",
+            [&recipient], |r| r.get::<_,bool>(0))? {
+            return Err(StoreError::NotFound("unknown recipient".into()));
+        }
+        let mut delta = (raw.len() + data.len()) as i64;
+        if msg.profile {
+            delta -= tx.query_row("SELECT length(record) FROM direct WHERE sender=? AND recipient=? AND profile=1",
+                params![sender, recipient], |r| r.get::<_,i64>(0)).optional()?.unwrap_or(0);
+            tx.execute("DELETE FROM direct WHERE sender=? AND recipient=? AND profile=1", params![sender, recipient])?;
+        }
+        tx.execute("INSERT INTO direct(sender,recipient,profile,record,attachment) VALUES(?,?,?,?,?)",
+            params![sender, recipient, msg.profile, raw, data])?;
+        let id = tx.last_insert_rowid();
+        add_space_bytes_locked(&tx, &SpaceId::Personal(uid), delta)?;
+        tx.commit()?;
+        Ok(id as u64)
+    }
+
+    pub fn direct_read(&self, uid: UserId, q: encollab_proto::DirectQuery)
+        -> StoreResult<Vec<(u64, encollab_proto::DirectRecord, Option<encollab_crypto::EncryptedEnvelope>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id,record,CASE WHEN ?5 IS NOT NULL THEN attachment END
+            FROM direct WHERE profile=?3 AND id>?4 AND (?5 IS NULL OR id=?5)
+              AND ((sender=?2 AND recipient=?1) OR (?3=0 AND sender=?1 AND recipient=?2))
+            ORDER BY id LIMIT 32")?;
+        let mut rows = stmt.query(params![uid.encode(), q.peer.encode(), q.profile, q.after, q.attachment])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let file: Option<Vec<u8>> = row.get(2)?;
+            messages.push((row.get(0)?, from_cbor(&row.get::<_,Vec<u8>>(1)?)?,
+                file.filter(|b| !b.is_empty()).map(|b| from_cbor(&b)).transpose()?));
+        }
+        Ok(messages)
+    }
+
     pub fn inbox_send(&self, recipient: &UserId, sealed: &SealedBox) -> StoreResult<u64> {
         let conn = self.conn.lock().unwrap();
         let exists: Option<i64> = conn
@@ -1632,7 +1679,14 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at_ms INTEGER NOT NULL,
             PRIMARY KEY (team_id, repo_id_hash, ref_name_hash)
         );
-        CREATE TABLE IF NOT EXISTS inbox (
+        CREATE TABLE IF NOT EXISTS direct (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL, recipient TEXT NOT NULL, profile INTEGER NOT NULL,
+    record BLOB NOT NULL, attachment BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS direct_pair ON direct(sender, recipient, profile, id);
+
+CREATE TABLE IF NOT EXISTS inbox (
             msg_id INTEGER PRIMARY KEY AUTOINCREMENT,
             recipient_user_id TEXT NOT NULL,
             raw_sealed BLOB NOT NULL,

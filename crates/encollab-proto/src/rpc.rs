@@ -368,3 +368,22 @@ pub struct DeviceProvisionBundle {
     pub new_device: DevicePublicBundle,
     pub sas_code: String,
 }
+
+/// Separate from space events. Only the two participants have a sealed copy.
+#[derive(Serialize, Deserialize)]
+pub struct DirectRecord {
+    pub sender: UserId,
+    pub device: DeviceId,
+    pub recipient: UserId,
+    pub profile: bool,
+    pub outgoing: SealedBox,
+    pub incoming: SealedBox,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DirectQuery {
+    pub peer: UserId,
+    pub profile: bool,
+    pub after: u64,
+    pub attachment: Option<u64>,
+}

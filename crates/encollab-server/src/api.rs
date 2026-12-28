@@ -143,6 +143,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/git/cas_ref", post(git_cas_ref))
         .route("/v1/git/{team_id}/refs", get(git_list_refs))
         // Sealed Inbox (Contact Requests / Direct Calendar Invites)
+        .route("/v1/direct/send", post(direct_send).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
+        .route("/v1/direct/read", post(direct_read))
         .route("/v1/inbox/send", post(inbox_send))
         .route("/v1/inbox/pull", get(inbox_pull))
         .route("/v1/inbox/ack/{msg_id}", post(inbox_ack))
@@ -815,4 +817,17 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
 
     state.hub.unregister(conn_id);
     send_task.abort();
+}
+
+async fn direct_send(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
+    -> Result<Response, ApiError> {
+    let (uid, did, _) = require_auth(&state, &peer)?;
+    let (record, attachment) = decode_cbor(&body)?;
+    cbor_resp(&state.store.direct_send(uid, did, record, attachment)?)
+}
+
+async fn direct_read(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
+    -> Result<Response, ApiError> {
+    let (uid, _, _) = require_auth(&state, &peer)?;
+    cbor_resp(&state.store.direct_read(uid, decode_cbor(&body)?)?)
 }

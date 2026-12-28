@@ -1418,6 +1418,17 @@ function loadIssuePrefs() {
 function bindChrome() {
   document.getElementById('navClose')?.addEventListener('click', closeNav);
   document.getElementById('syncBtn')?.addEventListener('click', syncNow);
+  const collapse = document.getElementById('collapseNav');
+  function setCollapsed(hidden) {
+    document.body.classList.toggle('nav-collapsed', hidden);
+    collapse.textContent = hidden ? '>' : '<';
+    collapse.setAttribute('aria-expanded', String(!hidden));
+  }
+  setCollapsed(localStorage.getItem('navCollapsed') === '1');
+  collapse.onclick = () => {
+    setCollapsed(!document.body.classList.contains('nav-collapsed'));
+    localStorage.setItem('navCollapsed', document.body.classList.contains('nav-collapsed') ? '1' : '0');
+  };
   document.getElementById('navToggle')?.addEventListener('click', toggleNav);
   document.getElementById('chatNotifBtn')?.addEventListener('click', toggleChatNotifPopover);
   document.getElementById('lockBtn')?.addEventListener('click', lockKeystore);
@@ -4392,6 +4403,7 @@ async function renderGit(el) {
             <div class="row">
               <button class="sm" data-ui-click="[&quot;uiClearBlob&quot;]">← Back to ${esc(treePath || 'root')}</button>
               <span class="mono"><b>${esc(state.activeBlobPath)}</b></span>
+              <a download="${esc(state.activeBlobPath.split('/').pop())}" href="/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(state.activeRepo)}/download?ref=${encodeURIComponent(page.oid)}&amp;path=${encodeURIComponent(state.activeBlobPath)}">Download</a>
             </div>
             ${isMd ? `<button class="sm" data-ui-click="[&quot;uiToggleBlobRaw&quot;]">${state.gitBlobRaw ? 'Rendered Markdown' : 'View Raw'}</button>` : ''}
           </div>

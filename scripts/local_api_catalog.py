@@ -124,6 +124,8 @@ ROUTE_DOCS = {
         "group": "Realtime",
         "doc": "WebSocket upgrade. See [`/api/ws`](#apiws).",
     },
+    "/api/spaces/{space_id}/git/{repo}/download": {"methods":["GET"],"group":"Git browse and pull requests","doc":"Download original bytes by commit ID (`ref`) and `path`."},
+    "/api/direct": {"methods":["GET","POST"],"group":"Identity and devices","doc":"GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Storage charged to sender."},
     "/api/me": {
         "methods": ["GET"],
         "group": "Identity and devices",

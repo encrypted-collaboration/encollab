@@ -867,18 +867,28 @@ pub async fn browse_blob(
 }
 
 async fn local_blob(repo_dir: &Path, resolved: String, path: &str) -> anyhow::Result<String> {
+    Ok(String::from_utf8_lossy(&blob_bytes(repo_dir, resolved, path).await?).into_owned())
+}
+
+pub async fn download_blob(engine: &ClientEngine, team: TeamId, repo: &str, oid: String, path: &str) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()), "expected full commit ID");
+    let (dir, _) = hydrate_local_git_cache(engine, team, repo).await?;
+    blob_bytes(&dir, oid, path).await
+}
+
+async fn blob_bytes(repo_dir: &Path, resolved: String, path: &str) -> anyhow::Result<Vec<u8>> {
     let clean_path = path.trim_start_matches('/');
     let spec = format!("{resolved}:{clean_path}");
     let out = Command::new("git")
         .arg("--git-dir")
         .arg(&repo_dir)
-        .args(["show", &spec])
+        .args(["cat-file", "blob", "--", &spec])
         .output()
         .await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
 }
 
 pub async fn browse_diff(
@@ -968,6 +978,7 @@ pub async fn find_prs_for_commit(
 
 #[derive(Serialize)]
 pub struct GitBrowsePage {
+    oid: String,
     branches: Vec<GitBranchInfo>,
     tree: Vec<GitTreeEntry>,
     blob: Option<String>,
@@ -986,7 +997,7 @@ pub async fn browse_page(
         .or_else(|| branches.iter().find(|b| b.is_head))
         .or_else(|| branches.first())
         .map(|b| b.oid.clone()).unwrap_or_else(|| "HEAD".into());
-    let mut page = GitBrowsePage { branches, tree: Vec::new(), blob: None, readme: None };
+    let mut page = GitBrowsePage { oid: oid.clone(), branches, tree: Vec::new(), blob: None, readme: None };
     if let Some(file) = path {
         page.blob = Some(local_blob(&dir, oid, file).await?);
     } else {

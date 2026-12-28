@@ -964,3 +964,6 @@ a.ref-pill {
 .u-f5605611 { width:95px }
 .u-f5d531cb { font-size:11.5px;margin:4px 0 2px }
 .u-fda853c7 { font-size:12px;max-height:220px;overflow:auto }
+
+@media (min-width:801px) { body.nav-collapsed aside { display:none } }
+@media (max-width:800px) { #collapseNav { display:none } }

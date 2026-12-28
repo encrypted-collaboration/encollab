@@ -64,6 +64,9 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | Method | Path |
 |---|---|
 | `GET` | `/api/ws` |
+| `GET` | `/api/spaces/{space_id}/git/{repo}/download` |
+| `GET` | `/api/direct` |
+| `POST` | `/api/direct` |
 | `GET` | `/api/me` |
 | `GET` | `/api/devices` |
 | `POST` | `/api/devices/pair/approve` |
@@ -211,7 +214,17 @@ Browse decrypted trees, blobs, diffs, and pull requests through the `/api/spaces
 
 WebSocket upgrade. See [`/api/ws`](#apiws).
 
+### Git browse and pull requests
+
+#### `GET` `/api/spaces/{space_id}/git/{repo}/download`
+
+Download original bytes by commit ID (`ref`) and `path`.
+
 ### Identity and devices
+
+#### `GET`, `POST` `/api/direct`
+
+GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Storage charged to sender.
 
 #### `GET` `/api/me`
 

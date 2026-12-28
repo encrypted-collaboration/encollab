@@ -4356,3 +4356,71 @@ mod tests {
         assert_eq!(default_issue_prefix("!!!", ""), "TEAM");
     }
 }
+
+const DIRECT_DOMAIN: &str = "encollab-v1-direct";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct DirectBody {
+    pub text: String,
+    pub name: String, // filename, or a resized JPEG for a profile
+    pub timestamp: i64,
+    key: Option<[u8; 32]>,
+}
+
+impl ClientEngine {
+    pub async fn send_direct(&self, peer: UserId, profile: bool, text: String, name: String, file: Option<Vec<u8>>) -> anyhow::Result<u64> {
+        let me = self.user_id();
+        let device = self.device_id();
+        let mine = self.fetch_and_verify_user(&me).await?;
+        let other = self.fetch_and_verify_user(&peer).await?;
+        let key = file.as_ref().map(|_| SymKey::random());
+        let attachment = match (key.as_ref(), file) {
+            (Some(k), Some(data)) => Some(aead_encrypt(k, DIRECT_DOMAIN.as_bytes(), &data)?),
+            _ => None,
+        };
+        let body = DirectBody { text, name, timestamp: Utc::now().timestamp_millis(), key: key.map(|k| *k.as_bytes()) };
+        let aad = to_cbor(&(DIRECT_DOMAIN, me, device, peer, profile))?;
+        let signature = self.device.sign.sign(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?)?;
+        let raw = to_cbor(&(body, signature))?;
+        let msg = encollab_proto::DirectRecord {
+            sender: me, device, recipient: peer, profile,
+            outgoing: seal_box(mine.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing sender key"))?, &aad, &raw)?,
+            incoming: seal_box(other.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing recipient key"))?, &aad, &raw)?,
+        };
+        Ok(self.transport.post_cbor("/v1/direct/send", &(msg, attachment)).await?)
+    }
+
+    pub async fn read_direct(&self, q: encollab_proto::DirectQuery)
+        -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
+        let rows: Vec<(u64, encollab_proto::DirectRecord, Option<EncryptedEnvelope>)> =
+            self.transport.post_cbor("/v1/direct/read", &q).await?;
+        let me = self.user_id();
+        let mut authors = HashMap::new();
+        let mut messages = Vec::new();
+        let puks = self.ks.read().unwrap().puks.clone();
+        for (id, m, file) in rows {
+            anyhow::ensure!(m.profile == q.profile && id > q.after && q.attachment.is_none_or(|a| a == id), "unexpected record");
+            let sealed = if m.sender == q.peer && m.recipient == me {
+                &m.incoming
+            } else {
+                anyhow::ensure!(!q.profile && m.sender == me && m.recipient == q.peer, "wrong participants");
+                &m.outgoing
+            };
+            let aad = to_cbor(&(DIRECT_DOMAIN, m.sender, m.device, m.recipient, m.profile))?;
+            let raw = puks.values().rev().find_map(|puk| open_box(&puk.kem_keypair().ok()?, &aad, sealed).ok())
+                .ok_or_else(|| anyhow::anyhow!("cannot open direct message"))?;
+            let (body, sig): (DirectBody, HybridSignature) = from_cbor(&raw)?;
+            if !authors.contains_key(&m.sender) {
+                authors.insert(m.sender, self.fetch_and_verify_user(&m.sender).await?);
+            }
+            let pk = authors[&m.sender].device_sign_key(&m.device).ok_or_else(|| anyhow::anyhow!("unknown sender device"))?;
+            pk.verify(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?, &sig)?;
+            let bytes = match (body.key, file) {
+                (Some(key), Some(data)) => Some(aead_decrypt(&SymKey::from_bytes(key), DIRECT_DOMAIN.as_bytes(), &data)?),
+                _ => None,
+            };
+            messages.push((id, m.sender, body, bytes));
+        }
+        Ok(messages)
+    }
+}
