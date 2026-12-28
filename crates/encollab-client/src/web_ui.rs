@@ -364,8 +364,6 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
 }
 
 pub async fn csp_middleware(req: Request, next: Next) -> Response {
-    debug!("{} started", req.uri());
-    let now = Instant::now();
     let mut resp = next.run(req).await;
     if !resp.headers().contains_key(header::CONTENT_SECURITY_POLICY) {
         resp.headers_mut().insert(
@@ -373,15 +371,12 @@ pub async fn csp_middleware(req: Request, next: Next) -> Response {
             HeaderValue::from_static(STRICT_CSP),
         );
     }
-    trace!(
-        "{} completed in {} ms",
-        resp.status(),
-        now.elapsed().as_millis()
-    );
     resp
 }
 
 async fn local_auth_middleware(State(st): State<WebUiState>, req: Request, next: Next) -> Response {
+    debug!("{} started", req.uri());
+    let now = Instant::now();
     if !st.require_auth {
         return next.run(req).await;
     }
@@ -440,7 +435,13 @@ async fn local_auth_middleware(State(st): State<WebUiState>, req: Request, next:
         }
         return resp;
     }
-    next.run(req).await
+    let resp = next.run(req).await;
+    trace!(
+        "{} completed in {} ms",
+        resp.status(),
+        now.elapsed().as_millis()
+    );
+    resp
 }
 
 pub async fn serve_web_ui(engine: ClientEngine, bind_addr: SocketAddr) -> anyhow::Result<()> {

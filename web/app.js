@@ -364,6 +364,7 @@ function toast(msg, isErr = false) {
 }
 
 const OS_NOTIF_KEY = 'encollab.osNotifications';
+const PII_DISMISS_KEY = 'encollab.gitPii';
 
 function osNotificationsEnabled() {
   return localStorage.getItem(OS_NOTIF_KEY) !== '0';
@@ -1431,11 +1432,7 @@ function bindChrome() {
 async function init() {
   bindChrome();
   state.me = await api('/api/me');
-  if (state.me.version) {
-    const ver = `v${state.me.version}`;
-    const footer = document.getElementById('appVersion');
-    if (footer) footer.textContent = ver;
-  }
+  const title = state.me.server_role === 'ordinary' ? "You are an ordinary user on this server; you cannot create teams" : "You have elevated rights on this server and can create teams";
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
     `<button class="sm u-mt-6" title="Copy UserID" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(state.me.user_id)}&quot;,&quot;Copied UserID&quot;]">Copy ID</button>`;
@@ -1613,16 +1610,16 @@ function renderChatMsgCard(m, opts) {
         <div class="row u-62da0679">
           <span class="msg-avatar" data-ui-bg="${spaceColor(m.author_id)}">${esc(initial)}</span>
           <b class="u-accent u-fs-12-5">${esc(authorName)}</b>
-          <span class="mono muted u-fs-11">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>
+          <span class="mono muted u-fs-11 no-thread-hover">${new Date(m.timestamp_ms).toLocaleTimeString()}</span>
           ${q ? `<span class="tag u-pointer" data-chat-action="jump-chan" data-chan="${esc(m.channel_id)}" data-thread="${m.reply_to ? esc(rootId) : ''}">#${esc(m.channel_id)}</span>` : ''}
           ${m.edited ? '<span class="muted u-fs-11">(edited)</span>' : ''}
           ${m.pinned ? '<span class="pill warn">📌 Pinned</span>' : ''}
         </div>`}
       <div class="msg-actions">
-        ${QUICK_EMOJIS.map(em => `<button type="button" class="sm u-0e0653f0" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(em)}" data-added="true">${em}</button>`).join('')}
-        <button type="button" class="sm u-pad-sm" title="Any emoji reaction" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">😊+</button>
+        ${QUICK_EMOJIS.map(em => `<button type="button" class="sm u-0e0653f0 no-thread" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(em)}" data-added="true">${em}</button>`).join('')}
+        <button type="button" class="sm u-pad-sm" title="Any emoji reaction" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">😊<span class="no-thread">+</span></button>
         ${!isInThreadPanel ? `<button type="button" class="sm u-pad-sm" data-chat-action="open-thread" data-msg="${esc(rootId)}">💬 Reply</button>` : ''}
-        <button type="button" class="sm u-pad-sm" data-chat-action="pin" data-msg="${esc(m.message_id)}" data-pinned="${!m.pinned}">${m.pinned ? 'Unpin' : 'Pin'}</button>
+        <button type="button" class="sm u-pad-sm no-thread" data-chat-action="pin" data-msg="${esc(m.message_id)}" data-pinned="${!m.pinned}">${m.pinned ? 'Unpin' : 'Pin'}</button>
         ${isMine ? `<button type="button" class="sm u-pad-sm" data-chat-action="edit" data-msg="${esc(m.message_id)}">Edit</button>` : ''}
         ${isMine ? `<button type="button" class="sm danger u-pad-sm" data-chat-action="del" data-msg="${esc(m.message_id)}" data-chan="${esc(m.channel_id)}">Del</button>` : ''}
       </div>
@@ -4458,12 +4455,12 @@ async function renderGit(el) {
     <div class="pii-banner">
       <b>Privacy Warning (Git PII):</b> Git embeds <code>user.name</code> and <code>user.email</code> in every commit object. Set pseudonymous repo-local config before committing:<br/>
       <code class="mono">git config user.name "anon" &amp;&amp; git config user.email "${esc(state.me.user_id.slice(0, 14))}@encollab.invalid"</code>
-      <div class="u-mt-6"><a href="/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a></div>
+      <div class="u-mt-6"><a href="/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a> <button class="sm" data-ui-click="[&quot;gitPrivacyDismiss&quot;]">Dismiss</button></div>
     </div>
     <div class="card row"><button class="primary" data-ui-click="[&quot;openCreateRepoModal&quot;]">+ Create Encrypted Git Repo</button></div>
     ${repos.map(r => `
       <div class="card row u-row-between">
-        <div>
+        <div data-ui-click="[&quot;uiOpenRepo&quot;,&quot;${esc(r.repo_name)}&quot;]">
           <b>${esc(r.repo_name)}</b>${r.description ? ` — <span class="muted">${esc(r.description)}</span>` : ''}
         </div>
         <div class="row">
@@ -4472,6 +4469,12 @@ async function renderGit(el) {
         </div>
       </div>`).join('') || '<div class="card muted">No repositories yet.</div>'}`;
 }
+
+function gitPrivacyDismiss() {
+  localStorage.setItem(PII_DISMISS_KEY,'1');
+  document.styleSheets[0].addRule('.pii-banner','display: none;');
+}
+if(localStorage.getItem(PII_DISMISS_KEY) === '1') gitPrivacyDismiss();
 
 function openCreateBranchModal() {
   const branches = window._activeRepoBranches || [];

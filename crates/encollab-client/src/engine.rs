@@ -2321,8 +2321,9 @@ impl ClientEngine {
             let last = self.db.get_author_seq(&space_id, &author_did.encode())?;
             if ev.header.author_seq <= last {
                 anyhow::bail!(
-                    "author counter regression for device {} ({} <= {})",
+                    "author counter regression for device {} user {} ({} <= {})",
                     author_did,
+                    author_uid,
                     ev.header.author_seq,
                     last
                 );
