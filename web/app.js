@@ -5242,7 +5242,7 @@ function openDirect(peer = acceptedPeers()[0]) {
       for (const m of rows) {
         if (m.id <= after) continue;
         log.insertAdjacentHTML('beforeend', `<article class="${m.sender===state.me.user_id?'mine':''}">
-          <b>${esc(resolveName(m.sender))}</b> <small>${esc(new Date(m.timestamp).toLocaleString())}</small>
+          <b>${esc(resolveName(m.sender))}</b> <small>${m.timestamp ? esc(new Date(m.timestamp).toLocaleString()) : ''}</small>
           <p>${esc(m.text)}</p>${m.name ? `<a download="${esc(m.name)}" href="${directUrl(peer)}&amp;attachment=${m.id}">↓ ${esc(m.name)}</a>` : ''}</article>`);
         after = m.id;
       }

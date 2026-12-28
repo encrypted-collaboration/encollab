@@ -4415,14 +4415,25 @@ impl ClientEngine {
                 &m.outgoing
             };
             let aad = to_cbor(&(DIRECT_DOMAIN, m.sender, m.device, m.recipient, m.profile))?;
-            let raw = puks.values().rev().find_map(|puk| open_box(&puk.kem_keypair().ok()?, &aad, sealed).ok())
-                .ok_or_else(|| anyhow::anyhow!("cannot open direct message"))?;
-            let (body, sig): (DirectBody, HybridSignature) = from_cbor(&raw)?;
             if !authors.contains_key(&m.sender) {
                 authors.insert(m.sender, self.fetch_and_verify_user(&m.sender).await?);
             }
-            let pk = authors[&m.sender].device_sign_key(&m.device).ok_or_else(|| anyhow::anyhow!("unknown sender device"))?;
-            pk.verify(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?, &sig)?;
+            // An unreadable or revoked-device entry must not block later messages.
+            let verified = (|| -> anyhow::Result<DirectBody> {
+                let pk = authors[&m.sender].device_sign_key(&m.device)
+                    .ok_or_else(|| anyhow::anyhow!("unknown sender device"))?;
+                let raw = puks.values().rev().find_map(|puk| open_box(&puk.kem_keypair().ok()?, &aad, sealed).ok())
+                    .ok_or_else(|| anyhow::anyhow!("cannot open direct message"))?;
+                let (body, sig): (DirectBody, HybridSignature) = from_cbor(&raw)?;
+                pk.verify(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?, &sig)?;
+                Ok(body)
+            })();
+            let body = match verified {
+                Ok(body) => body,
+                Err(e) if q.profile || q.attachment.is_some() => return Err(e),
+                Err(_) => DirectBody { text: "[Message could not be verified]".into(),
+                    name: String::new(), timestamp: 0, key: None },
+            };
             let bytes = match (body.key, file) {
                 (Some(key), Some(data)) => Some(aead_decrypt(&SymKey::from_bytes(key), DIRECT_DOMAIN.as_bytes(), &data)?),
                 _ => None,

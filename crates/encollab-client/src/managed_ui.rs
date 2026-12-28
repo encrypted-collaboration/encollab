@@ -811,3 +811,25 @@ async fn join_qr_inner(st: ManagedState, input: JoinQr) -> anyhow::Result<serde_
         Ok(serde_json::json!({"approval":approval}))
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn pairing_image_roundtrip_and_expiry() {
+    let raw = serde_json::json!({
+        "version":"encollab-1", "user_id":UserId([7;32]).encode(),
+        "token":"a".repeat(64), "pin":"b".repeat(64), "server_url":"https://localhost:8443",
+        "expires":chrono::Utc::now().timestamp()+180,
+    });
+    let qr = qrcode::QrCode::new(raw.to_string()).unwrap();
+    let w = (qr.width()+8)*6;
+    let mut pixels = vec![255u8;w*w];
+    for y in 24..w-24 {
+        for x in 24..w-24 {
+            if qr[(x/6-4,y/6-4)] == qrcode::Color::Dark { pixels[y*w+x] = 0; }
+        }
+    }
+    let Json(mut code) = scan_pair_qr(axum::extract::Query(ScanSize {width:w,height:w}),pixels.into()).await.unwrap();
+    assert_eq!(code.user_id,UserId([7;32]).encode());
+    code.expires = chrono::Utc::now().timestamp()-1;
+    assert!(code.validate().is_err());
+}

@@ -12,6 +12,8 @@ import android.app.*;
 
 public final class MainActivity extends Activity implements ServiceConnection {
     private static final int PICK = 42, NOTIFY = 43;
+    private static final int SAVE = 44;
+    private String download;
     private WebView browser;
     private ValueCallback<Uri[]> pending;
     private ClientService service;
@@ -167,6 +169,22 @@ public final class MainActivity extends Activity implements ServiceConnection {
                     null, new ByteArrayInputStream(new byte[0]));
             }
         });
+        view.setDownloadListener((url, agent, disposition, mime, length) -> {
+            if (download != null || !url.startsWith(root + "api/")) return;
+            Uri uri = Uri.parse(url);
+            String path = uri.getPath();
+            if (!(path.matches("/api/spaces/[^/]+/git/[^/]+/download")
+                    || (path.equals("/api/direct") && uri.getQueryParameter("attachment") != null))) return;
+            download = url;
+            String name = uri.getQueryParameter("path");
+            if (name != null) name = new java.io.File(name).getName();
+            else name = URLUtil.guessFileName(url, disposition, mime);
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                    .putExtra(Intent.EXTRA_TITLE, name), SAVE);
+            } catch (ActivityNotFoundException e) { download = null; }
+        });
         view.setWebChromeClient(new WebChromeClient() {
             @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> callback,
                     FileChooserParams params) {
@@ -199,6 +217,17 @@ public final class MainActivity extends Activity implements ServiceConnection {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == SAVE) {
+            String url = download;
+            download = null;
+            Uri dest = data == null ? null : data.getData();
+            if (result == RESULT_OK && url != null && url.startsWith(root + "api/")
+                    && dest != null && "content".equals(dest.getScheme())) {
+                String cookie = CookieManager.getInstance().getCookie(url);
+                new Thread(() -> saveFile(url, cookie, dest)).start();
+            }
+            return;
+        }
         if (request != PICK || pending == null) return;
         ValueCallback<Uri[]> callback = pending;
         pending = null;
@@ -221,6 +250,26 @@ public final class MainActivity extends Activity implements ServiceConnection {
             }
         }
         callback.onReceiveValue(selected);
+    }
+
+    private void saveFile(String url, String cookie, Uri dest) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("Cookie", cookie);
+            if (conn.getResponseCode() != 200) throw new java.io.IOException();
+            try (java.io.InputStream in = conn.getInputStream();
+                 java.io.OutputStream out = getContentResolver().openOutputStream(dest, "wt")) {
+                byte[] buf = new byte[32768];
+                int n;
+                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            }
+        } catch (Exception error) {
+            runOnUiThread(() -> android.widget.Toast.makeText(this, "Could not save file", 1).show());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     @Override public void onBackPressed() {
