@@ -4902,7 +4902,7 @@ async function renderSecurity(el) {
       <p>Choose Pair Device on your new device and select a picture of this code. It expires after three minutes.</p>
       <button class="primary" data-ui-click="[&quot;generatePairQr&quot;]">Generate QR code</button>
       <h4>Manual pairing</h4>
-      <p class="muted u-mt-0">On your new device, choose <b>Pair Device</b> at setup, paste the Pairing Request below, confirm the 8-char SAS code matches, and send the sealed Approval Bundle back.</p>
+      <p class="muted u-mt-0">On your new device, choose <b>Pair Device</b> at setup, paste the Pairing Request below, click the verify & generate button, confirm the 8-char SAS code matches, and send the sealed Approval Bundle back.</p>
       <textarea id="pairReqIn" rows="3" placeholder="Paste Pairing Request from new device..."></textarea>
       <button class="sm primary u-mt-8" data-ui-click="[&quot;approvePairing&quot;]">Verify &amp; Generate Sealed Approval</button>
       <div id="pairApproveOut" class="u-82ab29cf">
