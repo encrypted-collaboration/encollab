@@ -4644,14 +4644,24 @@ function openCreateRepoModal() {
   document.getElementById('nrName').addEventListener('keydown', e => { if (e.key === 'Enter') submitCreateRepo(); });
 }
 async function submitCreateRepo() {
-  const name = document.getElementById('nrName').value.trim();
-  if (!name) return;
+  const input = document.getElementById('nrName');
+  const name = input?.value.trim();
+  if (!name || input.disabled) return;
+  const submit = input.parentElement.querySelector('button.primary');
+  input.disabled = true;
+  if (submit) submit.disabled = true;
   try {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`, {
       method: 'POST', body: JSON.stringify({ repo_name: name, description: document.getElementById('nrDesc').value.trim() })
     });
-    closeModal(); render(); toast(`Created repo ${name}`);
-  } catch (e) { toast(e.message, true); }
+    if (document.getElementById('nrName') === input) closeModal();
+    render();
+    toast(`Repository ready: ${name}`);
+  } catch (e) {
+    input.disabled = false;
+    if (submit) submit.disabled = false;
+    toast(e.message, true);
+  }
 }
 
 // ============================================================================

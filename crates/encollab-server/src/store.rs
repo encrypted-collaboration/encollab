@@ -949,7 +949,8 @@ impl ServerStore {
         space_id: &SpaceId,
         mut events: Vec<SignedEncryptedEvent>,
     ) -> StoreResult<(Vec<SignedEncryptedEvent>, u64)> {
-        let conn = self.conn.lock().unwrap();
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_space_access_locked(&conn, caller, space_id, true)?;
 
         let space_key = space_id.as_str_id();
@@ -964,6 +965,17 @@ impl ServerStore {
         let now = Utc::now().timestamp_millis();
         let mut total_bytes: i64 = 0;
 
+        // This also covers databases created before counter enforcement. Use
+        // the per-author index, not a scan of the entire encrypted log.
+        let previous: Option<Vec<u8>> = conn.query_row(
+            "SELECT raw_event FROM space_events WHERE space_id = ?1 AND author_device_id = ?2
+             ORDER BY seq DESC LIMIT 1",
+            params![space_key, caller_device.encode()], |r| r.get(0),
+        ).optional()?;
+        let mut last_counter = match previous {
+            Some(raw) => from_cbor::<SignedEncryptedEvent>(&raw)?.header.author_seq,
+            None => 0,
+        };
         for ev in &mut events {
             if &ev.header.space_id != space_id {
                 return Err(StoreError::BadRequest("event space_id mismatch".into()));
@@ -974,6 +986,10 @@ impl ServerStore {
                 ));
             }
             self.verify_event_locked(&conn, space_id, ev)?;
+            if ev.header.author_seq <= last_counter {
+                return Err(StoreError::Conflict("author counter already used; sync and retry".into()));
+            }
+            last_counter = ev.header.author_seq;
             head_seq += 1;
             ev.seq = head_seq;
             let raw = to_cbor(ev)?;
@@ -994,6 +1010,7 @@ impl ServerStore {
         }
 
         add_space_bytes_locked(&conn, space_id, total_bytes)?;
+        conn.commit()?;
         Ok((events, head_seq))
     }
 
@@ -1590,6 +1607,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             created_at_ms INTEGER NOT NULL,
             PRIMARY KEY (space_id, seq)
         );
+        CREATE INDEX IF NOT EXISTS space_events_by_device ON space_events(space_id, author_device_id, seq);
         CREATE TABLE IF NOT EXISTS space_snapshots (
             space_id TEXT NOT NULL,
             up_to_seq INTEGER NOT NULL,

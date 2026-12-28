@@ -3764,3 +3764,106 @@ async fn test_team_members_refresh_notifies_only_when_membership_or_epoch_change
     running.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn test_repo_create_replay_concurrency_and_counter_recovery() -> anyhow::Result<()>
+{
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "Alice",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_bob,
+        "Bob",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+
+    let team_id = alice.create_team("RepoRaceTeam", "", "CR").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    bob.sync_space(SpaceId::Team(team_id)).await?;
+
+    let space = SpaceId::Team(team_id);
+    let (_, before, _) = store.fetch_events(&alice.user_id(), &space, 0, 1)?;
+    let (a, b) = tokio::join!(
+        alice.create_git_repo(team_id, "backend", "first"),
+        alice.create_git_repo(team_id, "backend", "double submit"),
+    );
+    let id = a?;
+    assert_eq!(id, b?);
+    let (events, after, _) = store.fetch_events(&alice.user_id(), &space, before, 10)?;
+    assert_eq!(after, before + 1);
+    assert_eq!(events.len(), 1);
+    assert!(!alice.verify_and_apply_event(&events[0]).await?);
+    assert!(store.append_events(&alice.user_id(), &alice.device_id(), &space, events).is_err());
+
+    // Bob hasn't seen Alice's create yet. Both replicas must converge on one row.
+    bob.create_git_repo(team_id, "backend", "other device").await?;
+    for engine in [&alice, &bob] {
+        assert_eq!(engine.sync_space(space).await?.1, 0);
+        assert_eq!(engine.db.list_git_repos(&space)?.len(), 1);
+    }
+    assert_eq!(alice.db.list_git_repos(&space)?[0].repo_id, bob.db.list_git_repos(&space)?[0].repo_id);
+
+    // Interrupt the local commit after the server has accepted the append.
+    // Retrying must recover the original repo, not append another create.
+    let db = rusqlite::Connection::open(tmp.path().join("alice/local.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER fail_projection BEFORE INSERT ON git_repos
+                      BEGIN SELECT RAISE(ABORT, 'interrupted projection'); END;")?;
+    let (_, start, _) = store.fetch_events(&alice.user_id(), &space, 0, 1)?;
+    assert!(alice.create_git_repo(team_id, "recovered", "").await.is_err());
+    assert!(alice.sync_space(space).await.is_err());
+    assert_eq!(alice.db.get_sync_cursor(&space)?, start);
+    db.execute_batch("DROP TRIGGER fail_projection;")?;
+    alice.create_git_repo(team_id, "recovered", "").await?;
+    let (_, end, _) = store.fetch_events(&alice.user_id(), &space, 0, 1)?;
+    assert_eq!(end, start + 1);
+    assert_eq!(alice.db.list_git_repos(&space)?.len(), 2);
+
+    let (chat, file, repo, sync) = tokio::join!(
+        alice.send_chat_message(space, "general", "concurrent", None, None),
+        alice.upload_file(space, "race.md", "text/markdown", b"hello", None, true),
+        alice.create_git_repo(team_id, "third", ""),
+        alice.sync_space(space),
+    );
+    chat?;
+    file?;
+    repo?;
+    assert_eq!(sync?.1, 0);
+    let (tail, _, _) = store.fetch_events(&alice.user_id(), &space, end, 100)?;
+    assert!(tail.len() >= 4);
+    for pair in tail.windows(2) {
+        assert_eq!(pair[0].header.author_seq + 1, pair[1].header.author_seq);
+    }
+    for engine in [&alice, &bob] {
+        assert_eq!(engine.sync_space(space).await?.1, 0);
+        assert_eq!(engine.db.list_git_repos(&space)?.len(), 3);
+        assert!(engine.db.list_security_alerts()?.iter().all(|a| !a.message.contains("author counter")));
+    }
+    running.shutdown();
+    Ok(())
+}
