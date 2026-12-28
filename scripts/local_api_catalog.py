@@ -464,6 +464,11 @@ Live docs are `.md`, `.rdoc`, `.sheet`, and `.deck`.
         "group": "Git browse and pull requests",
         "doc": "Query `ref`, optional `offset` and `limit` (default 20). Without paging params the response is a commit array; with paging it is a page object.",
     },
+    "/api/spaces/{space_id}/git/{repo}/browse": {
+        "methods": ["GET"],
+        "group": "Git browse and pull requests",
+        "doc": "Query optional `branch`, `folder` or `blob`. Returns `{ branches, tree, blob, readme }` from one Git refresh. A blob path selects file text instead of a directory. Root listings include README text when available.",
+    },
     "/api/spaces/{space_id}/git/{repo}/tree": {
         "methods": ["GET"],
         "group": "Git browse and pull requests",

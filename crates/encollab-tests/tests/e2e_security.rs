@@ -1905,7 +1905,7 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
     )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
-    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
     // 1. Alice registers and saves her 24-word Paper Key
@@ -1930,6 +1930,13 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         )
         .await?;
 
+    let space = SpaceId::Team(team_id);
+    alice1.upload_file(space, "before.txt", "text/plain", b"before", None, false).await?;
+    alice1.upsert_calendar_event(
+        space, None, None, "BeforePairing", 1_800_000_000_000, 1_800_003_600_000,
+        "UTC", None, -1, "", "",
+    ).await?;
+
     // 2. Interactive 2-step pairing for Device 2
     let dev2_dir = tmp.path().join("alice2");
     let (req_b64, sas2) =
@@ -1945,7 +1952,44 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         "pass2",
         "http://127.0.0.1:8080/".to_string(),
     )?;
-    alice2.sync_space(SpaceId::Team(team_id)).await?;
+    // Deliver the newest frame before initial HTTP sync, exactly as a fast
+    // live subscription can do. Concurrent local sends need distinct counters.
+    let (a, b) = tokio::join!(
+        alice1.send_chat_message(space, "general", "late-a", None, None),
+        alice1.send_chat_message(space, "general", "late-b", None, None),
+    );
+    a?;
+    b?;
+    let (history, head, _) = store.fetch_events(&alice1.user_id(), &space, 0, 100)?;
+    let latest = history.last().unwrap();
+    assert_eq!(latest.seq, head);
+    assert_eq!(latest.header.author_seq, history[history.len()-2].header.author_seq + 1);
+    let (fresh, payload) = alice2.verify_and_apply_event_with_payload(latest).await?;
+    assert!(fresh && matches!(payload, Some(EventPayload::ChatMessage { .. })));
+    let (sync1, sync2, duplicate) = tokio::join!(
+        alice2.sync_space(space),
+        alice2.sync_space(space),
+        alice2.verify_and_apply_event(latest),
+    );
+    assert_eq!(sync1?.1 + sync2?.1, 0);
+    assert!(!duplicate?);
+    assert_eq!(alice2.db.get_sync_cursor(&space)?, head);
+    assert!(alice2.db.list_files(&space)?.iter().any(|f| f.path == "before.txt"));
+    assert!(alice2.db.list_merged_calendar_events(&[])?.iter().any(|e| e.title == "BeforePairing"));
+    assert!(alice2.db.list_security_alerts()?.iter().all(|a| !a.message.contains("author counter")));
+
+    // A different signed event with a reused author counter remains invalid.
+    let (epoch, key) = alice1.get_space_current_key(space).await?;
+    let reused = SignedEncryptedEvent::create_signed(
+        space, epoch, &key, HlcTimestamp::now(&alice1.device_id()), alice1.user_id(),
+        &alice1.device, vec![], latest.header.team_link_seq, latest.header.author_seq,
+        &EventPayload::ChatMessage {
+            channel_id: "general".into(), message_id: "reused-counter".into(),
+            body_md: "invalid".into(), reply_to: None, calendar_invite: None,
+        },
+    )?;
+    assert!(alice2.verify_and_apply_event(&reused).await.unwrap_err()
+        .to_string().contains("author counter regression"));
     assert!(alice2
         .db
         .list_messages(&SpaceId::Team(team_id), "general", 20)?

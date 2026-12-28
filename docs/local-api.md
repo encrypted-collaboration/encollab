@@ -136,6 +136,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/spaces/{space_id}/git/{repo}/branches` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/compare` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/commits` |
+| `GET` | `/api/spaces/{space_id}/git/{repo}/browse` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/tree` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/blob` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/diff` |
@@ -483,6 +484,10 @@ Query `base` and `head`.
 #### `GET` `/api/spaces/{space_id}/git/{repo}/commits`
 
 Query `ref`, optional `offset` and `limit` (default 20). Without paging params the response is a commit array; with paging it is a page object.
+
+#### `GET` `/api/spaces/{space_id}/git/{repo}/browse`
+
+Query optional `branch`, `folder` or `blob`. Returns `{ branches, tree, blob, readme }` from one Git refresh. A blob path selects file text instead of a directory. Root listings include README text when available.
 
 #### `GET` `/api/spaces/{space_id}/git/{repo}/tree`
 
