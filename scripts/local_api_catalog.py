@@ -402,7 +402,7 @@ Body `{ issue_ids, action, ... }` with `action` one of `set_status` (`status`), 
         "methods": ["GET", "POST", "PUT", "DELETE"],
         "group": "Files and live docs",
         "doc": """
-`GET` lists file entries.
+`GET` lists file entries. For edited live documents, `total_size` is the UTF-8 byte count of the latest locally merged text.
 
 `POST` and `PUT` upload a file as a raw request body. Required header `X-Encollab-Path` is the percent-encoded destination path. `Content-Type` is the file MIME type. Optional header `X-Encollab-Parent-Version` is the previous version id. The local client streams the body, encrypts 1 MiB chunks, and returns `{ version_id }`.
 
@@ -427,7 +427,7 @@ Live docs are `.md`, `.rdoc`, `.sheet`, and `.deck`.
     "/api/spaces/{space_id}/file_download": {
         "methods": ["GET"],
         "group": "Files and live docs",
-        "doc": "Query `path`. Returns file bytes as an attachment with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.",
+        "doc": "Query `path`. Returns the latest locally merged UTF-8 content for edited live documents, otherwise the uploaded bytes, as an attachment with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.",
     },
     "/api/spaces/{space_id}/file_raw": {
         "methods": ["GET"],
@@ -463,6 +463,11 @@ Live docs are `.md`, `.rdoc`, `.sheet`, and `.deck`.
         "methods": ["GET"],
         "group": "Git browse and pull requests",
         "doc": "Query `ref`, optional `offset` and `limit` (default 20). Without paging params the response is a commit array; with paging it is a page object.",
+    },
+    "/api/spaces/{space_id}/git/{repo}/browse": {
+        "methods": ["GET"],
+        "group": "Git browse and pull requests",
+        "doc": "Query optional `branch`, `folder` or `blob`. Returns `{ branches, tree, blob, readme }` from one Git refresh. A blob path selects file text instead of a directory. Root listings include README text when available.",
     },
     "/api/spaces/{space_id}/git/{repo}/tree": {
         "methods": ["GET"],

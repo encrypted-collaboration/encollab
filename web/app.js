@@ -1546,7 +1546,7 @@ async function switchTab(t) {
 }
 
 async function render() {
-  refreshAllRefs();
+  if (state.tab !== 'git' || !state.activeRepo || state.activeRepoView !== 'tree') refreshAllRefs();
   syncHashFromState();
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const el = document.getElementById('content');
@@ -3460,7 +3460,43 @@ function importCsvIntoSheet(inputEl) {
   reader.readAsText(f);
 }
 
+let editRevision = 0;
+let liveSave = null;
+
+function writeLiveDoc(space, path, content) {
+  const revision = editRevision;
+  const write = (liveSave || Promise.resolve()).catch(() => {}).then(() =>
+    api(`/api/spaces/${encodeURIComponent(space)}/live_doc/save`, {
+      method: 'POST', body: JSON.stringify({ path, content })
+    }));
+  liveSave = write;
+  return write.then(() => {
+    if (state.space !== space || state.activeFile?.path !== path) return;
+    const bytes = new TextEncoder().encode(content).length;
+    state.activeFile.total_size = bytes;
+    const label = document.getElementById('activeFileSize');
+    if (label) label.textContent = bytes + ' B';
+    if (editRevision === revision && liveSave === write) clearDocDirty();
+  }).finally(() => { if (liveSave === write) liveSave = null; });
+}
+
+async function downloadCurrentFile(event) {
+  if (!state.docDirty && !state.docSavePending) return;
+  event.preventDefault();
+  const href = event.currentTarget.href;
+  const space = state.space, path = state.activeFile?.path;
+  try {
+    if (liveSave) await liveSave;
+    if (state.space !== space || state.activeFile?.path !== path) return;
+    if (state.docDirty && !(await flushPendingDocSave())) return;
+    if (!state.docDirty && state.space === space && state.activeFile?.path === path) {
+      window.location.assign(href);
+    }
+  } catch (err) { toast(err.message, true); }
+}
+
 function markDocDirty() {
+  editRevision++;
   state.docDirty = true;
   const b = document.getElementById('docDirtyBadge');
   if (b) { b.textContent = 'Unsaved'; b.className = 'pill warn'; }
@@ -3517,11 +3553,9 @@ async function performPendingDocSave(silent = false) {
   if (pend.kind === 'text') {
     await uploadBytesToPathInSpace(pend.space, pend.path, pend.mimeType || 'text/plain', new TextEncoder().encode(content), pend.versionId);
   } else {
-    await api(`/api/spaces/${encodeURIComponent(pend.space)}/live_doc/save`, {
-      method: 'POST', body: JSON.stringify({ path: pend.path, content })
-    });
+    await writeLiveDoc(pend.space, pend.path, content);
   }
-  clearDocDirty();
+  if (pend.kind === 'text') clearDocDirty();
   if (!silent) toast(`Saved ${pend.path}`);
   return true;
 }
@@ -3605,7 +3639,7 @@ async function renderFiles(el) {
           ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || ((kind === 'text' || f.mime_type.startsWith('text/')) && state.textFileEditing))
             ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
             : ''}
-          <span class="mono muted">${f.total_size} B</span>
+          <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
         </div>
         <div class="row-wrap">
           <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
@@ -3743,6 +3777,7 @@ async function renderFiles(el) {
     }
 
     el.innerHTML = topBar + bodyHtml;
+    el.querySelector('.file-topbar a[href*="/file_download?"]')?.addEventListener('click', downloadCurrentFile);
     if (kind === 'sheet') attachSheetHandlers();
     return;
   }
@@ -4008,10 +4043,7 @@ async function savePlainTextFile(path, parentVer, mimeType) {
 async function saveLiveDocText(content) {
   if (!state.activeFile) return;
   try {
-    await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc/save`, {
-      method: 'POST', body: JSON.stringify({ path: state.activeFile.path, content })
-    });
-    clearDocDirty();
+    await writeLiveDoc(state.space, state.activeFile.path, content);
     toast('Document saved');
   } catch (e) { toast(e.message, true); }
 }
@@ -4194,20 +4226,28 @@ async function loadMoreGitCommits(repoName, branch) {
   }
 }
 
+let gitRenderRequest = 0;
 async function renderGit(el) {
   if (!state.space.startsWith('t1')) {
     el.innerHTML = `<div class="card">Git repositories belong to a team. Open <button class="sm" data-ui-click="[&quot;switchTab&quot;,&quot;contacts&quot;]">Contacts &amp; Teams</button> to create or join a team, then switch to that team.</div>`;
     return;
   }
-  const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
+  const request = ++gitRenderRequest;
 
   // FOCUSED REPOSITORY BROWSER (completely separate from the repository list)
   if (state.activeRepo) {
     const repoEnc = encodeURIComponent(state.activeRepo);
-    const [branches, prs] = await Promise.all([
-      api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/branches`),
+    const files = state.activeRepoView === 'tree';
+    const query = new URLSearchParams();
+    if (state.activeGitBranch) query.set('branch', state.activeGitBranch);
+    if (state.activeBlobPath) query.set('blob', state.activeBlobPath);
+    else if (state.activeRepoPath) query.set('folder', state.activeRepoPath);
+    const [page, prs] = await Promise.all([
+      api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/${files ? 'browse?' + query : 'branches'}`),
       api(`/api/spaces/${encodeURIComponent(state.space)}/prs?repo=${repoEnc}`),
     ]);
+    if (request !== gitRenderRequest || state.tab !== 'git') return;
+    const branches = files ? page.branches : page;
     if (!state.activeGitBranch || (branches.length && !branches.some(b => b.name === state.activeGitBranch))) {
       state.activeGitBranch = (branches.find(b => b.is_head) || branches[0])?.name || 'HEAD';
     }
@@ -4344,8 +4384,7 @@ async function renderGit(el) {
           </div>`;
       }
     } else if (state.activeBlobPath) {
-      const bQs = [refParam, `path=${encodeURIComponent(state.activeBlobPath)}`].filter(Boolean).join('&');
-      const blob = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/blob?${bQs}`);
+      const blob = page.blob;
       const isMd = /\.(md|markdown)$/i.test(state.activeBlobPath);
       mainHtml = `
         <div class="card">
@@ -4361,16 +4400,14 @@ async function renderGit(el) {
             : `<div class="code-view u-07834bfd">${esc(blob)}</div>`}
         </div>`;
     } else {
-      const treeQs = [refParam, treePath ? `path=${encodeURIComponent(treePath)}` : ''].filter(Boolean).join('&');
-      const tree = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/tree` + (treeQs ? `?${treeQs}` : ''));
+      const tree = page.tree;
       let readmeHtml = '';
       if (!treePath) {
         const readmeEntry =
           tree.find(t => t.kind === 'blob' && /^readme\.md$/i.test(t.name)) ||
           tree.find(t => t.kind === 'blob' && /^readme\.txt$/i.test(t.name));
         if (readmeEntry) {
-          const rQs = [refParam, `path=${encodeURIComponent(readmeEntry.name)}`].filter(Boolean).join('&');
-          const readmeTxt = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/blob?${rQs}`).catch(() => '');
+          const readmeTxt = page.readme || '';
           if (readmeTxt) {
             const isMd = /\.md$/i.test(readmeEntry.name);
             readmeHtml = `
@@ -4451,6 +4488,8 @@ async function renderGit(el) {
   }
 
   // REPOSITORY LIST VIEW
+  const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
+  if (request !== gitRenderRequest || state.tab !== 'git') return;
   el.innerHTML = `
     <div class="pii-banner">
       <b>Privacy Warning (Git PII):</b> Git embeds <code>user.name</code> and <code>user.email</code> in every commit object. Set pseudonymous repo-local config before committing:<br/>
@@ -4605,14 +4644,24 @@ function openCreateRepoModal() {
   document.getElementById('nrName').addEventListener('keydown', e => { if (e.key === 'Enter') submitCreateRepo(); });
 }
 async function submitCreateRepo() {
-  const name = document.getElementById('nrName').value.trim();
-  if (!name) return;
+  const input = document.getElementById('nrName');
+  const name = input?.value.trim();
+  if (!name || input.disabled) return;
+  const submit = input.parentElement.querySelector('button.primary');
+  input.disabled = true;
+  if (submit) submit.disabled = true;
   try {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`, {
       method: 'POST', body: JSON.stringify({ repo_name: name, description: document.getElementById('nrDesc').value.trim() })
     });
-    closeModal(); render(); toast(`Created repo ${name}`);
-  } catch (e) { toast(e.message, true); }
+    if (document.getElementById('nrName') === input) closeModal();
+    render();
+    toast(`Repository ready: ${name}`);
+  } catch (e) {
+    input.disabled = false;
+    if (submit) submit.disabled = false;
+    toast(e.message, true);
+  }
 }
 
 // ============================================================================

@@ -322,17 +322,28 @@ impl LocalDb {
         Ok(seq.unwrap_or(0).max(0) as u64)
     }
 
-    pub fn set_author_seq(
-        &self,
-        space_id: &SpaceId,
-        device_id: &str,
-        seq: u64,
-    ) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO author_seqs (space_id, device_id, last_seq) VALUES (?1, ?2, ?3)
-             ON CONFLICT(space_id, device_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)",
-            params![space_id.as_str_id(), device_id, seq as i64],
+    /// Ref heads use CAS versions, not positions in the event log. Reserve a
+    /// distinct counter even if a push is cancelled or loses its CAS.
+    pub(crate) fn reserve_git_counter(&self, space: &SpaceId, device: &str, floor: u64) -> rusqlite::Result<u64> {
+        self.conn.lock().unwrap().query_row(
+            "INSERT INTO git_author_seqs (space_id, device_id, last_seq) VALUES (?1, ?2, ?3 + 1)
+             ON CONFLICT(space_id, device_id) DO UPDATE SET last_seq = MAX(last_seq, ?3) + 1
+             RETURNING last_seq",
+            params![space.as_str_id(), device, floor], |r| r.get(0),
+        )
+    }
+
+    pub(crate) fn pending_append(&self, space: &SpaceId) -> rusqlite::Result<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_appends WHERE space_id = ?1)",
+            params![space.as_str_id()], |r| r.get(0),
+        )
+    }
+
+    pub(crate) fn mark_append_pending(&self, space: &SpaceId) -> rusqlite::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO pending_appends(space_id) VALUES (?1)",
+            params![space.as_str_id()],
         )?;
         Ok(())
     }
@@ -469,7 +480,7 @@ impl LocalDb {
 
     /// Deterministically apply a cryptographically verified & decrypted event to local SQLite.
     /// Idempotent on `event_hash`.
-    pub fn apply_event(
+    pub(crate) fn apply_event(
         &self,
         space_id: &SpaceId,
         seq: u64,
@@ -478,8 +489,13 @@ impl LocalDb {
         author_id: &UserId,
         event_hash: &Hash32,
         payload: &EventPayload,
+        device: &str,
+        counter: u64,
+        local_append: bool,
     ) -> anyhow::Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        // A replay marker must never survive a failed projection or counter write.
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let space_key = space_id.as_str_id();
         let ev_hex = event_hash.to_hex();
 
@@ -487,8 +503,33 @@ impl LocalDb {
             "INSERT OR IGNORE INTO applied_events (event_hash, space_id, seq) VALUES (?1, ?2, ?3)",
             params![ev_hex, space_key, seq as i64],
         )?;
+        if local_append {
+            conn.execute("DELETE FROM pending_appends WHERE space_id = ?1", params![space_key])?;
+        }
         if inserted == 0 {
-            return Ok(false); // Already applied
+            conn.commit()?;
+            return Ok(false);
+        }
+        if counter > 0 {
+            let last: u64 = conn.query_row(
+                "SELECT last_seq FROM author_seqs WHERE space_id = ?1 AND device_id = ?2",
+                params![space_key, device], |r| r.get(0),
+            ).optional()?.unwrap_or(0);
+            anyhow::ensure!(counter > last,
+                "author counter regression for device {} user {} ({} <= {})",
+                device, author_id, counter, last);
+            if last > 0 && counter > last + 1 {
+                let message = format!("author counter gap for device {}: expected {}, got {}", device, last + 1, counter);
+                conn.execute(
+                    "INSERT INTO security_alerts (space_id, message, created_at_ms) VALUES (?1, ?2, ?3)",
+                    params![space_key, message, chrono::Utc::now().timestamp_millis()],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO author_seqs (space_id, device_id, last_seq) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+                params![space_key, device, counter],
+            )?;
         }
 
         match payload {
@@ -1054,8 +1095,18 @@ impl LocalDb {
                         author_id.encode()
                     ],
                 )?;
+                // A replacement manifest starts a new document. Never let old
+                // edits shadow a new upload or clear the original on conflict.
+                conn.execute(
+                    "DELETE FROM live_doc_crdt WHERE space_id = ?1 AND doc_path = ?2",
+                    params![space_key, effective_path],
+                )?;
             }
             EventPayload::FileDelete { path } => {
+                conn.execute(
+                    "DELETE FROM live_doc_crdt WHERE space_id = ?1 AND doc_path = ?2",
+                    params![space_key, path],
+                )?;
                 conn.execute(
                     "UPDATE files SET deleted = 1 WHERE space_id = ?1 AND path = ?2",
                     params![space_key, path],
@@ -1257,6 +1308,7 @@ impl LocalDb {
             }
         }
 
+        conn.commit()?;
         // Note: `sync_cursors` is advanced strictly by contiguous `sync_space()` fetches,
         // NEVER by out-of-order local `publish_event()` calls, so concurrent peer events
         // with lower sequence numbers are never skipped.
@@ -1970,8 +2022,11 @@ impl LocalDb {
     pub fn list_files(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<FileEntryView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT path, version_id, mime_type, total_size, is_live_doc, updated_at_ms, author_id
-             FROM files WHERE space_id = ?1 AND deleted = 0 ORDER BY path ASC",
+            "SELECT path, version_id, mime_type,
+                    COALESCE(length(CAST(live_text AS BLOB)), total_size),
+                    (is_live_doc OR live_text IS NOT NULL),
+                    MAX(updated_at_ms, COALESCE(edited_at_ms, updated_at_ms)), author_id
+             FROM current_files WHERE space_id = ?1 ORDER BY path ASC",
         )?;
         let rows = stmt
             .query_map(params![space_id.as_str_id()], |r| {
@@ -1995,13 +2050,22 @@ impl LocalDb {
         space_id: &SpaceId,
         path: &str,
     ) -> rusqlite::Result<Option<StoredFileRecord>> {
+        Ok(self.file_for_download(space_id, path)?.map(|(record, _)| record))
+    }
+
+    // Read the active manifest and its rendered text in a single SQLite snapshot.
+    pub(crate) fn file_for_download(
+        &self,
+        space_id: &SpaceId,
+        path: &str,
+    ) -> rusqlite::Result<Option<(StoredFileRecord, Option<String>)>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT version_id, mime_type, total_size, wrapped_fek_cbor, chunks_json, epoch, is_live_doc
-             FROM files WHERE space_id = ?1 AND path = ?2 AND deleted = 0",
+            "SELECT version_id, mime_type, total_size, wrapped_fek_cbor, chunks_json, epoch, is_live_doc, live_text
+             FROM current_files WHERE space_id = ?1 AND path = ?2",
             params![space_id.as_str_id(), path],
             |r| {
-                Ok(StoredFileRecord {
+                Ok((StoredFileRecord {
                     space_id: space_id.as_str_id(),
                     path: path.to_string(),
                     version_id: r.get(0)?,
@@ -2011,7 +2075,7 @@ impl LocalDb {
                     chunks_json: r.get(4)?,
                     epoch: r.get::<_, i64>(5)? as u32,
                     is_live_doc: r.get::<_, i64>(6)? != 0,
-                })
+                }, r.get(7)?))
             },
         )
         .optional()
@@ -2034,7 +2098,12 @@ impl LocalDb {
     pub fn list_git_repos(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<GitRepoView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT repo_id, repo_name, description, default_branch FROM git_repos WHERE space_id = ?1 ORDER BY repo_name ASC",
+            // Two offline devices can create the same named repository. Pick the
+            // same representative regardless of delivery order, including old rows.
+            "SELECT repo_id, repo_name, description, default_branch FROM git_repos AS r
+             WHERE space_id = ?1 AND repo_id = (
+                 SELECT MIN(repo_id) FROM git_repos WHERE space_id = r.space_id AND repo_name = r.repo_name
+             ) ORDER BY repo_name ASC",
         )?;
         let rows = stmt
             .query_map(params![space_id.as_str_id()], |r| {
@@ -3281,6 +3350,14 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at_ms INTEGER NOT NULL,
             PRIMARY KEY (space_id, doc_path)
         );
+        CREATE TEMP VIEW IF NOT EXISTS current_files AS
+            SELECT f.*, d.rendered_md AS live_text, d.updated_at_ms AS edited_at_ms
+            FROM files f LEFT JOIN live_doc_crdt d
+              ON d.space_id = f.space_id AND d.doc_path = f.path
+             AND (f.is_live_doc != 0 OR lower(f.path) LIKE '%.md'
+                  OR lower(f.path) LIKE '%.rdoc' OR lower(f.path) LIKE '%.sheet'
+                  OR lower(f.path) LIKE '%.deck')
+            WHERE f.deleted = 0;
         CREATE TABLE IF NOT EXISTS git_repos (
             space_id TEXT NOT NULL,
             repo_id TEXT NOT NULL,
@@ -3354,6 +3431,12 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             head_seq INTEGER NOT NULL,
             head_hash TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS git_author_seqs (
+            space_id TEXT NOT NULL, device_id TEXT NOT NULL, last_seq INTEGER NOT NULL,
+            PRIMARY KEY (space_id, device_id)
+        );
+        CREATE TABLE IF NOT EXISTS pending_appends (space_id TEXT PRIMARY KEY);
+        CREATE INDEX IF NOT EXISTS git_repos_by_name ON git_repos(space_id, repo_name, repo_id);
         CREATE TABLE IF NOT EXISTS author_seqs (
             space_id TEXT NOT NULL,
             device_id TEXT NOT NULL,

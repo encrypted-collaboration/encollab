@@ -330,6 +330,15 @@ pub enum RealtimeServerFrame {
 // Git CAS Refs & Merkle Proofs
 // ============================================================================
 
+/// The head and refs are read under one store lock. The head is a cache
+/// validator only. Clients must independently verify the team chain.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GitRefsResponse {
+    pub team_seq: u64,
+    pub team_hash: String,
+    pub refs: Vec<SignedGitRefHead>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GitCasRefRequest {
     pub expected_version: u64,

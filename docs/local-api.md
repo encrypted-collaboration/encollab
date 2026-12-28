@@ -136,6 +136,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/spaces/{space_id}/git/{repo}/branches` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/compare` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/commits` |
+| `GET` | `/api/spaces/{space_id}/git/{repo}/browse` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/tree` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/blob` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/diff` |
@@ -433,7 +434,7 @@ Body `{ invite, status, notify_source }`. `status` is `accepted`, `tentative`, o
 
 #### `GET`, `POST`, `PUT`, `DELETE` `/api/spaces/{space_id}/files`
 
-`GET` lists file entries.
+`GET` lists file entries. For edited live documents, `total_size` is the UTF-8 byte count of the latest locally merged text.
 
 `POST` and `PUT` upload a file as a raw request body. Required header `X-Encollab-Path` is the percent-encoded destination path. `Content-Type` is the file MIME type. Optional header `X-Encollab-Parent-Version` is the previous version id. The local client streams the body, encrypts 1 MiB chunks, and returns `{ version_id }`.
 
@@ -452,7 +453,7 @@ Body `{ path, content }`. `204`.
 
 #### `GET` `/api/spaces/{space_id}/file_download`
 
-Query `path`. Returns file bytes as an attachment with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.
+Query `path`. Returns the latest locally merged UTF-8 content for edited live documents, otherwise the uploaded bytes, as an attachment with `X-Content-Type-Options: nosniff` and `Content-Security-Policy: sandbox; default-src 'none'`.
 
 #### `GET` `/api/spaces/{space_id}/file_raw`
 
@@ -483,6 +484,10 @@ Query `base` and `head`.
 #### `GET` `/api/spaces/{space_id}/git/{repo}/commits`
 
 Query `ref`, optional `offset` and `limit` (default 20). Without paging params the response is a commit array; with paging it is a page object.
+
+#### `GET` `/api/spaces/{space_id}/git/{repo}/browse`
+
+Query optional `branch`, `folder` or `blob`. Returns `{ branches, tree, blob, readme }` from one Git refresh. A blob path selects file text instead of a directory. Root listings include README text when available.
 
 #### `GET` `/api/spaces/{space_id}/git/{repo}/tree`
 

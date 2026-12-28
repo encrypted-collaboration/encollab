@@ -295,6 +295,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/spaces/{space_id}/git/{repo}/commits",
             get(api_git_commits),
         )
+        .route("/api/spaces/{space_id}/git/{repo}/browse", get(api_git_browse))
         .route("/api/spaces/{space_id}/git/{repo}/tree", get(api_git_tree))
         .route("/api/spaces/{space_id}/git/{repo}/blob", get(api_git_blob))
         .route("/api/spaces/{space_id}/git/{repo}/diff", get(api_git_diff))
@@ -2617,6 +2618,23 @@ async fn api_refs_all(
         }
     }
     Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct BrowseQuery {
+    branch: Option<String>,
+    folder: Option<String>,
+    blob: Option<String>,
+}
+
+async fn api_git_browse(
+    State(st): State<WebUiState>,
+    Path((space_str, repo)): Path<(String, String)>,
+    Query(q): Query<BrowseQuery>,
+) -> Result<Json<crate::git_http::GitBrowsePage>, (StatusCode, String)> {
+    let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    crate::git_http::browse_page(&st.engine, tid, &repo, q.branch.as_deref(),
+        q.folder.as_deref(), q.blob.as_deref()).await.map(Json).map_err(internal_err)
 }
 
 #[derive(Deserialize)]

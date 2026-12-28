@@ -309,6 +309,27 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert!(md_rendered.contains("SecretMarkdownCRDT"));
     assert!(md_rendered.contains("Bob line!"));
 
+    let space = SpaceId::Team(team_id);
+    assert_eq!(alice.download_file(space, "docs/live.md").await?.1, md_rendered.as_bytes());
+    for (path, live, text) in [
+        ("docs/plain.md", false, "# Updated 🦀\n"),
+        ("docs/rich.rdoc", true, "<p>café 🌕</p>"),
+    ] {
+        let version = alice.upload_file(space, path, "text/plain", b"old", None, live).await?;
+        bob.sync_space(space).await?;
+        for content in [text, ""] {
+            bob.replace_live_doc_crdt(space, path, content).await?;
+            alice.sync_space(space).await?;
+            let entry = alice.db.list_files(&space)?.into_iter().find(|f| f.path == path).unwrap();
+            assert_eq!(entry.total_size, content.len() as u64);
+            let (mime, bytes) = alice.download_file(space, path).await?;
+            assert_eq!(mime, "text/plain");
+            assert_eq!(bytes, content.as_bytes());
+        }
+        alice.upload_file(space, path, "text/plain", b"replacement", Some(version), false).await?;
+        assert_eq!(alice.download_file(space, path).await?.1, b"replacement");
+    }
+
     // Encrypted Git Repo + Pack Push + CAS Conflict + Commit->Issue Link Indexing
     alice
         .create_git_repo(team_id, "SecretRepoName", "Encrypted core repo")
@@ -496,6 +517,16 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
     // 4. Alice removes Bob -> rotates PTK_1 -> PTK_2!
     let new_epoch = alice.remove_team_member(&team_id, bob.user_id()).await?;
     assert_eq!(new_epoch, 2);
+
+    // Carol has no realtime connection here. Concurrent Git reads must catch
+    // up to the new team head even when no refs have been pushed yet.
+    let (first, second) = tokio::join!(
+        carol.fetch_decrypted_git_refs(team_id),
+        carol.fetch_decrypted_git_refs(team_id)
+    );
+    assert!(first?.is_empty() && second?.is_empty());
+    assert_eq!(carol.get_space_current_key(SpaceId::Team(team_id)).await?.0, new_epoch);
+    assert!(bob.fetch_decrypted_git_refs(team_id).await.is_err());
 
     // Bob is immediately blocked by server from fetching new events
     assert!(bob.sync_space(SpaceId::Team(team_id)).await.is_err());
@@ -1895,7 +1926,7 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
     )?;
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
-    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
     // 1. Alice registers and saves her 24-word Paper Key
@@ -1920,6 +1951,13 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         )
         .await?;
 
+    let space = SpaceId::Team(team_id);
+    alice1.upload_file(space, "before.txt", "text/plain", b"before", None, false).await?;
+    alice1.upsert_calendar_event(
+        space, None, None, "BeforePairing", 1_800_000_000_000, 1_800_003_600_000,
+        "UTC", None, -1, "", "",
+    ).await?;
+
     // 2. Interactive 2-step pairing for Device 2
     let dev2_dir = tmp.path().join("alice2");
     let (req_b64, sas2) =
@@ -1935,7 +1973,44 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         "pass2",
         "http://127.0.0.1:8080/".to_string(),
     )?;
-    alice2.sync_space(SpaceId::Team(team_id)).await?;
+    // Deliver the newest frame before initial HTTP sync, exactly as a fast
+    // live subscription can do. Concurrent local sends need distinct counters.
+    let (a, b) = tokio::join!(
+        alice1.send_chat_message(space, "general", "late-a", None, None),
+        alice1.send_chat_message(space, "general", "late-b", None, None),
+    );
+    a?;
+    b?;
+    let (history, head, _) = store.fetch_events(&alice1.user_id(), &space, 0, 100)?;
+    let latest = history.last().unwrap();
+    assert_eq!(latest.seq, head);
+    assert_eq!(latest.header.author_seq, history[history.len()-2].header.author_seq + 1);
+    let (fresh, payload) = alice2.verify_and_apply_event_with_payload(latest).await?;
+    assert!(fresh && matches!(payload, Some(EventPayload::ChatMessage { .. })));
+    let (sync1, sync2, duplicate) = tokio::join!(
+        alice2.sync_space(space),
+        alice2.sync_space(space),
+        alice2.verify_and_apply_event(latest),
+    );
+    assert_eq!(sync1?.1 + sync2?.1, 0);
+    assert!(!duplicate?);
+    assert_eq!(alice2.db.get_sync_cursor(&space)?, head);
+    assert!(alice2.db.list_files(&space)?.iter().any(|f| f.path == "before.txt"));
+    assert!(alice2.db.list_merged_calendar_events(&[])?.iter().any(|e| e.title == "BeforePairing"));
+    assert!(alice2.db.list_security_alerts()?.iter().all(|a| !a.message.contains("author counter")));
+
+    // A different signed event with a reused author counter remains invalid.
+    let (epoch, key) = alice1.get_space_current_key(space).await?;
+    let reused = SignedEncryptedEvent::create_signed(
+        space, epoch, &key, HlcTimestamp::now(&alice1.device_id(), None), alice1.user_id(),
+        &alice1.device, vec![], latest.header.team_link_seq, latest.header.author_seq,
+        &EventPayload::ChatMessage {
+            channel_id: "general".into(), message_id: "reused-counter".into(),
+            body_md: "invalid".into(), reply_to: None, calendar_invite: None,
+        },
+    )?;
+    assert!(alice2.verify_and_apply_event(&reused).await.unwrap_err()
+        .to_string().contains("author counter regression"));
     assert!(alice2
         .db
         .list_messages(&SpaceId::Team(team_id), "general", 20)?
@@ -3686,6 +3761,109 @@ async fn test_team_members_refresh_notifies_only_when_membership_or_epoch_change
         "changed epoch/membership must emit membership_changed, got {after_remove:?}"
     );
 
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_repo_create_replay_concurrency_and_counter_recovery() -> anyhow::Result<()>
+{
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "Alice",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_bob,
+        "Bob",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+
+    let team_id = alice.create_team("RepoRaceTeam", "", "CR").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    bob.sync_space(SpaceId::Team(team_id)).await?;
+
+    let space = SpaceId::Team(team_id);
+    let (_, before, _) = store.fetch_events(&alice.user_id(), &space, 0, 1)?;
+    let (a, b) = tokio::join!(
+        alice.create_git_repo(team_id, "backend", "first"),
+        alice.create_git_repo(team_id, "backend", "double submit"),
+    );
+    let id = a?;
+    assert_eq!(id, b?);
+    let (events, after, _) = store.fetch_events(&alice.user_id(), &space, before, 10)?;
+    assert_eq!(after, before + 1);
+    assert_eq!(events.len(), 1);
+    assert!(!alice.verify_and_apply_event(&events[0]).await?);
+    assert!(store.append_events(&alice.user_id(), &alice.device_id(), &space, events).is_err());
+
+    // Bob hasn't seen Alice's create yet. Both replicas must converge on one row.
+    bob.create_git_repo(team_id, "backend", "other device").await?;
+    for engine in [&alice, &bob] {
+        assert_eq!(engine.sync_space(space).await?.1, 0);
+        assert_eq!(engine.db.list_git_repos(&space)?.len(), 1);
+    }
+    assert_eq!(alice.db.list_git_repos(&space)?[0].repo_id, bob.db.list_git_repos(&space)?[0].repo_id);
+
+    // Interrupt the local commit after the server has accepted the append.
+    // Retrying must recover the original repo, not append another create.
+    let db = rusqlite::Connection::open(tmp.path().join("alice/local.sqlite"))?;
+    db.execute_batch("CREATE TRIGGER fail_projection BEFORE INSERT ON git_repos
+                      BEGIN SELECT RAISE(ABORT, 'interrupted projection'); END;")?;
+    let (_, start, _) = store.fetch_events(&alice.user_id(), &space, 0, 1)?;
+    assert!(alice.create_git_repo(team_id, "recovered", "").await.is_err());
+    assert!(alice.sync_space(space).await.is_err());
+    assert_eq!(alice.db.get_sync_cursor(&space)?, start);
+    db.execute_batch("DROP TRIGGER fail_projection;")?;
+    alice.create_git_repo(team_id, "recovered", "").await?;
+    let (_, end, _) = store.fetch_events(&alice.user_id(), &space, 0, 1)?;
+    assert_eq!(end, start + 1);
+    assert_eq!(alice.db.list_git_repos(&space)?.len(), 2);
+
+    let (chat, file, repo, sync) = tokio::join!(
+        alice.send_chat_message(space, "general", "concurrent", None, None),
+        alice.upload_file(space, "race.md", "text/markdown", b"hello", None, true),
+        alice.create_git_repo(team_id, "third", ""),
+        alice.sync_space(space),
+    );
+    chat?;
+    file?;
+    repo?;
+    assert_eq!(sync?.1, 0);
+    let (tail, _, _) = store.fetch_events(&alice.user_id(), &space, end, 100)?;
+    assert!(tail.len() >= 4);
+    for pair in tail.windows(2) {
+        assert_eq!(pair[0].header.author_seq + 1, pair[1].header.author_seq);
+    }
+    for engine in [&alice, &bob] {
+        assert_eq!(engine.sync_space(space).await?.1, 0);
+        assert_eq!(engine.db.list_git_repos(&space)?.len(), 3);
+        assert!(engine.db.list_security_alerts()?.iter().all(|a| !a.message.contains("author counter")));
+    }
     running.shutdown();
     Ok(())
 }
