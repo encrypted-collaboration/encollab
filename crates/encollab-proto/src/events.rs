@@ -393,6 +393,11 @@ pub enum IssueLinkTarget {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
+    // Private address book. Never valid in a team space.
+    ContactsAccepted {
+        contacts: Vec<(UserId, String)>,
+    },
+
     // --- Workspace / Team Metadata ---
     WorkspaceMetaUpdate {
         name: String,

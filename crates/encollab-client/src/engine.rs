@@ -87,6 +87,9 @@ impl UiPushEvent {
             return None;
         }
         let data: serde_json::Value = serde_json::from_str(self.payload.as_deref()?).ok()?;
+        if let Some(peer) = data["direct_peer"].as_str() {
+            return Some(format!("/#/me/chat/dm-{}",urlencoding::encode(peer)));
+        }
         let channel = data.get("channel_id")?.as_str()?;
         Some(format!(
             "/#/{}/chat/{}",
@@ -542,6 +545,12 @@ impl ClientEngine {
             }
         }
 
+        if matches!(kind, "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed") {
+            // Invalidation hints must never launch the browser or evict queued alerts.
+            let _ = self.ui_tx.send(event);
+            return;
+        }
+
         // Serialize notification delivery with subscription and queue flushing.
         {
             let mut pending = self.ui_pending.lock().unwrap();
@@ -838,7 +847,10 @@ impl ClientEngine {
             &new_ks,
             new_passphrase,
         )?;
-        Self::from_keystore(new_device_dir, ks_path, salt, ks_key, new_ks, url)
+        let engine = Self::from_keystore(new_device_dir, ks_path, salt, ks_key, new_ks, url)?;
+        engine.db.upsert_contact(&uid, &engine.display_name(), true, "Me")?;
+        engine.db.restore_contacts(uid, &self.db.accepted_contacts(uid, false)?)?;
+        Ok(engine)
     }
 
     /// Recover full account access on a brand-new device using UserID + 24-word Backup Paper Key.
@@ -1196,6 +1208,7 @@ impl ClientEngine {
 
         let ks_cur = self.ks.read().unwrap().clone();
         let secret_payload = PairingApprovalSecret {
+            contacts: self.db.accepted_contacts(ks_cur.user_id, false)?,
             user_id: ks_cur.user_id,
             display_name: ks_cur.display_name,
             server_role: ks_cur.server_role,
@@ -1289,6 +1302,7 @@ impl ClientEngine {
         engine
             .db
             .upsert_contact(&payload.user_id, &payload.display_name, true, "Me")?;
+        engine.db.restore_contacts(payload.user_id, &payload.contacts)?;
         Ok(engine)
     }
 
@@ -1984,6 +1998,9 @@ impl ClientEngine {
     ) -> anyhow::Result<u64> {
         // Hold through append and local application so two sends cannot sign
         // different events with the same next_author_seq.
+        if matches!(&payload, EventPayload::ContactsAccepted { .. }) {
+            anyhow::ensure!(space_id == SpaceId::Personal(self.user_id()), "contacts are personal");
+        }
         let _writer = self.event_writer(space_id).await;
         self.reconcile_pending(space_id).await?;
         self.publish_locked(space_id, payload).await
@@ -2049,7 +2066,10 @@ impl ClientEngine {
             author_seq,
             true,
         )?;
-        self.notify_ui("event", &space_id.as_str_id());
+        let kind = if matches!(&payload, EventPayload::ContactsAccepted { .. }) {
+            "contacts_changed"
+        } else { "event" };
+        self.notify_ui(kind, &space_id.as_str_id());
         Ok(seq)
     }
 
@@ -2423,6 +2443,9 @@ impl ClientEngine {
             ev.header.author_seq,
             false,
         )?;
+        if applied && matches!(&payload, EventPayload::ContactsAccepted { .. }) {
+            self.notify_ui("contacts_changed", &space_id.as_str_id());
+        }
         Ok((applied, Some(payload)))
     }
 
@@ -2465,6 +2488,21 @@ impl ClientEngine {
     // ========================================================================
     // Contacts & Sealed Inbox
     // ========================================================================
+
+    /// Publish local acceptances once, including those saved before contact sync existed.
+    pub async fn sync_accepted_contacts(&self) -> anyhow::Result<()> {
+        let owner = self.user_id();
+        let space = SpaceId::Personal(owner);
+        let _writer = self.event_writer(space).await;
+        self.reconcile_pending(space).await?;
+        let contacts = self.db.accepted_contacts(owner, true)?;
+        for batch in contacts.chunks(128) {
+            self.publish_locked(space, EventPayload::ContactsAccepted {
+                contacts: batch.to_vec(),
+            }).await?;
+        }
+        Ok(())
+    }
 
     pub async fn send_contact_request(
         &self,
@@ -2564,6 +2602,9 @@ impl ClientEngine {
                                     body.is_acceptance,
                                     &body.note,
                                 )?;
+                                if body.is_acceptance {
+                                    self.sync_accepted_contacts().await?;
+                                }
                                 decrypted.push(body);
                             }
                         }
@@ -4304,6 +4345,8 @@ struct PairingRequestWire {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PairingApprovalSecret {
+    #[serde(default)]
+    contacts: Vec<(UserId, String)>,
     user_id: UserId,
     display_name: String,
     server_role: ServerRole,
@@ -4368,15 +4411,37 @@ mod tests {
 const DIRECT_DOMAIN: &str = "encollab-v1-direct";
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DirectAction {
+    React { target: u64, emoji: String, added: bool },
+    Edit { target: u64 },
+    Delete { target: u64 },
+    Pin { target: u64, pinned: bool },
+    Reply { target: u64, also: bool },
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DirectBody {
     pub text: String,
     pub name: String, // filename, or a resized JPEG for a profile
     pub timestamp: i64,
     key: Option<[u8; 32]>,
+    // Omit this field for old message signatures and ordinary messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DirectAction>,
 }
 
 impl ClientEngine {
     pub async fn send_direct(&self, peer: UserId, profile: bool, text: String, name: String, file: Option<Vec<u8>>) -> anyhow::Result<u64> {
+        self.send_direct_action(peer, profile, text, name, file, None).await
+    }
+
+    pub async fn send_direct_action(&self, peer: UserId, profile: bool, text: String, name: String,
+        file: Option<Vec<u8>>, action: Option<DirectAction>) -> anyhow::Result<u64> {
+        if let Some(DirectAction::React { emoji, .. }) = &action {
+            anyhow::ensure!(!emoji.is_empty() && emoji.len() <= 128, "invalid reaction");
+        }
+        anyhow::ensure!(action.is_none() || !profile, "invalid profile action");
         let me = self.user_id();
         let device = self.device_id();
         let mine = self.fetch_and_verify_user(&me).await?;
@@ -4386,7 +4451,7 @@ impl ClientEngine {
             (Some(k), Some(data)) => Some(aead_encrypt(k, DIRECT_DOMAIN.as_bytes(), &data)?),
             _ => None,
         };
-        let body = DirectBody { text, name, timestamp: Utc::now().timestamp_millis(), key: key.map(|k| *k.as_bytes()) };
+        let body = DirectBody { text, name, action, timestamp: Utc::now().timestamp_millis(), key: key.map(|k| *k.as_bytes()) };
         let aad = to_cbor(&(DIRECT_DOMAIN, me, device, peer, profile))?;
         let signature = self.device.sign.sign(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?)?;
         let raw = to_cbor(&(body, signature))?;
@@ -4432,7 +4497,7 @@ impl ClientEngine {
                 Ok(body) => body,
                 Err(e) if q.profile || q.attachment.is_some() => return Err(e),
                 Err(_) => DirectBody { text: "[Message could not be verified]".into(),
-                    name: String::new(), timestamp: 0, key: None },
+                    name: String::new(), timestamp: 0, key: None, action: None },
             };
             let bytes = match (body.key, file) {
                 (Some(key), Some(data)) => Some(aead_decrypt(&SymKey::from_bytes(key), DIRECT_DOMAIN.as_bytes(), &data)?),

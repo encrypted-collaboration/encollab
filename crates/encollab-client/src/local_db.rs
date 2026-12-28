@@ -421,6 +421,31 @@ impl LocalDb {
         Ok(())
     }
 
+    pub(crate) fn accepted_contacts(&self, owner: UserId, unsynced_only: bool)
+        -> anyhow::Result<Vec<(UserId, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT user_id, display_name FROM contacts
+             WHERE accepted=1 AND ignored=0 AND user_id<>?1
+               AND (?2=0 OR acceptance_synced=0) ORDER BY user_id"
+        )?;
+        let mut rows = stmt.query(params![owner.encode(), unsynced_only])?;
+        let mut contacts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            contacts.push((UserId::decode(&id)?, row.get(1)?));
+        }
+        Ok(contacts)
+    }
+
+    pub(crate) fn restore_contacts(&self, owner: UserId, contacts: &[(UserId, String)])
+        -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        merge_contacts(&tx, owner, contacts, false, chrono::Utc::now().timestamp_millis())?;
+        tx.commit()
+    }
+
     pub fn list_contacts(&self) -> rusqlite::Result<Vec<ContactView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -533,6 +558,11 @@ impl LocalDb {
         }
 
         match payload {
+            EventPayload::ContactsAccepted { contacts } => {
+                anyhow::ensure!(*space_id == SpaceId::Personal(*author_id),
+                    "contact acceptance requires the owner's personal space");
+                merge_contacts(&conn, *author_id, contacts, true, hlc.wall_ms)?;
+            }
             EventPayload::WorkspaceMetaUpdate {
                 name,
                 description,
@@ -3507,6 +3537,29 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
         "ALTER TABLE contacts ADD COLUMN ignored INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    if !conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('contacts') WHERE name='acceptance_synced')",
+        [], |r| r.get::<_,bool>(0))? {
+        conn.execute("ALTER TABLE contacts ADD COLUMN acceptance_synced INTEGER NOT NULL DEFAULT 0", [])?;
+    }
+    Ok(())
+}
+
+fn merge_contacts(conn: &Connection, owner: UserId, contacts: &[(UserId, String)],
+    synced: bool, timestamp: i64) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO contacts(user_id,display_name,accepted,ignored,note,updated_at_ms,acceptance_synced)
+         VALUES (?1,?2,1,0,'Accepted',?3,?4)
+         ON CONFLICT(user_id) DO UPDATE SET
+            display_name=CASE WHEN contacts.accepted=1 THEN contacts.display_name ELSE excluded.display_name END,
+            accepted=1, ignored=0,
+            note=CASE WHEN contacts.accepted=1 THEN contacts.note ELSE excluded.note END,
+            acceptance_synced=MAX(contacts.acceptance_synced,excluded.acceptance_synced)"
+    )?;
+    for (id,name) in contacts {
+        if *id != owner {
+            stmt.execute(params![id.encode(),name,timestamp,synced])?;
+        }
+    }
     Ok(())
 }
 

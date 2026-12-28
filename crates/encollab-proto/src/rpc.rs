@@ -306,6 +306,12 @@ pub enum RealtimeServerFrame {
     TeamAccessRevoked {
         team_id: TeamId,
     },
+    DirectChanged {
+        sender: UserId,
+        recipient: UserId,
+        profile: bool,
+        id: u64,
+    },
     NewInboxMessage {
         msg_id: u64,
     },

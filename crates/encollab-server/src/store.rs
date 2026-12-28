@@ -1331,6 +1331,18 @@ impl ServerStore {
         Ok(id as u64)
     }
 
+    // Return only this user's conversations, without loading message bodies.
+    pub fn direct_peers(&self, uid: UserId) -> StoreResult<Vec<(String, u64, u64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT CASE WHEN sender=?1 THEN recipient ELSE sender END AS peer,
+            max(id), max(CASE WHEN recipient=?1 THEN id ELSE 0 END)
+            FROM direct WHERE profile=0 AND (sender=?1 OR recipient=?1)
+            GROUP BY peer ORDER BY max(id) DESC")?;
+        let peers = stmt.query_map([uid.encode()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?
+            .collect::<Result<Vec<_>,_>>()?;
+        Ok(peers)
+    }
+
     pub fn direct_read(&self, uid: UserId, q: encollab_proto::DirectQuery)
         -> StoreResult<Vec<(u64, encollab_proto::DirectRecord, Option<encollab_crypto::EncryptedEnvelope>)>> {
         let conn = self.conn.lock().unwrap();
@@ -1686,6 +1698,7 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     sender TEXT NOT NULL, recipient TEXT NOT NULL, profile INTEGER NOT NULL,
     record BLOB NOT NULL, attachment BLOB NOT NULL
 );
+CREATE INDEX IF NOT EXISTS direct_incoming ON direct(recipient, profile, sender, id);
 CREATE INDEX IF NOT EXISTS direct_pair ON direct(sender, recipient, profile, id);
 
 CREATE TABLE IF NOT EXISTS inbox (

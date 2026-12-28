@@ -62,7 +62,6 @@ impl RealtimeHandle {
         let join_handle = tokio::spawn(async move {
             let writer = tokio::spawn(async move {
                 loop {
-                    #[cfg(target_os = "android")]
                     let frame = match tokio::time::timeout(std::time::Duration::from_secs(90), rx.recv()).await {
                         Ok(frame) => frame,
                         Err(_) => {
@@ -70,8 +69,6 @@ impl RealtimeHandle {
                             continue;
                         }
                     };
-                    #[cfg(not(target_os = "android"))]
-                    let frame = rx.recv().await;
                     let Some(frame) = frame else { break; };
                     debug!("sending frame to server");
                     if let Ok(bytes) = to_cbor(&frame) {
@@ -89,13 +86,10 @@ impl RealtimeHandle {
             }
             let _writer = Writer(writer);
             loop {
-                #[cfg(target_os = "android")]
                 let next = match tokio::time::timeout(std::time::Duration::from_secs(210), ws_rx.next()).await {
                     Ok(next) => next,
                     Err(_) => break,
                 };
-                #[cfg(not(target_os = "android"))]
-                let next = ws_rx.next().await;
                 let Some(Ok(msg)) = next else { break; };
                 let Message::Binary(data) = msg else {
                     continue;
@@ -220,6 +214,45 @@ impl RealtimeHandle {
                             engine_rx.wipe_ephemeral_room(team_id, &r);
                         }
                         engine_rx.notify_ui("team_revoked", &team_id.encode());
+                    }
+                    RealtimeServerFrame::DirectChanged { sender, recipient, profile, id } => {
+                        let me = engine_rx.user_id();
+                        if sender != me && recipient != me { continue; }
+                        if profile {
+                            if recipient == me { engine_rx.notify_ui("profile_changed", &sender.encode()); }
+                            continue;
+                        }
+                        if sender == me {
+                            engine_rx.notify_ui("direct_changed", &recipient.encode());
+                            continue;
+                        }
+                        // The push is only a hint. Verify the signed record before alerting.
+                        let rows = engine_rx.read_direct(encollab_proto::DirectQuery {
+                            peer: sender, profile: false, after: id.saturating_sub(1), attachment: None,
+                        }).await;
+                        if let Ok(rows) = rows {
+                            if let Some((actual, author, body, _)) = rows.first() {
+                                if *actual == id && *author == sender && body.timestamp != 0 &&
+                                    matches!(&body.action, None | Some(crate::engine::DirectAction::Reply { .. })) {
+                                    let parent = match &body.action {
+                                        Some(crate::engine::DirectAction::Reply { target, .. }) => Some(format!("dm-{target}")),
+                                        _ => None,
+                                    };
+                                    let payload = serde_json::json!({
+                                        "channel_id": format!("dm-{}",sender.encode()),
+                                        "direct_peer": sender.encode(),
+                                        "message_id": format!("dm-{id}"),
+                                        "parent_message_id": parent,
+                                        "author_id": sender.encode(),
+                                        "snippet": if body.text.is_empty() { "Attachment".to_owned() } else { body.text.chars().take(140).collect::<String>() },
+                                        "timestamp_ms": body.timestamp,
+                                    });
+                                    engine_rx.notify_ui_payload("chat_message", &me.encode(), Some(payload.to_string()));
+                                    continue;
+                                }
+                            }
+                        }
+                        engine_rx.notify_ui("direct_changed", &sender.encode());
                     }
                     RealtimeServerFrame::NewInboxMessage { .. } => {
                         let _ = engine_rx.pull_inbox().await;
@@ -385,7 +418,6 @@ impl RealtimeHandle {
         self.revoked_teams.lock().unwrap().contains(team_id)
     }
 
-    #[cfg(target_os = "android")]
     pub(crate) fn connected(&self) -> bool {
         !self.tx.is_closed() && self.task.lock().unwrap().as_ref().is_some_and(|h| !h.is_finished())
     }

@@ -89,8 +89,15 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     let before_a = usage(alice.admin_list_users().await?, alice.user_id());
     let before_b = usage(alice.admin_list_users().await?, bob.user_id());
     let data = b"PrivateAttachmentSentinel\0\xff".to_vec();
+    let bob_live = encollab_client::RealtimeHandle::connect(bob.clone()).await?;
+    let mut alerts = bob.subscribe_ui_events();
     let id = alice.send_direct(bob.user_id(), false, "PrivateChatSentinel".into(),
         "PrivateNameSentinel".into(), Some(data.clone())).await?;
+    let alert = tokio::time::timeout(std::time::Duration::from_secs(5), alerts.recv()).await??;
+    assert_eq!(alert.kind, "chat_message");
+    assert!(alert.payload.unwrap().contains("PrivateChatSentinel"));
+    assert_eq!(store.direct_peers(bob.user_id())?, vec![(alice.user_id().encode(),id,id)]);
+    assert_eq!(store.direct_peers(alice.user_id())?, vec![(bob.user_id().encode(),id,0)]);
     let query = |peer, attachment| encollab_proto::DirectQuery { peer, profile:false, after:0, attachment };
     let received = bob.read_direct(query(alice.user_id(),None)).await?;
     assert_eq!(received.len(),1);
@@ -112,6 +119,16 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert_eq!(bob.read_direct(query(alice.user_id(),None)).await?.len(),1);
     assert_no_plaintext_on_server(&server_dir,&["PrivateAttachmentSentinel","PrivateChatSentinel",
         "PrivateNameSentinel","OldProfileSentinel","NewProfileSentinel"]);
+
+    let update = tokio::time::timeout(std::time::Duration::from_secs(5),alerts.recv()).await??;
+    assert_eq!(update.kind,"profile_changed");
+    assert_eq!(update.space_id,alice.user_id().encode());
+    bob_live.close();
+    use encollab_client::engine::DirectAction;
+    bob.send_direct_action(alice.user_id(),false,String::new(),String::new(),None,
+        Some(DirectAction::React {target:id,emoji:"👍".into(),added:true})).await?;
+    let history = alice.read_direct(query(bob.user_id(),None)).await?;
+    assert!(matches!(&history[1].2.action,Some(DirectAction::React {target,added:true,..}) if *target == id));
 
     let token = "a".repeat(64);
     let relay = |who, op: &str, data: &str| store.pairing_relay(who,op,token.clone(),data.into());
@@ -2018,6 +2035,16 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         "pass2",
         "http://127.0.0.1:8080/".to_string(),
     )?;
+    let live = encollab_client::RealtimeHandle::connect(alice2.clone()).await?;
+    let mut changes = alice2.subscribe_ui_events();
+    alice1.send_direct(alice1.user_id(),true,"Available".into(),"avatar".into(),None).await?;
+    let change = tokio::time::timeout(std::time::Duration::from_secs(5),changes.recv()).await??;
+    assert_eq!(change.kind,"profile_changed");
+    let profiles = alice2.read_direct(encollab_proto::DirectQuery {
+        peer: alice1.user_id(), profile:true, after:0, attachment:None
+    }).await?;
+    assert_eq!(profiles[0].2.name,"avatar");
+    live.close();
     // Deliver the newest frame before initial HTTP sync, exactly as a fast
     // live subscription can do. Concurrent local sends need distinct counters.
     let (a, b) = tokio::join!(
@@ -3910,5 +3937,71 @@ async fn test_repo_create_replay_concurrency_and_counter_recovery() -> anyhow::R
         assert!(engine.db.list_security_alerts()?.iter().all(|a| !a.message.contains("author counter")));
     }
     running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_contacts_follow_pairing_and_personal_replay() -> anyhow::Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    use encollab_client::web_ui::build_web_ui_router;
+
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let store = ServerStore::open(&root.join("server"), &["localhost".into()])?;
+    let ca = store.ca_cert_pem().to_string();
+    let (_, invite) = store.admin_create_invite(ServerRole::Ordinary, 2, None)?;
+    let running = spawn_server("127.0.0.1:0".parse()?, store.clone()).await?;
+    let server = format!("https://localhost:{}", running.local_addr.port());
+    let local = "http://127.0.0.1:8080/";
+    let (alice, _) = ClientEngine::register_with_invite(&root.join("alice"), &server,
+        &ca, &invite, "AliceContactSentinel", "pass", local.into()).await?;
+    let (bob, _) = ClientEngine::register_with_invite(&root.join("bob"), &server,
+        &ca, &invite, "BobContactSentinel", "pass", local.into()).await?;
+    let earlier = bob.provision_new_device(&root.join("earlier"), "pass", local.into()).await?;
+    alice.send_contact_request(bob.user_id(), "private note", false, None).await?;
+    bob.pull_inbox().await?;
+    assert!(!bob.db.get_contact(&alice.user_id())?.unwrap().accepted);
+
+    let accept = Request::post("/api/contacts/accept").header("content-type","application/json")
+        .body(Body::from(format!(r#"{{"target_user_id":"{}","display_name":"AliceContactSentinel"}}"#,
+            alice.user_id().encode())))?;
+    assert!(build_web_ui_router(bob.clone()).oneshot(accept).await?.status().is_success());
+    alice.pull_inbox().await?;
+    assert!(alice.db.get_contact(&bob.user_id())?.unwrap().accepted);
+
+    // Also cover contacts saved before the upgrade and an unaccepted request.
+    let legacy = encollab_crypto::UserId([4;32]);
+    let pending = encollab_crypto::UserId([5;32]);
+    bob.db.upsert_contact(&legacy, "LegacyContactSentinel", true, "Accepted")?;
+    bob.db.upsert_contact(&pending, "Pending", false, "request")?;
+    let new_dir = root.join("new");
+    let (request, _) = ClientEngine::create_pairing_request(&new_dir, &server, &ca, bob.user_id()).await?;
+    let (_, approval) = bob.approve_pairing_request(&request).await?;
+    let linked = ClientEngine::complete_pairing_request(&new_dir, &server, &ca, &approval,
+        "pass", local.into())?;
+    // The new device can send a DM before its first background sync.
+    assert_eq!(linked.db.get_contact(&legacy)?.unwrap().display_name, "LegacyContactSentinel");
+    assert!(linked.db.get_contact(&pending)?.is_none());
+    let dm = Request::post("/api/direct").header("content-type","application/json")
+        .body(Body::from(format!(r#"{{"peer":"{}","profile":false,"text":"hello","name":""}}"#,
+            alice.user_id().encode())))?;
+    assert!(build_web_ui_router(linked.clone()).oneshot(dm).await?.status().is_success());
+
+    let space = SpaceId::Personal(bob.user_id());
+    bob.sync_accepted_contacts().await?;
+    let (_, head, _) = store.fetch_events(&bob.user_id(), &space, 0, 100)?;
+    for device in [&earlier, &linked] {
+        assert_eq!(device.sync_space(space).await?.1, 0);
+        device.sync_accepted_contacts().await?;
+        let contact = device.db.get_contact(&alice.user_id())?.unwrap();
+        assert!(contact.accepted);
+        assert_eq!(contact.display_name, "AliceContactSentinel");
+        assert!(device.db.get_contact(&legacy)?.unwrap().accepted);
+        assert!(device.db.get_contact(&pending)?.is_none());
+        assert_eq!(device.db.list_contacts()?.len(), 3);
+    }
+    assert_eq!(store.fetch_events(&bob.user_id(), &space, 0, 100)?.1, head);
+    assert_no_plaintext_on_server(&root.join("server"), &["AliceContactSentinel","LegacyContactSentinel"]);
     Ok(())
 }

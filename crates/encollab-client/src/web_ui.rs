@@ -135,6 +135,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
     let api_router = Router::new()
         .route("/api/ws", get(api_local_ws))
         .route("/api/spaces/{space_id}/git/{repo}/download", get(api_git_download))
+        .route("/api/direct/peers", get(direct_peers))
         .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
         .route("/api/devices/pair/qr", post(pair_qr))
         .route("/api/me", get(api_me))
@@ -1109,6 +1110,7 @@ async fn api_accept_contact_request(
         .db
         .upsert_contact(&uid, &body.display_name, true, "Accepted")
         .map_err(internal_err)?;
+    st.engine.sync_accepted_contacts().await.map_err(internal_err)?;
     st.engine
         .send_contact_request(uid, "Accepted your contact request", true, None)
         .await
@@ -2882,6 +2884,11 @@ struct DirectParams {
     attachment: Option<u64>,
 }
 
+async fn direct_peers(State(st): State<WebUiState>)
+    -> Result<Json<Vec<(String,u64,u64)>>, (StatusCode,String)> {
+    Ok(Json(st.engine.transport.get_cbor("/v1/direct/peers").await.map_err(internal_err)?))
+}
+
 async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectParams>)
     -> Result<Response, (StatusCode, String)> {
     let peer = UserId::decode(&q.peer).map_err(internal_err)?;
@@ -2895,7 +2902,7 @@ async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectPara
                 (header::CONTENT_DISPOSITION, "attachment"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response());
         }
         messages.push(serde_json::json!({"id":id, "sender":sender.encode(), "text":body.text,
-            "name":body.name, "timestamp":body.timestamp}));
+            "name":body.name, "timestamp":body.timestamp, "action":body.action}));
     }
     if q.attachment.is_some() { return Err((StatusCode::NOT_FOUND, "file unavailable".into())); }
     Ok(Json(messages).into_response())
@@ -2908,6 +2915,7 @@ struct DirectPost {
     text: String,
     name: String,
     file: Option<String>,
+    action: Option<crate::engine::DirectAction>,
 }
 
 async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
@@ -2923,7 +2931,7 @@ async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
         (!p.profile && (p.text.len()>16000 || p.name.len()>512 || data.as_ref().is_some_and(|b| b.len()>8*1024*1024))) {
         return Err((StatusCode::BAD_REQUEST, "message or file too large".into()));
     }
-    Ok(Json(st.engine.send_direct(peer, p.profile, p.text, p.name, data).await.map_err(internal_err)?))
+    Ok(Json(st.engine.send_direct_action(peer, p.profile, p.text, p.name, data, p.action).await.map_err(internal_err)?))
 }
 
 #[derive(Deserialize)]

@@ -122,6 +122,15 @@ impl RealtimeHub {
         }
     }
 
+    pub fn notify_direct(&self, sender: UserId, recipient: UserId, profile: bool, id: u64) {
+        let inner = self.inner.lock().unwrap();
+        for c in inner.conns.values() {
+            if c.user_id == recipient || (!profile && c.user_id == sender) {
+                let _ = c.tx.send(RealtimeServerFrame::DirectChanged { sender, recipient, profile, id });
+            }
+        }
+    }
+
     pub fn notify_inbox(&self, recipient: &UserId, msg_id: u64) {
         let inner = self.inner.lock().unwrap();
         for c in inner.conns.values() {
