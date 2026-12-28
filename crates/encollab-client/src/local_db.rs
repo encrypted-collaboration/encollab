@@ -1054,8 +1054,18 @@ impl LocalDb {
                         author_id.encode()
                     ],
                 )?;
+                // A replacement manifest starts a new document. Never let old
+                // edits shadow a new upload or clear the original on conflict.
+                conn.execute(
+                    "DELETE FROM live_doc_crdt WHERE space_id = ?1 AND doc_path = ?2",
+                    params![space_key, effective_path],
+                )?;
             }
             EventPayload::FileDelete { path } => {
+                conn.execute(
+                    "DELETE FROM live_doc_crdt WHERE space_id = ?1 AND doc_path = ?2",
+                    params![space_key, path],
+                )?;
                 conn.execute(
                     "UPDATE files SET deleted = 1 WHERE space_id = ?1 AND path = ?2",
                     params![space_key, path],
@@ -1970,8 +1980,11 @@ impl LocalDb {
     pub fn list_files(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<FileEntryView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT path, version_id, mime_type, total_size, is_live_doc, updated_at_ms, author_id
-             FROM files WHERE space_id = ?1 AND deleted = 0 ORDER BY path ASC",
+            "SELECT path, version_id, mime_type,
+                    COALESCE(length(CAST(live_text AS BLOB)), total_size),
+                    (is_live_doc OR live_text IS NOT NULL),
+                    MAX(updated_at_ms, COALESCE(edited_at_ms, updated_at_ms)), author_id
+             FROM current_files WHERE space_id = ?1 ORDER BY path ASC",
         )?;
         let rows = stmt
             .query_map(params![space_id.as_str_id()], |r| {
@@ -1995,13 +2008,22 @@ impl LocalDb {
         space_id: &SpaceId,
         path: &str,
     ) -> rusqlite::Result<Option<StoredFileRecord>> {
+        Ok(self.file_for_download(space_id, path)?.map(|(record, _)| record))
+    }
+
+    // Read the active manifest and its rendered text in a single SQLite snapshot.
+    pub(crate) fn file_for_download(
+        &self,
+        space_id: &SpaceId,
+        path: &str,
+    ) -> rusqlite::Result<Option<(StoredFileRecord, Option<String>)>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT version_id, mime_type, total_size, wrapped_fek_cbor, chunks_json, epoch, is_live_doc
-             FROM files WHERE space_id = ?1 AND path = ?2 AND deleted = 0",
+            "SELECT version_id, mime_type, total_size, wrapped_fek_cbor, chunks_json, epoch, is_live_doc, live_text
+             FROM current_files WHERE space_id = ?1 AND path = ?2",
             params![space_id.as_str_id(), path],
             |r| {
-                Ok(StoredFileRecord {
+                Ok((StoredFileRecord {
                     space_id: space_id.as_str_id(),
                     path: path.to_string(),
                     version_id: r.get(0)?,
@@ -2011,7 +2033,7 @@ impl LocalDb {
                     chunks_json: r.get(4)?,
                     epoch: r.get::<_, i64>(5)? as u32,
                     is_live_doc: r.get::<_, i64>(6)? != 0,
-                })
+                }, r.get(7)?))
             },
         )
         .optional()
@@ -3281,6 +3303,14 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at_ms INTEGER NOT NULL,
             PRIMARY KEY (space_id, doc_path)
         );
+        CREATE TEMP VIEW IF NOT EXISTS current_files AS
+            SELECT f.*, d.rendered_md AS live_text, d.updated_at_ms AS edited_at_ms
+            FROM files f LEFT JOIN live_doc_crdt d
+              ON d.space_id = f.space_id AND d.doc_path = f.path
+             AND (f.is_live_doc != 0 OR lower(f.path) LIKE '%.md'
+                  OR lower(f.path) LIKE '%.rdoc' OR lower(f.path) LIKE '%.sheet'
+                  OR lower(f.path) LIKE '%.deck')
+            WHERE f.deleted = 0;
         CREATE TABLE IF NOT EXISTS git_repos (
             space_id TEXT NOT NULL,
             repo_id TEXT NOT NULL,

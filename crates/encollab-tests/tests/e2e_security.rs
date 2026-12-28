@@ -309,6 +309,27 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert!(md_rendered.contains("SecretMarkdownCRDT"));
     assert!(md_rendered.contains("Bob line!"));
 
+    let space = SpaceId::Team(team_id);
+    assert_eq!(alice.download_file(space, "docs/live.md").await?.1, md_rendered.as_bytes());
+    for (path, live, text) in [
+        ("docs/plain.md", false, "# Updated 🦀\n"),
+        ("docs/rich.rdoc", true, "<p>café 🌕</p>"),
+    ] {
+        let version = alice.upload_file(space, path, "text/plain", b"old", None, live).await?;
+        bob.sync_space(space).await?;
+        for content in [text, ""] {
+            bob.replace_live_doc_crdt(space, path, content).await?;
+            alice.sync_space(space).await?;
+            let entry = alice.db.list_files(&space)?.into_iter().find(|f| f.path == path).unwrap();
+            assert_eq!(entry.total_size, content.len() as u64);
+            let (mime, bytes) = alice.download_file(space, path).await?;
+            assert_eq!(mime, "text/plain");
+            assert_eq!(bytes, content.as_bytes());
+        }
+        alice.upload_file(space, path, "text/plain", b"replacement", Some(version), false).await?;
+        assert_eq!(alice.download_file(space, path).await?.1, b"replacement");
+    }
+
     // Encrypted Git Repo + Pack Push + CAS Conflict + Commit->Issue Link Indexing
     alice
         .create_git_repo(team_id, "SecretRepoName", "Encrypted core repo")
@@ -1981,7 +2002,7 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
     // A different signed event with a reused author counter remains invalid.
     let (epoch, key) = alice1.get_space_current_key(space).await?;
     let reused = SignedEncryptedEvent::create_signed(
-        space, epoch, &key, HlcTimestamp::now(&alice1.device_id()), alice1.user_id(),
+        space, epoch, &key, HlcTimestamp::now(&alice1.device_id(), None), alice1.user_id(),
         &alice1.device, vec![], latest.header.team_link_seq, latest.header.author_seq,
         &EventPayload::ChatMessage {
             channel_id: "general".into(), message_id: "reused-counter".into(),

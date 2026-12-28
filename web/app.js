@@ -3460,7 +3460,43 @@ function importCsvIntoSheet(inputEl) {
   reader.readAsText(f);
 }
 
+let editRevision = 0;
+let liveSave = null;
+
+function writeLiveDoc(space, path, content) {
+  const revision = editRevision;
+  const write = (liveSave || Promise.resolve()).catch(() => {}).then(() =>
+    api(`/api/spaces/${encodeURIComponent(space)}/live_doc/save`, {
+      method: 'POST', body: JSON.stringify({ path, content })
+    }));
+  liveSave = write;
+  return write.then(() => {
+    if (state.space !== space || state.activeFile?.path !== path) return;
+    const bytes = new TextEncoder().encode(content).length;
+    state.activeFile.total_size = bytes;
+    const label = document.getElementById('activeFileSize');
+    if (label) label.textContent = bytes + ' B';
+    if (editRevision === revision && liveSave === write) clearDocDirty();
+  }).finally(() => { if (liveSave === write) liveSave = null; });
+}
+
+async function downloadCurrentFile(event) {
+  if (!state.docDirty && !state.docSavePending) return;
+  event.preventDefault();
+  const href = event.currentTarget.href;
+  const space = state.space, path = state.activeFile?.path;
+  try {
+    if (liveSave) await liveSave;
+    if (state.space !== space || state.activeFile?.path !== path) return;
+    if (state.docDirty && !(await flushPendingDocSave())) return;
+    if (!state.docDirty && state.space === space && state.activeFile?.path === path) {
+      window.location.assign(href);
+    }
+  } catch (err) { toast(err.message, true); }
+}
+
 function markDocDirty() {
+  editRevision++;
   state.docDirty = true;
   const b = document.getElementById('docDirtyBadge');
   if (b) { b.textContent = 'Unsaved'; b.className = 'pill warn'; }
@@ -3517,11 +3553,9 @@ async function performPendingDocSave(silent = false) {
   if (pend.kind === 'text') {
     await uploadBytesToPathInSpace(pend.space, pend.path, pend.mimeType || 'text/plain', new TextEncoder().encode(content), pend.versionId);
   } else {
-    await api(`/api/spaces/${encodeURIComponent(pend.space)}/live_doc/save`, {
-      method: 'POST', body: JSON.stringify({ path: pend.path, content })
-    });
+    await writeLiveDoc(pend.space, pend.path, content);
   }
-  clearDocDirty();
+  if (pend.kind === 'text') clearDocDirty();
   if (!silent) toast(`Saved ${pend.path}`);
   return true;
 }
@@ -3605,7 +3639,7 @@ async function renderFiles(el) {
           ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || ((kind === 'text' || f.mime_type.startsWith('text/')) && state.textFileEditing))
             ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
             : ''}
-          <span class="mono muted">${f.total_size} B</span>
+          <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
         </div>
         <div class="row-wrap">
           <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
@@ -3743,6 +3777,7 @@ async function renderFiles(el) {
     }
 
     el.innerHTML = topBar + bodyHtml;
+    el.querySelector('.file-topbar a[href*="/file_download?"]')?.addEventListener('click', downloadCurrentFile);
     if (kind === 'sheet') attachSheetHandlers();
     return;
   }
@@ -4008,10 +4043,7 @@ async function savePlainTextFile(path, parentVer, mimeType) {
 async function saveLiveDocText(content) {
   if (!state.activeFile) return;
   try {
-    await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc/save`, {
-      method: 'POST', body: JSON.stringify({ path: state.activeFile.path, content })
-    });
-    clearDocDirty();
+    await writeLiveDoc(state.space, state.activeFile.path, content);
     toast('Document saved');
   } catch (e) { toast(e.message, true); }
 }
