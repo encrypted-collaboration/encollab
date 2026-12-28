@@ -497,6 +497,16 @@ async fn test_post_removal_confidentiality_and_byzantine_view_only_rejection() -
     let new_epoch = alice.remove_team_member(&team_id, bob.user_id()).await?;
     assert_eq!(new_epoch, 2);
 
+    // Carol has no realtime connection here. Concurrent Git reads must catch
+    // up to the new team head even when no refs have been pushed yet.
+    let (first, second) = tokio::join!(
+        carol.fetch_decrypted_git_refs(team_id),
+        carol.fetch_decrypted_git_refs(team_id)
+    );
+    assert!(first?.is_empty() && second?.is_empty());
+    assert_eq!(carol.get_space_current_key(SpaceId::Team(team_id)).await?.0, new_epoch);
+    assert!(bob.fetch_decrypted_git_refs(team_id).await.is_err());
+
     // Bob is immediately blocked by server from fetching new events
     assert!(bob.sync_space(SpaceId::Team(team_id)).await.is_err());
 

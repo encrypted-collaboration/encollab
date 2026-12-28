@@ -1546,7 +1546,7 @@ async function switchTab(t) {
 }
 
 async function render() {
-  refreshAllRefs();
+  if (state.tab !== 'git' || !state.activeRepo || state.activeRepoView !== 'tree') refreshAllRefs();
   syncHashFromState();
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const el = document.getElementById('content');
@@ -4194,20 +4194,28 @@ async function loadMoreGitCommits(repoName, branch) {
   }
 }
 
+let gitRenderRequest = 0;
 async function renderGit(el) {
   if (!state.space.startsWith('t1')) {
     el.innerHTML = `<div class="card">Git repositories belong to a team. Open <button class="sm" data-ui-click="[&quot;switchTab&quot;,&quot;contacts&quot;]">Contacts &amp; Teams</button> to create or join a team, then switch to that team.</div>`;
     return;
   }
-  const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
+  const request = ++gitRenderRequest;
 
   // FOCUSED REPOSITORY BROWSER (completely separate from the repository list)
   if (state.activeRepo) {
     const repoEnc = encodeURIComponent(state.activeRepo);
-    const [branches, prs] = await Promise.all([
-      api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/branches`),
+    const files = state.activeRepoView === 'tree';
+    const query = new URLSearchParams();
+    if (state.activeGitBranch) query.set('branch', state.activeGitBranch);
+    if (state.activeBlobPath) query.set('blob', state.activeBlobPath);
+    else if (state.activeRepoPath) query.set('folder', state.activeRepoPath);
+    const [page, prs] = await Promise.all([
+      api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/${files ? 'browse?' + query : 'branches'}`),
       api(`/api/spaces/${encodeURIComponent(state.space)}/prs?repo=${repoEnc}`),
     ]);
+    if (request !== gitRenderRequest || state.tab !== 'git') return;
+    const branches = files ? page.branches : page;
     if (!state.activeGitBranch || (branches.length && !branches.some(b => b.name === state.activeGitBranch))) {
       state.activeGitBranch = (branches.find(b => b.is_head) || branches[0])?.name || 'HEAD';
     }
@@ -4344,8 +4352,7 @@ async function renderGit(el) {
           </div>`;
       }
     } else if (state.activeBlobPath) {
-      const bQs = [refParam, `path=${encodeURIComponent(state.activeBlobPath)}`].filter(Boolean).join('&');
-      const blob = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/blob?${bQs}`);
+      const blob = page.blob;
       const isMd = /\.(md|markdown)$/i.test(state.activeBlobPath);
       mainHtml = `
         <div class="card">
@@ -4361,16 +4368,14 @@ async function renderGit(el) {
             : `<div class="code-view u-07834bfd">${esc(blob)}</div>`}
         </div>`;
     } else {
-      const treeQs = [refParam, treePath ? `path=${encodeURIComponent(treePath)}` : ''].filter(Boolean).join('&');
-      const tree = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/tree` + (treeQs ? `?${treeQs}` : ''));
+      const tree = page.tree;
       let readmeHtml = '';
       if (!treePath) {
         const readmeEntry =
           tree.find(t => t.kind === 'blob' && /^readme\.md$/i.test(t.name)) ||
           tree.find(t => t.kind === 'blob' && /^readme\.txt$/i.test(t.name));
         if (readmeEntry) {
-          const rQs = [refParam, `path=${encodeURIComponent(readmeEntry.name)}`].filter(Boolean).join('&');
-          const readmeTxt = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/blob?${rQs}`).catch(() => '');
+          const readmeTxt = page.readme || '';
           if (readmeTxt) {
             const isMd = /\.md$/i.test(readmeEntry.name);
             readmeHtml = `
@@ -4451,6 +4456,8 @@ async function renderGit(el) {
   }
 
   // REPOSITORY LIST VIEW
+  const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
+  if (request !== gitRenderRequest || state.tab !== 'git') return;
   el.innerHTML = `
     <div class="pii-banner">
       <b>Privacy Warning (Git PII):</b> Git embeds <code>user.name</code> and <code>user.email</code> in every commit object. Set pseudonymous repo-local config before committing:<br/>
