@@ -65,6 +65,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 |---|---|
 | `GET` | `/api/ws` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/download` |
+| `GET` | `/api/direct/peers` |
 | `GET` | `/api/direct` |
 | `POST` | `/api/direct` |
 | `POST` | `/api/devices/pair/qr` |
@@ -223,9 +224,13 @@ Download original bytes by commit ID (`ref`) and `path`.
 
 ### Identity and devices
 
+#### `GET` `/api/direct/peers`
+
+Current account conversations as [peer ID, last record ID, last incoming ID], newest first.
+
 #### `GET`, `POST` `/api/direct`
 
-GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Storage charged to sender.
+GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender.
 
 #### `POST` `/api/devices/pair/qr`
 

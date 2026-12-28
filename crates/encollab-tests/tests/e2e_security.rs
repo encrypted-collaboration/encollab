@@ -89,8 +89,15 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     let before_a = usage(alice.admin_list_users().await?, alice.user_id());
     let before_b = usage(alice.admin_list_users().await?, bob.user_id());
     let data = b"PrivateAttachmentSentinel\0\xff".to_vec();
+    let bob_live = encollab_client::RealtimeHandle::connect(bob.clone()).await?;
+    let mut alerts = bob.subscribe_ui_events();
     let id = alice.send_direct(bob.user_id(), false, "PrivateChatSentinel".into(),
         "PrivateNameSentinel".into(), Some(data.clone())).await?;
+    let alert = tokio::time::timeout(std::time::Duration::from_secs(5), alerts.recv()).await??;
+    assert_eq!(alert.kind, "chat_message");
+    assert!(alert.payload.unwrap().contains("PrivateChatSentinel"));
+    assert_eq!(store.direct_peers(bob.user_id())?, vec![(alice.user_id().encode(),id,id)]);
+    assert_eq!(store.direct_peers(alice.user_id())?, vec![(bob.user_id().encode(),id,0)]);
     let query = |peer, attachment| encollab_proto::DirectQuery { peer, profile:false, after:0, attachment };
     let received = bob.read_direct(query(alice.user_id(),None)).await?;
     assert_eq!(received.len(),1);
@@ -112,6 +119,16 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert_eq!(bob.read_direct(query(alice.user_id(),None)).await?.len(),1);
     assert_no_plaintext_on_server(&server_dir,&["PrivateAttachmentSentinel","PrivateChatSentinel",
         "PrivateNameSentinel","OldProfileSentinel","NewProfileSentinel"]);
+
+    let update = tokio::time::timeout(std::time::Duration::from_secs(5),alerts.recv()).await??;
+    assert_eq!(update.kind,"profile_changed");
+    assert_eq!(update.space_id,alice.user_id().encode());
+    bob_live.close();
+    use encollab_client::engine::DirectAction;
+    bob.send_direct_action(alice.user_id(),false,String::new(),String::new(),None,
+        Some(DirectAction::React {target:id,emoji:"👍".into(),added:true})).await?;
+    let history = alice.read_direct(query(bob.user_id(),None)).await?;
+    assert!(matches!(&history[1].2.action,Some(DirectAction::React {target,added:true,..}) if *target == id));
 
     let token = "a".repeat(64);
     let relay = |who, op: &str, data: &str| store.pairing_relay(who,op,token.clone(),data.into());
@@ -2018,6 +2035,16 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         "pass2",
         "http://127.0.0.1:8080/".to_string(),
     )?;
+    let live = encollab_client::RealtimeHandle::connect(alice2.clone()).await?;
+    let mut changes = alice2.subscribe_ui_events();
+    alice1.send_direct(alice1.user_id(),true,"Available".into(),"avatar".into(),None).await?;
+    let change = tokio::time::timeout(std::time::Duration::from_secs(5),changes.recv()).await??;
+    assert_eq!(change.kind,"profile_changed");
+    let profiles = alice2.read_direct(encollab_proto::DirectQuery {
+        peer: alice1.user_id(), profile:true, after:0, attachment:None
+    }).await?;
+    assert_eq!(profiles[0].2.name,"avatar");
+    live.close();
     // Deliver the newest frame before initial HTTP sync, exactly as a fast
     // live subscription can do. Concurrent local sends need distinct counters.
     let (a, b) = tokio::join!(
