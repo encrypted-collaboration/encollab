@@ -25,7 +25,7 @@ use encollab_proto::{
 
 use crate::engine::{ClientEngine, EphemeralMessageView};
 use crate::git_http::{
-    browse_blob, browse_branches, browse_commits_paged, browse_diff, browse_tree,
+    download_blob, browse_blob, browse_branches, browse_commits_paged, browse_diff, browse_tree,
     compare_git_branches, create_git_branch, find_prs_for_commit, git_info_refs, git_receive_pack,
     git_upload_pack, merge_git_branches,
 };
@@ -134,6 +134,9 @@ pub fn build_web_ui_router(engine: ClientEngine) -> Router {
 pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
     let api_router = Router::new()
         .route("/api/ws", get(api_local_ws))
+        .route("/api/spaces/{space_id}/git/{repo}/download", get(api_git_download))
+        .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
+        .route("/api/devices/pair/qr", post(pair_qr))
         .route("/api/me", get(api_me))
         .route("/api/devices", get(api_devices))
         .route("/api/devices/pair/approve", post(api_pair_approve))
@@ -2853,4 +2856,119 @@ mod tests {
         let role_changed = members(&[(alice, TeamRole::Admin), (bob, TeamRole::ViewOnly)]);
         assert!(cached_team_members_changed(1, &cached, 1, &role_changed));
     }
+}
+
+async fn api_git_download(
+    State(st): State<WebUiState>, Path((space, repo)): Path<(String, String)>, Query(q): Query<BlobQuery>,
+) -> Result<Response, (StatusCode, String)> {
+    let team = TeamId::decode(&space).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let bytes = download_blob(&st.engine, team, &repo, q.r#ref.unwrap_or_default(), &q.path).await.map_err(internal_err)?;
+    let name = urlencoding::encode(q.path.rsplit('/').next().unwrap_or("file"));
+    Ok(([
+        (header::CONTENT_TYPE, "application/octet-stream"),
+        (header::CONTENT_DISPOSITION, &format!("attachment; filename*=UTF-8''{name}")),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "no-store"),
+    ], bytes).into_response())
+}
+
+#[derive(Deserialize)]
+struct DirectParams {
+    peer: String,
+    #[serde(default)]
+    profile: bool,
+    #[serde(default)]
+    after: u64,
+    attachment: Option<u64>,
+}
+
+async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectParams>)
+    -> Result<Response, (StatusCode, String)> {
+    let peer = UserId::decode(&q.peer).map_err(internal_err)?;
+    let rows = st.engine.read_direct(encollab_proto::DirectQuery {
+        peer, profile: q.profile, after: q.after, attachment: q.attachment,
+    }).await.map_err(internal_err)?;
+    let mut messages = Vec::new();
+    for (id, sender, body, file) in rows {
+        if let Some(bytes) = file {
+            return Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_DISPOSITION, "attachment"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response());
+        }
+        messages.push(serde_json::json!({"id":id, "sender":sender.encode(), "text":body.text,
+            "name":body.name, "timestamp":body.timestamp}));
+    }
+    if q.attachment.is_some() { return Err((StatusCode::NOT_FOUND, "file unavailable".into())); }
+    Ok(Json(messages).into_response())
+}
+
+#[derive(Deserialize)]
+struct DirectPost {
+    peer: String,
+    profile: bool,
+    text: String,
+    name: String,
+    file: Option<String>,
+}
+
+async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
+    -> Result<Json<u64>, (StatusCode, String)> {
+    use base64::Engine as _;
+    let peer = UserId::decode(&p.peer).map_err(internal_err)?;
+    if peer != st.engine.user_id() && !st.engine.db.list_contacts().map_err(internal_err)?.iter()
+        .any(|c| c.accepted && c.user_id == p.peer) {
+        return Err((StatusCode::FORBIDDEN, "accept contact first".into()));
+    }
+    let data = p.file.map(|s| base64::engine::general_purpose::STANDARD.decode(s)).transpose().map_err(internal_err)?;
+    if (p.profile && (p.text.chars().count()>120 || p.name.len()>32768 || data.is_some())) ||
+        (!p.profile && (p.text.len()>16000 || p.name.len()>512 || data.as_ref().is_some_and(|b| b.len()>8*1024*1024))) {
+        return Err((StatusCode::BAD_REQUEST, "message or file too large".into()));
+    }
+    Ok(Json(st.engine.send_direct(peer, p.profile, p.text, p.name, data).await.map_err(internal_err)?))
+}
+
+#[derive(Deserialize)]
+struct QrAction {
+    op: String,
+    #[serde(default)]
+    token: String,
+    #[serde(default)]
+    request: String,
+}
+
+async fn pair_qr(State(st): State<WebUiState>, Json(q): Json<QrAction>)
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    use base64::Engine as _;
+    use rand_core::{OsRng, RngCore};
+    let transport = &st.engine.transport;
+    let route = "/v1/auth/qr";
+    if q.op == "create" {
+        let mut random = [0;32];
+        OsRng.fill_bytes(&mut random);
+        let token = hex::encode(random);
+        let pem: String = transport.post_cbor(route, &("create",&token,"")).await.map_err(internal_err)?;
+        let data = serde_json::json!({
+            "version":"encollab-1","token":token,"user_id":st.engine.user_id().encode(),
+            "server_url":st.engine.ks.read().unwrap().server_url.clone(),
+            "pin":blake3::hash(pem.as_bytes()).to_hex().to_string(),
+            "expires":chrono::Utc::now().timestamp()+180,
+        });
+        let code = qrcode::QrCode::new(data.to_string().as_bytes()).map_err(internal_err)?;
+        let cells: Vec<bool> = code.to_colors().iter().map(|c| *c == qrcode::Color::Dark).collect();
+        return Ok(Json(serde_json::json!({"token":token,"size":code.width(),"cells":cells})));
+    }
+    let request: String = transport.post_cbor(route, &("peek",&q.token,"")).await.map_err(internal_err)?;
+    if q.op == "approve" {
+        if request.is_empty() || request != q.request {
+            return Err((StatusCode::BAD_REQUEST, "pairing request changed".into()));
+        }
+        let (_, bundle) = st.engine.approve_pairing_request(&request).await.map_err(internal_err)?;
+        let result: Result<String,_> = transport.post_cbor(route, &("approve",&q.token,&bundle)).await;
+        if result.is_err() {
+            return Ok(Json(serde_json::json!({"manual":bundle})));
+        }
+        return Ok(Json(serde_json::json!({"approved":true})));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(&request).map_err(internal_err)?;
+    let sas = encollab_crypto::Hash32::hash_domain("encollab-v1-pair-sas", &bytes).to_hex()[..8].to_uppercase();
+    Ok(Json(serde_json::json!({"request":request,"sas":sas})))
 }

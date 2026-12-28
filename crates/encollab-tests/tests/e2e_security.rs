@@ -82,6 +82,51 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     .await?;
     assert_eq!(bob.server_role(), ServerRole::Ordinary);
 
+    // No team or shared space is needed. Only the sender pays, including file bytes.
+    let usage = |users: Vec<encollab_proto::AdminUserSummary>, uid| {
+        users.into_iter().find(|u| u.user_id == uid).unwrap().bytes_used
+    };
+    let before_a = usage(alice.admin_list_users().await?, alice.user_id());
+    let before_b = usage(alice.admin_list_users().await?, bob.user_id());
+    let data = b"PrivateAttachmentSentinel\0\xff".to_vec();
+    let id = alice.send_direct(bob.user_id(), false, "PrivateChatSentinel".into(),
+        "PrivateNameSentinel".into(), Some(data.clone())).await?;
+    let query = |peer, attachment| encollab_proto::DirectQuery { peer, profile:false, after:0, attachment };
+    let received = bob.read_direct(query(alice.user_id(),None)).await?;
+    assert_eq!(received.len(),1);
+    assert_eq!(received[0].2.text,"PrivateChatSentinel");
+    assert!(received[0].3.is_none());
+    assert_eq!(bob.read_direct(query(alice.user_id(),Some(id))).await?[0].3.as_ref(),Some(&data));
+    assert_eq!(alice.read_direct(query(bob.user_id(),Some(id))).await?[0].3.as_ref(),Some(&data));
+    assert!(bob.read_direct(query(bob.user_id(),Some(id))).await?.is_empty());
+    assert!(usage(alice.admin_list_users().await?,alice.user_id()) > before_a + data.len() as u64);
+    assert_eq!(usage(alice.admin_list_users().await?,bob.user_id()),before_b);
+    for status in ["OldProfileSentinel","NewProfileSentinel"] {
+        alice.send_direct(bob.user_id(), true, status.into(), String::new(), None).await?;
+    }
+    let profiles = bob.read_direct(encollab_proto::DirectQuery {
+        profile:true, ..query(alice.user_id(),None)
+    }).await?;
+    assert_eq!(profiles.len(),1);
+    assert_eq!(profiles[0].2.text,"NewProfileSentinel");
+    assert_eq!(bob.read_direct(query(alice.user_id(),None)).await?.len(),1);
+    assert_no_plaintext_on_server(&server_dir,&["PrivateAttachmentSentinel","PrivateChatSentinel",
+        "PrivateNameSentinel","OldProfileSentinel","NewProfileSentinel"]);
+
+    let token = "a".repeat(64);
+    let relay = |who, op: &str, data: &str| store.pairing_relay(who,op,token.clone(),data.into());
+    let owner = Some((alice.user_id(),alice.device_id()));
+    assert!(relay(None,"create","").is_err());
+    relay(owner,"create","")?;
+    relay(None,"claim","one")?;
+    assert!(relay(None,"claim","two").is_err());
+    assert!(relay(Some((bob.user_id(),bob.device_id())),"peek","").is_err());
+    assert_eq!(relay(owner,"peek","")?,"one");
+    assert!(relay(None,"approve","fake").is_err());
+    relay(owner,"approve","sealed")?;
+    assert_eq!(relay(None,"receive","")?,"sealed");
+    assert!(relay(None,"receive","").is_err());
+
     // Reusing single-use owner invite MUST fail
     assert!(ClientEngine::register_with_invite(
         &tmp.path().join("eve"),

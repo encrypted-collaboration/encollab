@@ -66,6 +66,7 @@ pub struct ServerStore {
     server_cert_pem: String,
     server_key_pem: String,
     server_leaf_cert_hash: [u8; 32],
+    pair_rooms: Mutex<HashMap<String, PairRoom>>,
     challenges: Mutex<HashMap<[u8; 32], PendingChallenge>>,
 }
 
@@ -114,6 +115,7 @@ impl ServerStore {
             server_cert_pem,
             server_key_pem,
             server_leaf_cert_hash,
+            pair_rooms: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
         }))
     }
@@ -1299,6 +1301,53 @@ impl ServerStore {
     // Sealed Inbox (Contact Requests / Direct Calendar Invites)
     // ========================================================================
 
+    pub fn direct_send(&self, uid: UserId, did: DeviceId, msg: encollab_proto::DirectRecord,
+        attachment: Option<encollab_crypto::EncryptedEnvelope>) -> StoreResult<u64> {
+        let raw = to_cbor(&msg)?;
+        if msg.sender != uid || msg.device != did || raw.len() > 128 * 1024 ||
+            (msg.profile && attachment.is_some()) {
+            return Err(StoreError::BadRequest("invalid direct message".into()));
+        }
+        let data = match attachment { Some(file) => to_cbor(&file)?, None => Vec::new() };
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sender = uid.encode();
+        let recipient = msg.recipient.encode();
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE user_id=? AND deleted=0)",
+            [&recipient], |r| r.get::<_,bool>(0))? {
+            return Err(StoreError::NotFound("unknown recipient".into()));
+        }
+        let mut delta = (raw.len() + data.len()) as i64;
+        if msg.profile {
+            delta -= tx.query_row("SELECT length(record) FROM direct WHERE sender=? AND recipient=? AND profile=1",
+                params![sender, recipient], |r| r.get::<_,i64>(0)).optional()?.unwrap_or(0);
+            tx.execute("DELETE FROM direct WHERE sender=? AND recipient=? AND profile=1", params![sender, recipient])?;
+        }
+        tx.execute("INSERT INTO direct(sender,recipient,profile,record,attachment) VALUES(?,?,?,?,?)",
+            params![sender, recipient, msg.profile, raw, data])?;
+        let id = tx.last_insert_rowid();
+        add_space_bytes_locked(&tx, &SpaceId::Personal(uid), delta)?;
+        tx.commit()?;
+        Ok(id as u64)
+    }
+
+    pub fn direct_read(&self, uid: UserId, q: encollab_proto::DirectQuery)
+        -> StoreResult<Vec<(u64, encollab_proto::DirectRecord, Option<encollab_crypto::EncryptedEnvelope>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id,record,CASE WHEN ?5 IS NOT NULL THEN attachment END
+            FROM direct WHERE profile=?3 AND id>?4 AND (?5 IS NULL OR id=?5)
+              AND ((sender=?2 AND recipient=?1) OR (?3=0 AND sender=?1 AND recipient=?2))
+            ORDER BY id LIMIT 32")?;
+        let mut rows = stmt.query(params![uid.encode(), q.peer.encode(), q.profile, q.after, q.attachment])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            let file: Option<Vec<u8>> = row.get(2)?;
+            messages.push((row.get(0)?, from_cbor(&row.get::<_,Vec<u8>>(1)?)?,
+                file.filter(|b| !b.is_empty()).map(|b| from_cbor(&b)).transpose()?));
+        }
+        Ok(messages)
+    }
+
     pub fn inbox_send(&self, recipient: &UserId, sealed: &SealedBox) -> StoreResult<u64> {
         let conn = self.conn.lock().unwrap();
         let exists: Option<i64> = conn
@@ -1632,7 +1681,14 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             updated_at_ms INTEGER NOT NULL,
             PRIMARY KEY (team_id, repo_id_hash, ref_name_hash)
         );
-        CREATE TABLE IF NOT EXISTS inbox (
+        CREATE TABLE IF NOT EXISTS direct (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender TEXT NOT NULL, recipient TEXT NOT NULL, profile INTEGER NOT NULL,
+    record BLOB NOT NULL, attachment BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS direct_pair ON direct(sender, recipient, profile, id);
+
+CREATE TABLE IF NOT EXISTS inbox (
             msg_id INTEGER PRIMARY KEY AUTOINCREMENT,
             recipient_user_id TEXT NOT NULL,
             raw_sealed BLOB NOT NULL,
@@ -1872,5 +1928,51 @@ fn str_to_team_role(s: &str) -> TeamRole {
         "admin" => TeamRole::Admin,
         "write" => TeamRole::Write,
         _ => TeamRole::ViewOnly,
+    }
+}
+
+// A QR capability is short-lived and single use. No private key material
+// passes through the relay, only the public request and sealed response.
+struct PairRoom {
+    owner: (UserId, DeviceId),
+    created: std::time::Instant,
+    request: Option<String>,
+    approval: Option<String>,
+}
+
+impl ServerStore {
+    pub fn pairing_relay(&self, who: Option<(UserId, DeviceId)>, op: &str, token: String, value: String) -> StoreResult<String> {
+        if op == "certificate" { return Ok(self.server_cert_pem.clone()); }
+        let invalid = || StoreError::BadRequest("QR pairing expired or invalid".into());
+        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(invalid()); }
+        let mut rooms = self.pair_rooms.lock().unwrap();
+        rooms.retain(|_, r| r.created.elapsed().as_secs() < 180);
+        if op == "create" {
+            let owner = who.ok_or_else(invalid)?;
+            rooms.retain(|_, r| r.owner != owner);
+            if rooms.len() >= 256 || rooms.contains_key(&token) { return Err(invalid()); }
+            rooms.insert(token, PairRoom { owner, created: std::time::Instant::now(), request: None, approval: None });
+            return Ok(self.server_cert_pem.clone());
+        }
+        let room = rooms.get_mut(&token).ok_or_else(invalid)?;
+        match op {
+            "claim" if room.request.is_none() && !value.is_empty() && value.len() <= 65536 => {
+                room.request = Some(value);
+                Ok(String::new())
+            }
+            "peek" if who == Some(room.owner) && room.approval.is_none() => Ok(room.request.clone().unwrap_or_default()),
+            "approve" if who == Some(room.owner) && room.request.is_some() && room.approval.is_none() => {
+                room.approval = Some(value);
+                Ok(String::new())
+            }
+            "receive" => {
+                if let Some(bundle) = room.approval.take() {
+                    rooms.remove(&token);
+                    return Ok(bundle);
+                }
+                Ok(String::new())
+            }
+            _ => Err(invalid()),
+        }
     }
 }

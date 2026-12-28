@@ -5,6 +5,7 @@ function bindFormActions() {
   const area = document.getElementById('formArea');
   area.querySelector('#unlockBtn')?.addEventListener('click', doUnlock);
   area.querySelector('#regBtn')?.addEventListener('click', doRegister);
+  area.querySelector('#qrImage')?.addEventListener('change', readPairQr);
   area.querySelector('#pairReqBtn')?.addEventListener('click', doPairRequest);
   area.querySelector('#pairDoneBtn')?.addEventListener('click', doPairComplete);
   area.querySelector('#recBtn')?.addEventListener('click', doRecover);
@@ -29,7 +30,8 @@ function bindFormActions() {
     if (mode === 'register') doRegister();
     else if (mode === 'pair') {
       const s2 = document.getElementById('pairStep2');
-      if (s2 && s2.style.display !== 'none') doPairComplete();
+      if (document.getElementById('pairReqBtn').disabled) return;
+      if (s2 && s2.style.display === 'block') doPairComplete();
       else doPairRequest();
     } else if (mode === 'recover') doRecover();
   };
@@ -101,6 +103,12 @@ function renderMode() {
   } else if (mode === 'pair') {
     document.getElementById('subtitle').textContent = 'Link this device to an existing account without touching your 24-word Paper Key.';
     area.innerHTML = `
+      <label>Local keystore passphrase (optional · leave blank only on a trusted device)</label>
+      <input id="pairPass" type="password" autocomplete="new-password">
+      <label>Join by QR image · from Devices &amp; Security</label>
+      <input type="file" id="qrImage" accept="image/*">
+      <div id="qrJoin"></div>
+      <h4>Manual pairing</h4>
       <label>Server URL</label>
       <input id="srv" placeholder="https://127.0.0.1:8443" />
       <label>Your UserID</label>
@@ -112,8 +120,6 @@ function renderMode() {
         <textarea id="pairReqOut" rows="3" readonly></textarea>
         <label>2. Paste Sealed Approval Bundle from Device 1</label>
         <textarea id="pairAppIn" rows="3" placeholder="Paste approval bundle..."></textarea>
-        <label>Local Keystore Passphrase (optional — leave blank to stay unlocked)</label>
-        <input id="pass" type="password" placeholder="Leave blank for no passphrase (trusted endpoints only)" />
         <button class="primary" id="pairDoneBtn">3. Complete Device Pairing</button>
       </div>`;
     document.getElementById('srv').value = defaultSrv;
@@ -238,7 +244,7 @@ async function doPairComplete() {
     body: JSON.stringify({
       server_url: document.getElementById('srv').value.trim(),
       approval_b64: document.getElementById('pairAppIn').value.trim(),
-      passphrase: document.getElementById('pass').value
+      passphrase: document.getElementById('pairPass').value
     })
   });
   if (!res.ok) return showErr(await res.text());
@@ -266,3 +272,69 @@ document.querySelectorAll('#tabBar .tab').forEach((btn) => {
   btn.addEventListener('click', () => setMode(btn.dataset.mode, btn));
 });
 loadState();
+
+async function readPairQr(e) {
+  const picker = e.target, file = picker.files[0];
+  if (!file) return;
+  const join = document.getElementById('qrJoin');
+  const manual = document.getElementById('pairReqBtn');
+  const server = document.getElementById('srv'), uid = document.getElementById('uid');
+  const json = async (path, options) => {
+    const res = await fetch(path, {method:'POST', ...options});
+    if (!res.ok) throw new Error(await res.text());
+    return res.json();
+  };
+  picker.disabled = true;
+  join.textContent = 'Reading code…';
+  try {
+    const image = await createImageBitmap(file);
+    const canvas = document.createElement('canvas');
+    const ratio = Math.min(1,1280/Math.max(image.width,image.height));
+    const w = canvas.width = Math.round(image.width*ratio), h = canvas.height = Math.round(image.height*ratio);
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(image,0,0,w,h);
+    image.close();
+    const rgba = ctx.getImageData(0,0,w,h).data, gray = new Uint8Array(w*h);
+    for (let i=0;i<gray.length;i++) gray[i]=(rgba[i*4]+2*rgba[i*4+1]+rgba[i*4+2])/4;
+    const code = await json('/setup/pair/scan?width='+w+'&height='+h,{body:gray});
+    if (!join.isConnected) return;
+    server.value = code.server_url;
+    uid.value = code.user_id;
+    join.textContent = 'Check the server and account below before joining.';
+    const button = document.createElement('button');
+    button.textContent = 'Join ' + code.server_url;
+    join.append(button);
+    const relay = start => json('/setup/pair/qr',{headers:{'Content-Type':'application/json'},body:JSON.stringify({code,start})});
+    button.onclick = async () => {
+      server.value = code.server_url;
+      uid.value = code.user_id;
+      manual.disabled = server.disabled = uid.disabled = picker.disabled = true;
+      document.getElementById('pairPass').readOnly = true;
+      join.textContent = 'Requesting pairing…';
+      try {
+        const result = await relay(true);
+        if (!join.isConnected) return;
+        document.getElementById('pairReqOut').value = result.request;
+        join.textContent = 'Compare this code on both devices before approving: ' + result.sas;
+        join.className = 'sas';
+        while (join.isConnected) {
+          await new Promise(r => setTimeout(r,2000));
+          if (!join.isConnected) return;
+          const {approval} = await relay(false);
+          if (!approval || !join.isConnected) continue;
+          join.textContent = 'Approved. Completing setup…';
+          document.getElementById('pairAppIn').value = approval;
+          document.getElementById('pairStep2').style.display = 'block';
+          await doPairComplete();
+          return;
+        }
+      } catch(err) {
+        join.textContent = err.message;
+        document.getElementById('pairStep2').style.display = 'block';
+        manual.disabled = server.disabled = uid.disabled = picker.disabled = false;
+        document.getElementById('pairPass').readOnly = false;
+      }
+    };
+  } catch(err) { join.textContent = err.message; }
+  finally { picker.value = ''; picker.disabled = false; }
+}

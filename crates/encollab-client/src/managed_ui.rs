@@ -647,6 +647,8 @@ async fn managed_router(
         .route("/setup/lock", post(setup_lock))
         .route("/setup/register", post(setup_register))
         .route("/setup/recover", post(setup_recover))
+        .route("/setup/pair/scan", post(scan_pair_qr))
+        .route("/setup/pair/qr", post(join_qr))
         .route("/setup/pair/request", post(setup_pair_request))
         .route("/setup/pair/complete", post(setup_pair_complete))
         .route("/setup/paper-key-ack", post(setup_paper_key_ack))
@@ -735,4 +737,162 @@ pub static ANDROID_CALLBACK: std::sync::OnceLock<Box<dyn Fn(&str, &str) + Send +
 #[cfg(target_os = "android")]
 pub(crate) fn android_event(kind: &str, route: &str) {
     if let Some(callback) = ANDROID_CALLBACK.get() { callback(kind, route); }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+struct PairCode {
+    version: String,
+    user_id: String,
+    server_url: String,
+    token: String,
+    pin: String,
+    expires: i64,
+}
+
+impl PairCode {
+    fn validate(&self) -> anyhow::Result<UserId> {
+        let uri: axum::http::Uri = self.server_url.parse()?;
+        anyhow::ensure!(self.version == "encollab-1" && uri.scheme_str() == Some("https")
+            && uri.host().is_some() && uri.path() == "/" && uri.query().is_none()
+            && !self.server_url.contains('@') && self.token.len() == 64 && self.pin.len() == 64,
+            "Invalid pairing QR");
+        let now = chrono::Utc::now().timestamp();
+        anyhow::ensure!(self.expires > now && self.expires <= now + 210, "QR expired or clock incorrect");
+        Ok(UserId::decode(&self.user_id)?)
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanSize { width: usize, height: usize }
+
+async fn scan_pair_qr(axum::extract::Query(size): axum::extract::Query<ScanSize>, pixels: axum::body::Bytes)
+    -> Result<Json<PairCode>, (StatusCode,String)> {
+    let (w,h) = (size.width,size.height);
+    let bad = || (StatusCode::BAD_REQUEST, "Select a clear image of a valid pairing QR".to_string());
+    if !(32..=1280).contains(&w) || !(32..=1280).contains(&h) || w*h != pixels.len() { return Err(bad()); }
+    let code = tokio::task::spawn_blocking(move || {
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(w,h,|x,y| pixels[y*w+x]);
+        image.detect_grids().into_iter().find_map(|grid| {
+            let (_, raw) = grid.decode().ok()?;
+            serde_json::from_str::<PairCode>(&raw).ok()
+        })
+    }).await.map_err(|_| bad())?.ok_or_else(bad)?;
+    code.validate().map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))?;
+    Ok(Json(code))
+}
+
+#[derive(Deserialize)]
+struct JoinQr { code: PairCode, start: bool }
+
+async fn join_qr(State(st): State<ManagedState>, Json(input): Json<JoinQr>)
+    -> Result<Json<serde_json::Value>,(StatusCode,String)> {
+    join_qr_inner(st,input).await.map(Json).map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))
+}
+
+async fn join_qr_inner(st: ManagedState, input: JoinQr) -> anyhow::Result<serde_json::Value> {
+    use crate::transport::MtlsClient;
+    let code = input.code;
+    let uid = code.validate()?;
+    let route = "/v1/auth/qr";
+    // Never send the token over the unauthenticated bootstrap connection.
+    let bootstrap = match st.ca_cert_pem.as_deref().filter(|s| !s.is_empty()) {
+        Some(ca) => MtlsClient::new(&code.server_url, ca, None)?,
+        None => MtlsClient::new_bootstrap(&code.server_url)?.0,
+    };
+    let pem: String = bootstrap.post_cbor(route, &("certificate","","")).await?;
+    anyhow::ensure!(blake3::hash(pem.as_bytes()).to_hex().to_string() == code.pin, "QR server certificate mismatch");
+    let client = MtlsClient::new_pinned_leaf(&code.server_url,&pem,None)?;
+    if input.start {
+        let (request, sas) = ClientEngine::pairing_request_with_pin(&st.data_dir,&code.server_url,None,uid,Some(&pem)).await?;
+        let _: String = client.post_cbor(route, &("claim",&code.token,&request)).await?;
+        Ok(serde_json::json!({"request":request,"sas":sas}))
+    } else {
+        let approval: String = client.post_cbor(route, &("receive",&code.token,"")).await?;
+        Ok(serde_json::json!({"approval":approval}))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pairing_image_roundtrip_and_expiry() {
+    let raw = serde_json::json!({
+        "version":"encollab-1", "user_id":UserId([7;32]).encode(),
+        "token":"a".repeat(64), "pin":"b".repeat(64), "server_url":"https://localhost:8443",
+        "expires":chrono::Utc::now().timestamp()+180,
+    });
+    let qr = qrcode::QrCode::new(raw.to_string()).unwrap();
+    let w = (qr.width()+8)*6;
+    let mut pixels = vec![255u8;w*w];
+    for y in 24..w-24 {
+        for x in 24..w-24 {
+            if qr[(x/6-4,y/6-4)] == qrcode::Color::Dark { pixels[y*w+x] = 0; }
+        }
+    }
+    let Json(mut code) = scan_pair_qr(axum::extract::Query(ScanSize {width:w,height:w}),pixels.into()).await.unwrap();
+    assert_eq!(code.user_id,UserId([7;32]).encode());
+    code.expires = chrono::Utc::now().timestamp()-1;
+    assert!(code.validate().is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn qr_pairing_through_both_local_routers() -> anyhow::Result<()> {
+    use axum::body::{to_bytes, Body};
+    use encollab_server::{ServerStore, spawn_server};
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    async fn post_json(app: &Router, path: &str, data: Value) -> anyhow::Result<Value> {
+        let request = axum::http::Request::builder().method("POST").uri(path)
+            .header("host","127.0.0.1:8080").header("content-type","application/json")
+            .body(Body::from(data.to_string()))?;
+        let res = app.clone().oneshot(request).await.unwrap();
+        let status = res.status();
+        let body = to_bytes(res.into_body(), 2_000_000).await?;
+        anyhow::ensure!(status.is_success(), "{path}: {}",String::from_utf8_lossy(&body));
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    let dir = tempfile::tempdir()?;
+    let store = ServerStore::open(&dir.path().join("server"), &["localhost".into()])?;
+    let (_, invite) = store.admin_create_invite(encollab_crypto::ServerRole::Owner,1,None)?;
+    let running = spawn_server("127.0.0.1:0".parse()?,store).await?;
+    let server = format!("https://localhost:{}",running.local_addr.port());
+    let (engine,_) = ClientEngine::register_with_invite_opt_ca(
+        &dir.path().join("one"),&server,None,&invite,"Alice","pass","http://127.0.0.1:8080/".into()
+    ).await?;
+    let expected = engine.user_id();
+    let old = crate::web_ui::build_web_ui_router(engine);
+    let fresh = dir.path().join("two");
+    let new = managed_router(fresh.clone(),"127.0.0.1:8080".parse()?,None,None,None,None).await?;
+    let route = "/api/devices/pair/qr";
+    let qr = post_json(&old,route,json!({"op":"create"})).await?;
+    let size = qr["size"].as_u64().unwrap() as usize;
+    let w = (size+8)*6;
+    let mut pixels = vec![255u8; w*w];
+    for y in 24..w-24 {
+        for x in 24..w-24 {
+            if qr["cells"][(y/6-4)*size+x/6-4] == true { pixels[y*w+x] = 0; }
+        }
+    }
+    let scan = axum::http::Request::builder().method("POST")
+        .uri(format!("/setup/pair/scan?width={w}&height={w}")).body(Body::from(pixels))?;
+    let res = new.clone().oneshot(scan).await.unwrap();
+    let code: Value = serde_json::from_slice(&to_bytes(res.into_body(),10000).await?)?;
+    assert_eq!(code["server_url"], server);
+    let mut wrong = code.clone();
+    wrong["pin"] = json!("0".repeat(64));
+    assert!(post_json(&new,"/setup/pair/qr",json!({"code":wrong,"start":true})).await.is_err());
+    let claim = post_json(&new,"/setup/pair/qr",json!({"code":code,"start":true})).await?;
+    let peek = post_json(&old,route,json!({"op":"peek","token":qr["token"]})).await?;
+    assert_eq!(claim["sas"],peek["sas"]);
+    assert_eq!(claim["request"],peek["request"]);
+    let approved = post_json(&old,route,json!({"op":"approve","token":qr["token"],"request":peek["request"]})).await?;
+    assert_eq!(approved["approved"],true);
+    let bundle = post_json(&new,"/setup/pair/qr",json!({"code":code,"start":false})).await?;
+    post_json(&new,"/setup/pair/complete",json!({"approval_b64":bundle["approval"],"server_url":server,"passphrase":"pass2"})).await?;
+    let linked = ClientEngine::open_existing(&fresh,"pass2","http://127.0.0.1:8080/".into())?;
+    assert_eq!(linked.user_id(),expected);
+    assert!(linked.admin_list_users().await?.iter().any(|u| u.user_id==expected && u.active_devices==2));
+    Ok(())
 }
