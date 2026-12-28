@@ -61,7 +61,6 @@ impl ManagedState {
         });
         *self.inner.write().unwrap() = Some((engine.clone(), router, rt_slot.clone()));
         let self_session = self.session.clone();
-        #[cfg(target_os = "android")]
         let (live, generation) = (rt_slot.clone(), self.session.clone());
         let session = self.session.clone();
         engine.spawn_reminder_loop(move || session.load(Ordering::SeqCst) == session_gen);
@@ -85,11 +84,8 @@ impl ManagedState {
                 }
 
                 let connection = RealtimeHandle::connect(engine.clone());
-                #[cfg(target_os = "android")]
                 let connection = tokio::time::timeout(std::time::Duration::from_secs(30), connection)
                     .await.ok().and_then(Result::ok);
-                #[cfg(not(target_os = "android"))]
-                let connection = connection.await.ok();
                 if let Some(h) = connection {
                     let mut slot = rt_slot.write().unwrap();
                     if session.load(Ordering::SeqCst) != session_gen {
@@ -97,6 +93,9 @@ impl ManagedState {
                         return;
                     }
                     *slot = Some(h.clone());
+                    drop(slot);
+                    // The local UI WebSocket can outlive the server connection.
+                    engine.notify_ui("direct_resync", &engine.user_id().encode());
                 }
                 let handle = rt_slot.read().unwrap().clone();
                 if let Some(h) = handle {
@@ -126,7 +125,22 @@ impl ManagedState {
             }
         };
         #[cfg(not(target_os = "android"))]
-        tokio::spawn(connect());
+        tokio::spawn(async move {
+            use std::time::Duration;
+            let mut retry = 2;
+            while generation.load(Ordering::SeqCst) == session_gen {
+                connect().await;
+                while generation.load(Ordering::SeqCst) == session_gen
+                    && live.read().unwrap().as_ref().is_some_and(RealtimeHandle::connected) {
+                    retry = 2;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                if let Some(h) = live.write().unwrap().take() { h.close(); }
+                if generation.load(Ordering::SeqCst) != session_gen { break; }
+                tokio::time::sleep(Duration::from_secs(retry)).await;
+                retry = (retry * 2).min(60);
+            }
+        });
         #[cfg(target_os = "android")]
         tokio::spawn(async move {
             use std::time::Duration;

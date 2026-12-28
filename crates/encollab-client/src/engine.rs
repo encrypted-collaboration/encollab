@@ -545,7 +545,7 @@ impl ClientEngine {
             }
         }
 
-        if matches!(kind, "profile_changed" | "direct_changed") {
+        if matches!(kind, "profile_changed" | "direct_changed" | "direct_resync") {
             // Invalidation hints must never launch the browser or evict queued alerts.
             let _ = self.ui_tx.send(event);
             return;

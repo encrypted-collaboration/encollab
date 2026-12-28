@@ -62,7 +62,6 @@ impl RealtimeHandle {
         let join_handle = tokio::spawn(async move {
             let writer = tokio::spawn(async move {
                 loop {
-                    #[cfg(target_os = "android")]
                     let frame = match tokio::time::timeout(std::time::Duration::from_secs(90), rx.recv()).await {
                         Ok(frame) => frame,
                         Err(_) => {
@@ -70,8 +69,6 @@ impl RealtimeHandle {
                             continue;
                         }
                     };
-                    #[cfg(not(target_os = "android"))]
-                    let frame = rx.recv().await;
                     let Some(frame) = frame else { break; };
                     debug!("sending frame to server");
                     if let Ok(bytes) = to_cbor(&frame) {
@@ -89,13 +86,10 @@ impl RealtimeHandle {
             }
             let _writer = Writer(writer);
             loop {
-                #[cfg(target_os = "android")]
                 let next = match tokio::time::timeout(std::time::Duration::from_secs(210), ws_rx.next()).await {
                     Ok(next) => next,
                     Err(_) => break,
                 };
-                #[cfg(not(target_os = "android"))]
-                let next = ws_rx.next().await;
                 let Some(Ok(msg)) = next else { break; };
                 let Message::Binary(data) = msg else {
                     continue;
@@ -424,7 +418,6 @@ impl RealtimeHandle {
         self.revoked_teams.lock().unwrap().contains(team_id)
     }
 
-    #[cfg(target_os = "android")]
     pub(crate) fn connected(&self) -> bool {
         !self.tx.is_closed() && self.task.lock().unwrap().as_ref().is_some_and(|h| !h.is_finished())
     }

@@ -1004,6 +1004,12 @@ function connectLocalWs() {
         await handleInboundWebRtcSignal(msg.space_id, JSON.parse(msg.payload));
         return;
       }
+      if (msg.kind === 'direct_resync') {
+        profileCache.clear();
+        hydrateProfiles(document);
+        await syncDirectHeads();
+        if (state.tab !== 'chat' || !state.dm) return;
+      }
       if (msg.kind === 'profile_changed') {
         profileCache.delete(msg.space_id);
         hydrateProfiles(document);
@@ -1817,7 +1823,7 @@ async function renderChat(el) {
                 ${peer?'<span id="dmStatus" class="muted"></span>':''}
                 <span class="pill ok">Encrypted</span>
                 ${pinnedCount ? `<button class="sm" data-ui-click="[&quot;openPinnedMessagesModal&quot;]">📌 Pinned (${pinnedCount})</button>` : ''}
-                ${peer?'':`                <button class="sm" data-ui-click="[&quot;openEditTopicModal&quot;]" title="Edit channel topic">✎ Topic</button>`}
+                ${peer?'':`<button class="sm" data-ui-click="[&quot;openEditTopicModal&quot;]" title="Edit channel topic">✎ Topic</button>`}
               </div>
               ${curChan.topic ? `<div class="muted u-33ad0287">${esc(curChan.topic)}</div>` : ''}
             </div>
@@ -1855,7 +1861,7 @@ async function renderChat(el) {
                   <input type="file" multiple data-ui-change="[&quot;uploadChatFiles&quot;,&quot;$files&quot;,false]" class="hidden" />
                   <span class="btn-like-sm">📎 Attach File / Image</span>
                 </label>
-                ${peer?'':`                <button class="sm" data-ui-click="[&quot;openChatInviteModal&quot;]" title="Share Calendar Invite">📅 Invite</button>`}
+                ${peer?'':`<button class="sm" data-ui-click="[&quot;openChatInviteModal&quot;]" title="Share Calendar Invite">📅 Invite</button>`}
               </div>
               <button class="sm primary" data-ui-click="[&quot;sendChat&quot;]">Send Message</button>
             </div>
@@ -5358,7 +5364,8 @@ function directList() {
   const peers = new Set([...directHeads.keys(), ...acceptedPeers()]);
   if (state.dm) peers.add(state.dm);
   return [...peers].map(peer => {
-    const unread = (directHeads.get(peer)?.incoming || 0) > Number(localStorage.getItem(readKey(peer)) || 0);
+    const unread = (directHeads.get(peer)?.incoming || 0) > Number(localStorage.getItem(readKey(peer)) || 0)
+      || state.chatNotifications.some(n => n.unread && n.direct_peer===peer);
     return `<button class="nav-btn dm-row ${peer===state.dm?'active':''} ${unread?'dm-unread':''}"
       data-ui-click="[&quot;openDirect&quot;,&quot;${esc(peer)}&quot;]" title="${esc(peer)}">
       <span class="msg-avatar" data-profile="${esc(peer)}">${esc(resolveName(peer)[0])}</span>
@@ -5381,7 +5388,7 @@ async function syncDirectHeads() {
 }
 
 function readDirectThrough(peer,id) {
-  if (document.hidden || state.tab !== 'chat' || state.dm !== peer) return;
+  if (document.hidden || state.tab !== 'chat' || state.dm !== peer || state.chatQuery) return;
   const key = readKey(peer);
   localStorage.setItem(key, String(Math.max(Number(localStorage.getItem(key)||0),id)));
   markChannelNotifsRead(state.me.user_id,directChannel(peer),state.activeThreadId);
