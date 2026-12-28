@@ -128,6 +128,9 @@ pub struct ClientEngine {
     ui_browser_last_launch: Arc<Mutex<Option<Instant>>>,
     /// Spaces currently being synced in the background.
     sync_inflight: Arc<Mutex<HashSet<String>>>,
+    // All engine clones share one writer per space. The UI's sync_inflight
+    // debounce alone cannot coordinate startup, realtime and local sends.
+    event_writers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Last completed background sync time per space, in unix ms.
     last_sync_ms: Arc<Mutex<HashMap<String, i64>>>,
     teams_refresh_inflight: Arc<AtomicBool>,
@@ -470,6 +473,7 @@ impl ClientEngine {
             ui_pending: Arc::new(Mutex::new(VecDeque::new())),
             ui_browser: Arc::new(Mutex::new(Some(url))),
             ui_browser_last_launch: Arc::new(Mutex::new(None)),
+            event_writers: Arc::new(Mutex::new(HashMap::new())),
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
             last_sync_ms: Arc::new(Mutex::new(HashMap::new())),
             teams_refresh_inflight: Arc::new(AtomicBool::new(false)),
@@ -1959,11 +1963,20 @@ impl ClientEngine {
         }
     }
 
+    async fn event_writer(&self, space: SpaceId) -> tokio::sync::OwnedMutexGuard<()> {
+        let writer = self.event_writers.lock().unwrap()
+            .entry(space.as_str_id()).or_default().clone();
+        writer.lock_owned().await
+    }
+
     pub async fn publish_event(
         &self,
         space_id: SpaceId,
         payload: EventPayload,
     ) -> anyhow::Result<u64> {
+        // Hold through append and local application so two sends cannot sign
+        // different events with the same next_author_seq.
+        let _writer = self.event_writer(space_id).await;
         if let SpaceId::Team(tid) = space_id {
             self.refresh_team(&tid).await?;
         }
@@ -2143,63 +2156,64 @@ impl ClientEngine {
     /// decrypt, and apply all new events for `space_id` into local SQLite.
     /// Returns `(applied_count, rejected_count)`.
     pub async fn sync_space(&self, space_id: SpaceId) -> anyhow::Result<(usize, usize)> {
+        let _writer = self.event_writer(space_id).await;
         if let SpaceId::Team(tid) = space_id {
             self.refresh_team(&tid).await?;
         }
 
-        let mut cursor = self.db.get_sync_cursor(&space_id)?;
+        let cursor = self.db.get_sync_cursor(&space_id)?;
         // Verify any advertised snapshot, but never treat it as authoritative state.
         let _ = self.restore_from_latest_snapshot(space_id).await;
-        let mut applied = 0usize;
-        let mut rejected = 0usize;
+        self.replay_locked(space_id, cursor, None).await
+    }
 
+    // Only the ordered HTTP log advances the durable cursor. For an early
+    // WebSocket frame, replay just its predecessors so the live caller still
+    // receives the decrypted payload for notifications.
+    async fn replay_locked(
+        &self,
+        space_id: SpaceId,
+        mut cursor: u64,
+        through: Option<u64>,
+    ) -> anyhow::Result<(usize, usize)> {
+        let mut applied = 0;
+        let mut rejected = 0;
         loop {
-            let resp: FetchEventsResponse = self
-                .transport
-                .post_cbor(
-                    "/v1/sync/fetch",
-                    &FetchEventsRequest {
-                        space_id,
-                        after_seq: cursor,
-                        limit: 200,
-                    },
-                )
-                .await?;
+            let limit = through.map_or(200, |end| (end - cursor).min(200) as u32);
+            let resp: FetchEventsResponse = self.transport.post_cbor(
+                "/v1/sync/fetch",
+                &FetchEventsRequest { space_id, after_seq: cursor, limit },
+            ).await?;
             self.check_event_log_head(&space_id, resp.head_seq, &resp.head_event_hash, false)?;
-            if resp.events.is_empty() {
-                break;
-            }
+            anyhow::ensure!(resp.head_seq >= through.unwrap_or(cursor), "event log behind requested sequence");
+            anyhow::ensure!(!resp.events.is_empty() || cursor == resp.head_seq, "incomplete event page");
             for ev in resp.events {
-                cursor = cursor.max(ev.seq);
-                match self.verify_and_apply_event(&ev).await {
-                    Ok(true) => applied += 1,
-                    Ok(false) => {}
+                anyhow::ensure!(
+                    ev.header.space_id == space_id && cursor.checked_add(1) == Some(ev.seq)
+                        && ev.seq <= through.unwrap_or(resp.head_seq),
+                    "noncontiguous event page after {cursor}"
+                );
+                match self.apply_verified_locked(&ev).await {
+                    Ok((true, _)) => applied += 1,
+                    Ok((false, _)) => {}
                     Err(e) => {
                         rejected += 1;
-                        let _ = self.db.record_security_alert(
+                        self.db.record_security_alert(
                             &space_id.as_str_id(),
                             &format!("Rejected invalid/unauthorized event seq={}: {}", ev.seq, e),
-                        );
+                        )?;
                     }
                 }
+                cursor = ev.seq;
             }
             self.db.set_sync_cursor(&space_id, cursor)?;
-            if cursor >= resp.head_seq {
+            if through == Some(cursor) { break; }
+            if cursor == resp.head_seq {
+                // Pin only a head we actually reached, never a later racing append.
+                self.check_event_log_head(&space_id, cursor, &resp.head_event_hash, true)?;
                 break;
             }
         }
-        let last: FetchEventsResponse = self
-            .transport
-            .post_cbor(
-                "/v1/sync/fetch",
-                &FetchEventsRequest {
-                    space_id,
-                    after_seq: cursor,
-                    limit: 1,
-                },
-            )
-            .await?;
-        self.check_event_log_head(&space_id, last.head_seq, &last.head_event_hash, true)?;
         Ok((applied, rejected))
     }
 
@@ -2242,6 +2256,22 @@ impl ClientEngine {
     }
 
     pub async fn verify_and_apply_event_with_payload(
+        &self,
+        ev: &SignedEncryptedEvent,
+    ) -> anyhow::Result<(bool, Option<EventPayload>)> {
+        let space_id = ev.header.space_id;
+        let _writer = self.event_writer(space_id).await;
+        if self.db.has_applied_event(&ev.event_hash)? {
+            return Ok((false, None));
+        }
+        let cursor = self.db.get_sync_cursor(&space_id)?;
+        if ev.seq > cursor.saturating_add(1) {
+            self.replay_locked(space_id, cursor, Some(ev.seq - 1)).await?;
+        }
+        self.apply_verified_locked(ev).await
+    }
+
+    async fn apply_verified_locked(
         &self,
         ev: &SignedEncryptedEvent,
     ) -> anyhow::Result<(bool, Option<EventPayload>)> {
