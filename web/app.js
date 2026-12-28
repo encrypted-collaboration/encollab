@@ -41,6 +41,7 @@ function uiRemoveThreadAttachment(idx) {
   preserveDraftAndRender(() => { state.threadAttachments.splice(idx, 1); });
 }
 function uiSelectChannel(id) {
+  chooseDirect(null);
   state.channel = id;
   state.chatQuery = '';
   state.activeThreadId = null;
@@ -519,6 +520,12 @@ function renderInlineMd(text, baseFilePath) {
   let s = String(text || '');
   // 1. Inline code
   s = s.replace(/`([^`]+)`/g, (_, code) => stash(`<code class="mono">${esc(code)}</code>`));
+  // A mention stores the stable ID, including when two people use the same name.
+  s = s.replace(/@\[([^\]\n]{1,120})\]\(user:(u1[a-z0-9]+)\)/g, (_, label, uid) => {
+    const me = state.me?.user_id === uid;
+    const name = me ? state.me.display_name : state.contacts.find(c=>c.user_id===uid)?.display_name || label;
+    return stash(`<span class="mention ${me?'me':''}" title="${esc(uid)}">@${esc(name)}</span>`);
+  });
   // 2. Markdown images ![alt](src) — supports spaces and %20 in filenames
   s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, rawInner) => {
     const src = extractMdTarget(rawInner);
@@ -712,7 +719,7 @@ function computeCurrentHash() {
   if (state.tab === 'admin') return '#/admin';
   const sp = state.space === state.me.user_id ? 'me' : state.space;
   if (state.tab === 'chat') {
-    const route = `#/${sp}/chat/${encodeURIComponent(state.channel || 'general')}`;
+    const route = state.dm ? '#/me/chat/'+directChannel(state.dm) : `#/${sp}/chat/${encodeURIComponent(state.channel || 'general')}`;
     return navigator.userAgent.includes(' EncollabAndroid/') && state.activeThreadId
       ? `${route}/thread/${encodeURIComponent(state.activeThreadId)}` : route;
   }
@@ -780,7 +787,9 @@ async function applyHashRoute(href) {
     const kind = parts[1];
     if (kind === 'chat') {
       state.tab = 'chat';
-      if (parts[2]) state.channel = safeDecodeUri(parts[2]);
+      const dm = parts[0] === 'me' && /^dm-u1[a-z0-9]+$/.test(parts[2] || '');
+      chooseDirect(dm ? parts[2].slice(3) : null);
+      if (!dm && parts[2]) state.channel = safeDecodeUri(parts[2]);
       if (navigator.userAgent.includes(' EncollabAndroid/')) {
         state.activeThreadId = parts[3] === 'thread' && parts[4] ? safeDecodeUri(parts[4]) : null;
         state.chatQuery = '';
@@ -978,7 +987,11 @@ function connectLocalWs() {
   const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
   state.ws = ws;
   const badge = document.getElementById('wsStatus');
-  ws.onopen = () => { badge.textContent = 'Connected'; badge.style.color = '#56d364'; };
+  ws.onopen = () => {
+    profileCache.clear();
+    hydrateProfiles(document);
+    syncDirectHeads().catch(()=>{});
+    badge.textContent = 'Connected'; badge.style.color = '#56d364'; };
   ws.onclose = () => {
     badge.textContent = 'Reconnecting...';
     badge.style.color = 'var(--warn)';
@@ -991,8 +1004,25 @@ function connectLocalWs() {
         await handleInboundWebRtcSignal(msg.space_id, JSON.parse(msg.payload));
         return;
       }
+      if (msg.kind === 'profile_changed') {
+        profileCache.delete(msg.space_id);
+        hydrateProfiles(document);
+        return;
+      }
+      if (msg.kind === 'direct_changed') {
+        await syncDirectHeads();
+        if (state.tab !== 'chat' || state.dm !== msg.space_id) return;
+      }
       if (msg.kind === 'chat_message' && msg.payload) {
-        handleIncomingChatNotification(msg.space_id, JSON.parse(msg.payload));
+        const data = JSON.parse(msg.payload);
+        handleIncomingChatNotification(msg.space_id, data);
+        if (data.direct_peer) {
+          const id = Number(data.message_id.slice(3));
+          const prev = directHeads.get(data.direct_peer);
+          directHeads.set(data.direct_peer,{incoming:Math.max(id,prev?.incoming||0),last:Math.max(id,prev?.last||0)});
+          refreshDirectList();
+          if (state.tab !== 'chat' || state.dm !== data.direct_peer) return;
+        }
       }
       if (msg.kind === 'calendar_reminder' && msg.payload) {
         handleCalendarReminder(msg.space_id, JSON.parse(msg.payload));
@@ -1000,6 +1030,7 @@ function connectLocalWs() {
       if (msg.kind === 'alert') {
         showOsNotification('encollab security alert', 'A security alert was recorded.', `alert:${msg.space_id}`);
       }
+      if (msg.kind === 'team_revoked' || msg.kind === 'membership_changed') memberLists.delete(msg.space_id);
       if (msg.kind === 'team_revoked') {
         toast(`Access revoked for team ${msg.space_id}`, true);
         showOsNotification('Removed from team', `Access revoked for team ${spaceLabel(msg.space_id)}`, `revoke:${msg.space_id}`);
@@ -1024,11 +1055,12 @@ function connectLocalWs() {
       const activeId = activeEl?.id || '';
       const activeTag = activeEl?.tagName;
       const isEditing = activeTag === 'TEXTAREA' || activeTag === 'INPUT' || activeEl?.isContentEditable;
-      if (state.tab === 'chat' && !state.editingMsgId && (activeId === 'chatIn' || !isEditing) && !state.call.active) {
-        const hadChatFocus = activeId === 'chatIn';
-        if (hadChatFocus) state.chatDraft = activeEl.value;
+      if (state.tab === 'chat' && !state.editingMsgId && (activeId === 'chatIn' || activeId === 'threadIn' || !isEditing) && !state.call.active) {
+        const focused = activeId === 'chatIn' || activeId === 'threadIn';
+        const pos = focused ? activeEl.selectionStart : 0;
         await render();
-        if (hadChatFocus) document.getElementById('chatIn')?.focus();
+        const input = focused && document.getElementById(activeId);
+        if (input) { input.focus(); input.setSelectionRange(pos,pos); }
       } else if (!isEditing && !state.call.active && !state.activeFile) {
         render();
       }
@@ -1039,7 +1071,8 @@ function connectLocalWs() {
 function handleIncomingChatNotification(spaceId, data) {
   if (!data || (state.me && data.author_id === state.me.user_id)) return;
   const viewingSameSpace = state.tab === 'chat' && state.space === spaceId;
-  const viewingSameChan = viewingSameSpace && state.channel === data.channel_id;
+  const viewingSameChan = data.direct_peer ? state.tab === 'chat' && state.dm === data.direct_peer
+    : !state.dm && viewingSameSpace && state.channel === data.channel_id;
   const viewingSameThread = !data.parent_message_id || (viewingSameChan && state.activeThreadId === data.parent_message_id);
   const activelyReading = !document.hidden && viewingSameChan && (data.is_ephemeral || viewingSameThread);
   if (activelyReading) return;
@@ -1047,6 +1080,7 @@ function handleIncomingChatNotification(spaceId, data) {
   const notif = {
     id: data.message_id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     space_id: spaceId,
+    direct_peer: data.direct_peer,
     channel_id: data.channel_id || 'general',
     message_id: data.message_id || null,
     parent_message_id: data.parent_message_id || null,
@@ -1062,7 +1096,9 @@ function handleIncomingChatNotification(spaceId, data) {
   showChatNotifPopup(notif);
   const who = resolveName(notif.author_id);
   const kind = notif.is_ephemeral ? 'Ephemeral message' : 'New message';
-  showOsNotification(`${kind} from ${who}`, `${spaceLabel(notif.space_id)} · #${notif.channel_id}: ${notif.snippet}`, `chat:${notif.id}`);
+  showOsNotification(`${notif.direct_peer?'Direct message':kind} from ${who}`,
+    notif.direct_peer ? notif.snippet : `${spaceLabel(notif.space_id)} · #${notif.channel_id}: ${notif.snippet}`,
+    `chat:${notif.id}`, () => openChatNotification(notif.id));
 }
 
 function handleCalendarReminder(spaceId, data) {
@@ -1185,7 +1221,7 @@ function showChatNotifPopup(notif) {
       </div>
       <button class="sm u-pad-xs" data-ui-click="[&quot;uiHideChatPopup&quot;]" data-ui-stop="1">×</button>
     </div>
-    <div class="muted u-fs-11-5">${esc(sp)} · #${esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
+    <div class="muted u-fs-11-5">${notif.direct_peer?'Direct message':esc(sp)+' · #'+esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
     <div class="u-fs-12-5 u-ellipsis">${esc(notif.snippet)}</div>`;
   el.onclick = () => {
     el.classList.add('hidden');
@@ -1216,7 +1252,7 @@ function renderChatNotifPopover() {
           <b class="u-fs-12-5 u-accent">${esc(resolveName(n.author_id))}</b>
           <span class="mono muted u-fs-11">${new Date(n.timestamp_ms).toLocaleTimeString()}</span>
         </div>
-        <div class="muted u-fs-11">${esc(spaceLabel(n.space_id))} · #${esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
+        <div class="muted u-fs-11">${n.direct_peer?'Direct message':esc(spaceLabel(n.space_id))+' · #'+esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
         <div class="u-fs-12-5 u-ellipsis">${esc(n.snippet)}</div>
       </div>`).join('') || '<div class="muted u-14334d3d">No new chat notifications.</div>'}`;
 }
@@ -1247,6 +1283,8 @@ document.addEventListener('click', (ev) => {
 });
 
 function markAllChatNotifsRead() {
+  for (const [peer,h] of directHeads) localStorage.setItem(readKey(peer),String(h.incoming));
+  refreshDirectList();
   for (const n of state.chatNotifications) n.unread = false;
   updateChatNotifBadges(false);
   renderChatNotifPopover();
@@ -1281,6 +1319,13 @@ async function openChatNotification(notifId) {
     await render();
     return;
   }
+  chooseDirect(n.direct_peer);
+  if (n.direct_peer) {
+    state.activeThreadId = n.parent_message_id || null;
+    state.chatQuery = '';
+    updateChatNotifBadges(false);
+    return openDirect(n.direct_peer);
+  }
   state.space = n.space_id;
   const sel = document.getElementById('spaceSelect');
   if (sel) sel.value = n.space_id;
@@ -1301,9 +1346,32 @@ async function refreshAllRefs() {
 // GLOBAL `#` ISSUE & PR AUTOCOMPLETE POPUP (works in any input / textarea)
 // ============================================================================
 
+let mentionRequest = 0;
+const memberLists = new Map();
+async function suggestMembers(el, query, cur) {
+  hideRefAc();
+  const request = ++mentionRequest, space = state.space;
+  let entry = memberLists.get(space);
+  if (!entry || Date.now()-entry.time>30000) {
+    entry = {time:Date.now(), promise:api('/api/spaces/'+encodeURIComponent(space)+'/members')};
+    memberLists.set(space,entry);
+  }
+  let users;
+  try { users = await entry.promise; }
+  catch { memberLists.delete(space); return; }
+  if (request!==mentionRequest || state.space!==space || el!==document.activeElement || cur!==el.selectionStart) return;
+  const q = query.toLocaleLowerCase();
+  const matches = users.filter(u=>u.user_id!==state.me.user_id && u.display_name.toLocaleLowerCase().includes(q))
+    .map(u=>({kind:'member',key:u.display_name,uid:u.user_id,title:u.user_id.slice(0,16)+'…',status:u.role}));
+  if (!matches.length) return;
+  refAcState = {inputEl:el,matches,idx:0,hashPos:cur-query.length-1,tokenLen:query.length+1};
+  showRefAc(el,matches);
+}
+
 let refAcState = { inputEl: null, matches: [], idx: 0, hashPos: -1, tokenLen: 0 };
 
 function hideRefAc() {
+  mentionRequest++;
   const pop = document.getElementById('refAcPopup');
   if (pop) pop.style.display = 'none';
   refAcState.matches = [];
@@ -1319,18 +1387,19 @@ function showRefAc(anchorEl, matches) {
   }
   const rect = anchorEl.getBoundingClientRect();
   const top = rect.bottom + 4 + 260 > window.innerHeight ? Math.max(8, rect.top - 220) : rect.bottom + 4;
-  pop.style.left = `${Math.min(rect.left, window.innerWidth - 350)}px`;
+  pop.style.left = `${Math.max(4, Math.min(rect.left, window.innerWidth - 350))}px`;
   pop.style.top = `${top}px`;
   pop.style.display = 'block';
   pop.innerHTML = matches.map((r, idx) => `
     <div class="sheet-ac-item ${idx === refAcState.idx ? 'active' : ''}"
       data-ui-mousedown="[&quot;uiAcceptRef&quot;,${idx}]">
       <div class="row u-row-between">
-        <span><span class="pill ${r.kind === 'pr' ? 'warn' : 'ok'}">${r.kind.toUpperCase()}</span> <b class="mono u-accent">#${esc(r.key)}</b></span>
+        <span><span class="pill ${r.kind === 'pr' ? 'warn' : 'ok'}">${r.kind==='member'?'@':r.kind.toUpperCase()}</span> <b class="mono u-accent">${r.kind==='member'?'':'#'}${esc(r.key)}</b></span>
         <span class="muted u-fs-11">${esc(r.status)}</span>
       </div>
       <div class="u-46d6d52f">${esc(r.title)}${r.repo_name ? ` (${esc(r.repo_name)})` : ''}</div>
     </div>`).join('');
+  pop.querySelector('.active')?.scrollIntoView({block:'nearest'});
 }
 
 function acceptRefAc(idx) {
@@ -1338,7 +1407,9 @@ function acceptRefAc(idx) {
   const el = refAcState.inputEl;
   if (!item || !el) return;
   const val = el.value;
-  const insert = `#${item.key} `;
+  const insert = item.kind==='member'
+    ? `@[${item.key.replace(/[\[\]\r\n]/g,' ').slice(0,120)}](user:${item.uid}) `
+    : `#${item.key} `;
   const start = refAcState.hashPos;
   const end = start + refAcState.tokenLen;
   el.value = val.slice(0, start) + insert + val.slice(end);
@@ -1355,6 +1426,13 @@ document.addEventListener('input', (ev) => {
   if (el.classList.contains('sheet-cell-input') || el.id === 'sheetFormulaBar' || el.id === 'iq' || el.id === 'chatSearchIn') return;
   const cur = el.selectionStart ?? el.value.length;
   const before = el.value.slice(0, cur);
+  if (['chatIn','threadIn','ephIn'].includes(el.id) || el.id.startsWith('editMsgBox-')) {
+    const mention = before.match(/(?:^|[\s(])@([^@\n\[\]#]{0,80})$/);
+    if (mention && !state.dm && state.space.startsWith('t1')) {
+      suggestMembers(el, mention[1], cur);
+      return;
+    }
+  }
   const m = before.match(/(?:^|[\s(])#([A-Za-z0-9-]{0,20})$/);
   if (!m) { hideRefAc(); return; }
   const q = m[1].toLowerCase();
@@ -1475,6 +1553,7 @@ async function refreshSpaces() {
       sel.value = state.space;
       return;
     }
+    chooseDirect(null);
     state.space = sel.value;
     state.channel = 'general';
     state.activeThreadId = null;
@@ -1648,6 +1727,7 @@ function renderChatMsgCard(m, opts) {
         </div>
       </div>` : `
       <div class="u-mt-4">${renderMarkdown(m.body_md, '')}</div>`}
+    ${m.attachment ? `<a download="${esc(m.attachment.name)}" href="${esc(m.attachment.url)}">↓ ${esc(m.attachment.name)}</a>` : ''}
     ${m.calendar_invite ? `
       <div class="invite-card">
         <b>Calendar Invite: ${esc(m.calendar_invite.title)}</b><br/>
@@ -1674,18 +1754,23 @@ function renderChatMsgCard(m, opts) {
 }
 
 async function renderChat(el) {
-  const channels = await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`);
+  const version = ++chatVersion;
+  const peer = state.dm;
+  const channels = await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`).catch(e => { if (peer) return []; throw e; });
+  if (version !== chatVersion || state.tab !== 'chat') return;
   if (!channels.some(c => c.channel_id === state.channel)) channels.unshift({ channel_id: 'general', name: 'general', topic: '' });
-  const curChan = channels.find(c => c.channel_id === state.channel) || { channel_id: state.channel, name: state.channel, topic: '' };
+  const curChan = peer ? {name:resolveName(peer),topic:'Direct message · Encrypted attachments up to 8 MiB'} : channels.find(c => c.channel_id === state.channel) || { channel_id: state.channel, name: state.channel, topic: '' };
   window._curChan = curChan;
-  markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
+  if (!peer) markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
   const q = state.chatQuery.trim();
-  const msgs = q
+  const msgs = peer ? (await loadDirect(peer)).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : q
     ? await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/search?q=${encodeURIComponent(q)}`)
     : await api(`/api/spaces/${encodeURIComponent(state.space)}/messages?channel=${encodeURIComponent(state.channel)}`);
-  const isTeam = state.space.startsWith('t1');
+  const isTeam = !peer && state.space.startsWith('t1');
   const eph = isTeam ? await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral?room=${encodeURIComponent(state.channel)}`) : [];
 
+  if (version !== chatVersion || state.tab !== 'chat' || peer !== state.dm) return;
+  if (peer) readDirectThrough(peer,directHistory.get(peer).after);
   window._chatMsgsMap = new Map(msgs.map(m => [m.message_id, m]));
   const threadRepliesMap = new Map();
   for (const m of msgs) {
@@ -1715,22 +1800,24 @@ async function renderChat(el) {
           <b>Channels</b>
           <button class="sm" data-ui-click="[&quot;openCreateChannelModal&quot;]">+</button>
         </div>
-        <button class="nav-btn u-mb-4" data-ui-click="[&quot;openDirect&quot;]">✉ Direct messages</button>
         ${channels.map(c => `
-          <button class="nav-btn ${c.channel_id === state.channel ? 'active' : ''} u-mb-4"
+          <button class="nav-btn ${!peer && c.channel_id === state.channel ? 'active' : ''} u-mb-4"
             title="${esc(c.topic || '')}"
             data-ui-click="[&quot;uiSelectChannel&quot;,&quot;${esc(c.channel_id)}&quot;]"># ${esc(c.name)}</button>
         `).join('')}
+        <h4 class="dm-title">Direct messages</h4>
+        <div id="directList">${directList()}</div>
       </div>
       <div>
         <div class="card">
           <div class="row-wrap u-row-between u-mb-10">
             <div>
               <div class="row">
-                <h4 class="u-m-0">#${esc(curChan.name)}</h4>
+                <h4 class="u-m-0">${peer?'':'#'}${esc(curChan.name)}</h4>
+                ${peer?'<span id="dmStatus" class="muted"></span>':''}
                 <span class="pill ok">Encrypted</span>
                 ${pinnedCount ? `<button class="sm" data-ui-click="[&quot;openPinnedMessagesModal&quot;]">📌 Pinned (${pinnedCount})</button>` : ''}
-                <button class="sm" data-ui-click="[&quot;openEditTopicModal&quot;]" title="Edit channel topic">✎ Topic</button>
+                ${peer?'':`                <button class="sm" data-ui-click="[&quot;openEditTopicModal&quot;]" title="Edit channel topic">✎ Topic</button>`}
               </div>
               ${curChan.topic ? `<div class="muted u-33ad0287">${esc(curChan.topic)}</div>` : ''}
             </div>
@@ -1761,14 +1848,14 @@ async function renderChat(el) {
                     <button class="sm u-pad-xs" data-ui-click="[&quot;uiRemoveChatAttachment&quot;,${idx}]">×</button>
                   </span>`).join('')}
               </div>` : ''}
-            <textarea id="chatIn" rows="2" placeholder="Message #${esc(curChan.name)} · Enter to send, Shift+Enter newline, Ctrl+V paste image, # link Issue/PR...">${esc(state.chatDraft)}</textarea>
+            <textarea id="chatIn" rows="2" placeholder="Message ${peer?'':'#'}${esc(curChan.name)} · Enter to send, Shift+Enter newline${isTeam?', @ mention':''}">${esc(state.chatDraft)}</textarea>
             <div class="row-wrap u-9f6abd12">
               <div class="row">
                 <label class="u-pointer">
                   <input type="file" multiple data-ui-change="[&quot;uploadChatFiles&quot;,&quot;$files&quot;,false]" class="hidden" />
                   <span class="btn-like-sm">📎 Attach File / Image</span>
                 </label>
-                <button class="sm" data-ui-click="[&quot;openChatInviteModal&quot;]" title="Share Calendar Invite">📅 Invite</button>
+                ${peer?'':`                <button class="sm" data-ui-click="[&quot;openChatInviteModal&quot;]" title="Share Calendar Invite">📅 Invite</button>`}
               </div>
               <button class="sm primary" data-ui-click="[&quot;sendChat&quot;]">Send Message</button>
             </div>
@@ -1904,12 +1991,12 @@ document.addEventListener('click', (ev) => {
     saveChatEdit(msgId, btn.dataset.chan);
   } else if (act === 'del') {
     const ch = btn.dataset.chan;
-    openConfirmModal('Delete Message', `Delete this message for everyone in #${ch}?`, 'Delete', () => deleteChatMsg(msgId, ch));
+    openConfirmModal('Delete Message', state.dm ? "Hide this message in the conversation? The encrypted original remains stored." : `Delete this message for everyone in #${ch}?`, 'Delete', () => deleteChatMsg(msgId, ch));
   } else if (act === 'rsvp') {
     const m = window._chatMsgsMap?.get(msgId);
     if (m?.calendar_invite) rsvpInvite(m.calendar_invite, btn.dataset.status);
   } else if (act === 'jump-chan') {
-    state.channel = btn.dataset.chan;
+    if (!state.dm) state.channel = btn.dataset.chan;
     state.chatQuery = '';
     state.activeThreadId = btn.dataset.thread || null;
     render();
@@ -1998,6 +2085,11 @@ async function uploadChatFiles(fileList, isThread = false) {
   if (tinp) state.threadDraft = tinp.value;
   const files = Array.from(fileList || []);
   const targetArr = isThread ? state.threadAttachments : state.chatAttachments;
+  if (state.dm) {
+    if (files.length !== 1 || files[0].size > 8388608) return toast('Select one file up to 8 MiB',true);
+    targetArr.splice(0,targetArr.length,{file:files[0],name:files[0].name,is_image:files[0].type.startsWith('image/')});
+    return render();
+  }
   for (const f of files) {
     const safeName = (f.name || `paste-${Date.now()}.png`).replace(/[/\\]/g, '_');
     const path = `chat-uploads/${state.channel}/${Date.now()}-${safeName}`;
@@ -2016,6 +2108,7 @@ async function saveChatEdit(msgId, channelId) {
   const box = document.getElementById(`editMsgBox-${msgId}`);
   if (!box) return;
   try {
+    if (state.dm) return await directAction(msgId,{kind:'edit'},box.value);
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/edit`, {
       method: 'POST', body: JSON.stringify({ channel_id: channelId, body_md: box.value })
     });
@@ -2026,6 +2119,7 @@ async function saveChatEdit(msgId, channelId) {
 
 async function deleteChatMsg(msgId, channelId) {
   try {
+    if (state.dm) return await directAction(msgId,{kind:'delete'});
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}?channel=${encodeURIComponent(channelId)}`, { method: 'DELETE' });
     if (state.activeThreadId === msgId) state.activeThreadId = null;
     render(); toast('Message deleted');
@@ -2038,6 +2132,7 @@ async function toggleChatReaction(msgId, emoji, added) {
   const alreadyMine = existing ? existing[1].includes(state.me.user_id) : false;
   const finalAdded = added && !alreadyMine;
   try {
+    if (state.dm) return await directAction(msgId,{kind:'react',emoji,added:finalAdded});
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/react`, {
       method: 'POST', body: JSON.stringify({ channel_id: m?.channel_id || state.channel, emoji, added: finalAdded })
     });
@@ -2048,6 +2143,7 @@ async function toggleChatReaction(msgId, emoji, added) {
 async function toggleChatPin(msgId, pinned) {
   const m = window._chatMsgsMap?.get(msgId);
   try {
+    if (state.dm) return await directAction(msgId,{kind:'pin',pinned});
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/pin`, {
       method: 'POST', body: JSON.stringify({ channel_id: m?.channel_id || state.channel, pinned })
     });
@@ -2056,10 +2152,10 @@ async function toggleChatPin(msgId, pinned) {
 }
 
 async function openPinnedMessagesModal() {
-  const pinned = await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/pinned?channel=${encodeURIComponent(state.channel)}`);
+  const pinned = state.dm ? [...window._chatMsgsMap.values()].filter(m=>m.pinned) : await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/pinned?channel=${encodeURIComponent(state.channel)}`);
   openModal(`
     <div class="row u-row-between u-mb-10">
-      <h3 class="u-m-0">📌 Pinned Messages — #${esc(state.channel)}</h3>
+      <h3 class="u-m-0">📌 Pinned Messages — ${esc(state.dm ? resolveName(state.dm) : "#"+state.channel)}</h3>
       <button class="sm" data-ui-click="[&quot;closeModal&quot;]">✕</button>
     </div>
     ${pinned.map(m => `
@@ -2115,6 +2211,7 @@ async function submitCreateChannel() {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`, {
       method: 'POST', body: JSON.stringify({ channel_id: id, name, topic: document.getElementById('ncTopic').value.trim() })
     });
+    chooseDirect(null);
     state.channel = id;
     state.activeThreadId = null;
     closeModal(); render(); toast(`Created #${name}`);
@@ -2132,6 +2229,7 @@ function formatMessageWithAttachments(text, atts) {
 }
 
 async function sendChat() {
+  if (state.dm) return sendDirectChat(false);
   const inp = document.getElementById('chatIn');
   const text = (inp?.value || state.chatDraft || '').trim();
   if (!text && !state.chatAttachments.length) return;
@@ -2148,6 +2246,7 @@ async function sendChat() {
 }
 
 async function sendThreadReply() {
+  if (state.dm) return sendDirectChat(true);
   if (!state.activeThreadId) return;
   const inp = document.getElementById('threadIn');
   const text = (inp?.value || state.threadDraft || '').trim();
@@ -5141,19 +5240,30 @@ async function profileFor(uid) {
 }
 
 async function paintProfile(node, profile) {
+  const revision = node.profileRevision = (node.profileRevision||0)+1;
   node.title = profile.text;
-  if (!profile.name.startsWith('data:image/jpeg;base64,')) return;
+  if (!node.dataset.initial) node.dataset.initial = node.textContent || '●';
+  if (!profile.name.startsWith('data:image/jpeg;base64,')) {
+    node.textContent = node.dataset.initial;
+    return;
+  }
   const bytes = Uint8Array.from(atob(profile.name.split(',')[1]), c => c.charCodeAt(0));
   const img = await createImageBitmap(new Blob([bytes], {type:'image/jpeg'}), {resizeWidth:96,resizeHeight:96});
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 96;
   canvas.getContext('2d').drawImage(img,0,0,96,96);
   img.close();
-  node.replaceChildren(canvas);
+  if (revision===node.profileRevision) node.replaceChildren(canvas);
 }
 
 async function hydrateProfiles(el) {
-  const allowed = new Set([state.me.user_id, ...acceptedPeers()]);
+  if (!state.me) return;
+  const allowed = new Set([state.me.user_id, ...acceptedPeers(), ...directHeads.keys()]);
+  const status = document.getElementById('dmStatus');
+  if (state.dm && status) {
+    const peer = state.dm;
+    profileFor(peer).then(p=>{ if (status.isConnected && state.dm===peer) status.textContent=p.text; }).catch(()=>{});
+  }
   const avatars = [...el.querySelectorAll('[data-profile]'), document.getElementById('myAvatar')];
   for (const avatar of avatars) {
     const uid = avatar.dataset.profile || state.me.user_id;
@@ -5165,6 +5275,7 @@ async function hydrateProfiles(el) {
 document.getElementById('editProfile').onclick = async () => {
   try {
     const self = state.me.user_id;
+    profileCache.delete(self);
     const current = await profileFor(self);
     let name = current.name;
     closeNav();
@@ -5202,7 +5313,7 @@ document.getElementById('editProfile').onclick = async () => {
         catch { failed.push(resolveName(peer)); }
       }
       profileCache.delete(self);
-      document.getElementById('myAvatar').textContent = '●';
+      hydrateProfiles(document);
       if (!failed.length) closeModal();
       else toast('Unable to update ' + failed.join(', '),true);
       save.disabled = false;
@@ -5212,67 +5323,160 @@ document.getElementById('editProfile').onclick = async () => {
   } catch(e) { toast(e.message,true); }
 };
 
-function openDirect(peer = acceptedPeers()[0]) {
-  const contacts = acceptedPeers();
-  openModal(`<div class="row u-row-between"><h3>Direct messages</h3><button id="dmClose">Close</button></div>
-    ${!peer ? 'Accept a contact to start a conversation.' : `
-    <select aria-label="Contact" id="dmPeer">${contacts.map(id => `<option value="${esc(id)}" ${id===peer?'selected':''}>${esc(resolveName(id))}</option>`).join('')}</select>
-    <p class="row"><span class="msg-avatar" id="dmAvatar">●</span><span id="dmStatus" class="muted"></span></p>
-    <div class="dm-history" id="historyDM" role="log"></div>
-    <p class="muted" id="dmInfo">Loading…</p>
-    <textarea id="dmText" rows="2" placeholder="Encrypted message" maxlength="4000"></textarea>
-    <input type="file" id="dmFile"><p class="muted">Up to 8 MiB · Uses your personal storage</p>
-    <button class="primary" id="dmSend">Send</button>`}`);
-  document.getElementById('dmClose').onclick = closeModal;
-  if (!peer) return;
-  document.getElementById('dmPeer').onchange = e => openDirect(e.target.value);
-  const log = document.getElementById('historyDM'), info = document.getElementById('dmInfo');
-  const avatar = document.getElementById('dmAvatar'), status = document.getElementById('dmStatus');
-  profileFor(peer).then(p => { status.textContent = p.text; return paintProfile(avatar,p); }).catch(()=>{});
-  const active = () => log.isConnected && !document.getElementById('modalBackdrop').classList.contains('hidden');
-  let after = 0, pending = false, timer;
-  async function refresh() {
-    if (!active() || pending) return;
-    clearTimeout(timer);
-    pending = true;
-    let delay = 3000;
-    try {
-      const rows = await api(directUrl(peer) + '&after=' + after);
-      const atBottom = log.scrollHeight - log.clientHeight - log.scrollTop < 40;
-      for (const m of rows) {
-        if (m.id <= after) continue;
-        log.insertAdjacentHTML('beforeend', `<article class="${m.sender===state.me.user_id?'mine':''}">
-          <b>${esc(resolveName(m.sender))}</b> <small>${m.timestamp ? esc(new Date(m.timestamp).toLocaleString()) : ''}</small>
-          <p>${esc(m.text)}</p>${m.name ? `<a download="${esc(m.name)}" href="${directUrl(peer)}&amp;attachment=${m.id}">↓ ${esc(m.name)}</a>` : ''}</article>`);
-        after = m.id;
-      }
-      if (atBottom) log.scrollTop = log.scrollHeight;
-      if (rows.length === 32) delay = 0;
-      info.textContent = after ? '' : 'Start a conversation independent of any team.';
-    } catch(e) { info.textContent = e.message; }
-    finally { pending = false; if (active()) timer = setTimeout(refresh,delay); }
-  }
-  refresh();
-  const send = document.getElementById('dmSend'), input = document.getElementById('dmText'), upload = document.getElementById('dmFile');
-  send.onclick = async () => {
-    const file = upload.files[0], text = input.value.trim();
-    if (!text && !file) return;
-    if (file && file.size > 8388608) return toast('File exceeds 8 MiB',true);
-    send.disabled = input.disabled = upload.disabled = true;
-    try {
-      const data = file ? await new Promise((resolve,reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result.split(',')[1]);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
-      }) : null;
-      await directPost({peer, profile:false, name:file?.name || '', text, file:data});
-      input.value = upload.value = '';
-      refresh();
-    } catch(e) { toast(e.message,true); }
-    finally { send.disabled = input.disabled = upload.disabled = false; }
-  };
+// Keep direct drafts, files and history out of team and personal space APIs.
+const directHeads = new Map();
+const directHistory = new Map();
+const directDrafts = new Map();
+const readKey = peer => 'dm.read.' + state.me.user_id + '.' + peer;
+const directChannel = peer => 'dm-' + peer;
+let chatVersion = 0;
+
+function chooseDirect(peer) {
+  peer = peer || null;
+  if ((state.dm || null) === peer) return;
+  directDrafts.set(state.dm || '', {text:state.chatDraft,files:state.chatAttachments});
+  state.dm = peer;
+  const draft = directDrafts.get(peer || '');
+  state.chatDraft = draft?.text || '';
+  state.chatAttachments = draft?.files || [];
+  state.activeThreadId = state.editingMsgId = null;
+  state.threadDraft = state.chatQuery = '';
+  state.threadAttachments = [];
+  state.threadAlsoChannel = false;
+  hideRefAc();
+  document.getElementById('emojiPickerPopup')?.remove();
+  document.getElementById('content').replaceChildren();
 }
+
+function openDirect(peer) {
+  chooseDirect(peer);
+  state.tab = 'chat';
+  render();
+}
+
+function directList() {
+  const peers = new Set([...directHeads.keys(), ...acceptedPeers()]);
+  if (state.dm) peers.add(state.dm);
+  return [...peers].map(peer => {
+    const unread = (directHeads.get(peer)?.incoming || 0) > Number(localStorage.getItem(readKey(peer)) || 0);
+    return `<button class="nav-btn dm-row ${peer===state.dm?'active':''} ${unread?'dm-unread':''}"
+      data-ui-click="[&quot;openDirect&quot;,&quot;${esc(peer)}&quot;]" title="${esc(peer)}">
+      <span class="msg-avatar" data-profile="${esc(peer)}">${esc(resolveName(peer)[0])}</span>
+      <span class="u-ellipsis">${esc(resolveName(peer))}</span>${unread?'<span class="notif-count" aria-label="Unread">●</span>':''}</button>`;
+  }).join('') || '<p class="muted">Accept a contact to start a conversation.</p>';
+}
+
+function refreshDirectList() {
+  const list = document.getElementById('directList');
+  if (list) { list.innerHTML = directList(); hydrateProfiles(list); }
+}
+
+async function syncDirectHeads() {
+  const rows = await api('/api/direct/peers');
+  for (const [peer,last,incoming] of rows) {
+    if (!/^u1[a-z0-9]+$/.test(peer)) continue;
+    if ((directHeads.get(peer)?.last || 0) <= last) directHeads.set(peer,{last,incoming});
+  }
+  refreshDirectList();
+}
+
+function readDirectThrough(peer,id) {
+  if (document.hidden || state.tab !== 'chat' || state.dm !== peer) return;
+  const key = readKey(peer);
+  localStorage.setItem(key, String(Math.max(Number(localStorage.getItem(key)||0),id)));
+  markChannelNotifsRead(state.me.user_id,directChannel(peer),state.activeThreadId);
+}
+
+// Fold only verified envelopes. A peer may never edit or delete another author's message.
+function foldDirect(rows,peer) {
+  const messages = new Map();
+  for (const row of rows) {
+    const a = row.action;
+    if (!a || a.kind === 'reply') {
+      messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,
+        channel_id:directChannel(peer),timestamp_ms:row.timestamp,reactions:[],
+        reply_to:a ? 'dm-'+a.target : null,also_in_channel:!!a?.also,
+        attachment:row.name ? {name:row.name,url:directUrl(peer)+'&attachment='+row.id} : null});
+      continue;
+    }
+    const m = messages.get(a.target);
+    if (!m) continue;
+    if (a.kind === 'react') {
+      const users = new Set(m.reactions.find(([emoji])=>emoji===a.emoji)?.[1] || []);
+      if (a.added) users.add(row.sender); else users.delete(row.sender);
+      m.reactions = m.reactions.filter(([emoji])=>emoji!==a.emoji);
+      if (users.size) m.reactions.push([a.emoji,[...users]]);
+    } else if (a.kind === 'pin') m.pinned = a.pinned;
+    else if (row.sender === m.author_id) {
+      if (a.kind === 'edit') { m.body_md = row.text; m.edited = true; }
+      if (a.kind === 'delete') messages.delete(a.target);
+    }
+  }
+  return [...messages.values()];
+}
+
+async function loadDirect(peer) {
+  let h = directHistory.get(peer);
+  if (!h) {
+    h = {rows:[],after:0};
+    directHistory.set(peer,h);
+  }
+  if (h.loading) { await h.loading; return loadDirect(peer); }
+  h.loading = (async()=>{
+    for (;;) {
+      const rows = await api(directUrl(peer)+'&after='+h.after);
+      for (const row of rows) {
+        if (row.id <= h.after) throw Error('Invalid direct message order');
+        h.rows.push(row);
+        h.after = row.id;
+      }
+      if (rows.length < 32) break;
+    }
+  })();
+  try { await h.loading; } finally { h.loading = null; }
+  return foldDirect(h.rows,peer);
+}
+
+async function directAction(msgId, action, text='') {
+  const peer = state.dm;
+  if (!peer || !window._chatMsgsMap?.has(msgId)) return;
+  await directPost({peer,profile:false,text,name:'',action:{...action,target:Number(msgId.slice(3))}});
+  if (peer === state.dm) { state.editingMsgId = null; await render(); }
+}
+
+async function sendDirectChat(thread) {
+  const peer = state.dm;
+  const input = document.getElementById(thread?'threadIn':'chatIn');
+  if (!input || input.disabled) return;
+  const text = input.value.trim(), file = (thread?state.threadAttachments:state.chatAttachments)[0]?.file;
+  if (!text && !file) return;
+  const action = thread ? {kind:'reply',target:Number(state.activeThreadId.slice(3)),also:state.threadAlsoChannel} : null;
+  input.disabled = true;
+  try {
+    const data = file ? await new Promise((resolve,reject)=>{
+      const r = new FileReader();
+      r.onload = ()=>resolve(r.result.split(',')[1]);
+      r.onerror = ()=>reject(r.error);
+      r.readAsDataURL(file);
+    }) : null;
+    await directPost({peer,profile:false,text,name:file?.name || '',file:data,action});
+    if (state.dm !== peer) return;
+    if (thread) { state.threadAttachments=[]; state.threadDraft=''; state.threadAlsoChannel=false; }
+    else { state.chatAttachments=[]; state.chatDraft=''; }
+    await render();
+    document.getElementById(thread?'threadIn':'chatIn')?.focus();
+  } catch(e) { toast(e.message,true); }
+  finally { input.disabled = false; }
+}
+
+document.addEventListener('visibilitychange',()=>{
+  if (!document.hidden && state.me) {
+    profileCache.clear();
+    hydrateProfiles(document);
+    syncDirectHeads().catch(()=>{});
+    if (state.tab==='chat' && state.dm && !state.editingMsgId) render();
+  }
+});
 
 async function generatePairQr() {
   const send = data => api('/api/devices/pair/qr',{method:'POST',body:JSON.stringify(data)});

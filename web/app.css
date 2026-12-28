@@ -968,11 +968,21 @@ a.ref-pill {
 @media (min-width:801px) { body.nav-collapsed aside { display:none } }
 @media (max-width:800px) { #collapseNav { display:none } }
 
-.dm-history { max-height:45vh; overflow:auto; padding:8px; overflow-wrap:anywhere }
-.dm-history article { padding:10px 12px; border-radius:12px; margin:6px 10% 6px 0; background:#182533 }
-.dm-history article.mine { background:#183661; margin:6px 0 6px 10% }
-.dm-history p { white-space:pre-wrap; margin:4px 0 }
 .msg-avatar canvas { width:100%; height:100%; border-radius:50% }
 .profile-preview { width:72px; height:72px; border-radius:50% }
 
 .pair-qr { display:block; width:min(100%,360px); height:auto; margin:12px auto; image-rendering:pixelated }
+
+.dm-title { margin:18px 0 8px; padding-top:12px; border-top:1px solid #334155 }
+.dm-row { display:flex; align-items:center; gap:7px; margin-bottom:4px }
+.dm-row .msg-avatar { background:#314761 }
+.dm-row.dm-unread { color:#fff; font-weight:700; background:#193451 }
+.dm-row .notif-count { margin-left:auto; color:#93c5fd }
+.mention { color:#93c5fd; background:#18365a; border-radius:4px; padding:1px 4px }
+.mention.me { color:#fde68a; background:#55431a }
+
+.ref-ac-popup { max-width:calc(100vw - 8px); max-height:min(210px,45vh) }
+@media (hover:none) {
+  .msg-actions { display:flex; flex-wrap:wrap }
+  .msg-item > .row { flex-wrap:wrap }
+}

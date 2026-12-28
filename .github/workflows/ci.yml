@@ -40,6 +40,11 @@ jobs:
       - name: Run spreadsheet unit tests
         run: node --test web/sheet.test.js
 
+      - name: Exercise chat and QR camera with simulated media in Chrome
+        run: |
+          npm install --prefix "$RUNNER_TEMP/chat-test" --ignore-scripts --no-audit --no-fund playwright-core@1.56.1
+          NODE_PATH="$RUNNER_TEMP/chat-test/node_modules" node web/chat.test.cjs
+
       - name: Build binaries
         run: cargo build --bins
 
