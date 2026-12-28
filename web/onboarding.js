@@ -30,7 +30,8 @@ function bindFormActions() {
     if (mode === 'register') doRegister();
     else if (mode === 'pair') {
       const s2 = document.getElementById('pairStep2');
-      if (s2 && s2.style.display !== 'none') doPairComplete();
+      if (document.getElementById('pairReqBtn').disabled) return;
+      if (s2 && s2.style.display === 'block') doPairComplete();
       else doPairRequest();
     } else if (mode === 'recover') doRecover();
   };
@@ -102,6 +103,8 @@ function renderMode() {
   } else if (mode === 'pair') {
     document.getElementById('subtitle').textContent = 'Link this device to an existing account without touching your 24-word Paper Key.';
     area.innerHTML = `
+      <label>Local keystore passphrase (optional · leave blank only on a trusted device)</label>
+      <input id="pairPass" type="password" autocomplete="new-password">
       <label>Join by QR image · from Devices &amp; Security</label>
       <input type="file" id="qrImage" accept="image/*">
       <div id="qrJoin"></div>
@@ -117,8 +120,6 @@ function renderMode() {
         <textarea id="pairReqOut" rows="3" readonly></textarea>
         <label>2. Paste Sealed Approval Bundle from Device 1</label>
         <textarea id="pairAppIn" rows="3" placeholder="Paste approval bundle..."></textarea>
-        <label>Local Keystore Passphrase (optional — leave blank to stay unlocked)</label>
-        <input id="pass" type="password" placeholder="Leave blank for no passphrase (trusted endpoints only)" />
         <button class="primary" id="pairDoneBtn">3. Complete Device Pairing</button>
       </div>`;
     document.getElementById('srv').value = defaultSrv;
@@ -243,7 +244,7 @@ async function doPairComplete() {
     body: JSON.stringify({
       server_url: document.getElementById('srv').value.trim(),
       approval_b64: document.getElementById('pairAppIn').value.trim(),
-      passphrase: document.getElementById('pass').value
+      passphrase: document.getElementById('pairPass').value
     })
   });
   if (!res.ok) return showErr(await res.text());
@@ -308,6 +309,7 @@ async function readPairQr(e) {
       server.value = code.server_url;
       uid.value = code.user_id;
       manual.disabled = server.disabled = uid.disabled = picker.disabled = true;
+      document.getElementById('pairPass').readOnly = true;
       join.textContent = 'Requesting pairing…';
       try {
         const result = await relay(true);
@@ -330,6 +332,7 @@ async function readPairQr(e) {
         join.textContent = err.message;
         document.getElementById('pairStep2').style.display = 'block';
         manual.disabled = server.disabled = uid.disabled = picker.disabled = false;
+        document.getElementById('pairPass').readOnly = false;
       }
     };
   } catch(err) { join.textContent = err.message; }

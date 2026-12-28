@@ -45,3 +45,7 @@ urlencoding.workspace = true
 
 qrcode = { version = "0.14", default-features = false }
 rqrr = { version = "0.10", default-features = false }
+
+[dev-dependencies]
+encollab-server = { path = "../encollab-server" }
+tempfile = "3"
