@@ -72,19 +72,26 @@ public final class MainActivity extends Activity implements ServiceConnection {
         navigate(intent);
     }
 
+    private boolean isApiDownload(String url) {
+        return url.startsWith(root) && url.substring(root.length()).matches("(?:a/[a-f0-9]{32}/)?api/.*");
+    }
+
     private void navigate(Intent intent) {
         String route = intent.getStringExtra("route");
-        if (route == null || !route.matches("/#/[A-Za-z0-9._~%+-]+/chat/[A-Za-z0-9._~%+-]+(?:/thread/[A-Za-z0-9._~%+-]+)?")) return;
+        if (route == null || !route.matches("(?:/a/[a-f0-9]{32})?/(?:#/[A-Za-z0-9._~%+-]+/chat/[A-Za-z0-9._~%+-]+(?:/thread/[A-Za-z0-9._~%+-]+)?)?")) return;
         target = route.substring(1);
         if (browser != null && browser.getUrl() != null) browser.loadUrl(root + target);
     }
 
     boolean reading(String route) {
         if (!hasWindowFocus() || browser == null || browser.getUrl() == null) return false;
-        String active = Uri.parse(browser.getUrl()).getEncodedFragment();
+        Uri page = Uri.parse(browser.getUrl());
+        int hash = route.indexOf('#');
+        if (hash < 0 || !route.substring(0, hash).equals(page.getPath())) return false;
+        String active = page.getEncodedFragment();
         if (active == null) return false;
         String[] here = active.split("/", -1);
-        String[] there = route.substring(2).split("/", -1);
+        String[] there = route.substring(hash + 1).split("/", -1);
         if (here.length < there.length) return false;
         for (int i = 0; i < there.length; i++) {
             if (!Uri.decode(here[i]).equals(Uri.decode(there[i]))) return false;
@@ -188,10 +195,10 @@ public final class MainActivity extends Activity implements ServiceConnection {
             }
         });
         view.setDownloadListener((url, agent, disposition, mime, length) -> {
-            if (download != null || !url.startsWith(root + "api/")) return;
+            if (download != null || !isApiDownload(url)) return;
             Uri uri = Uri.parse(url);
-            String path = uri.getPath();
-            if (!(path.matches("/api/spaces/[^/]+/git/[^/]+/download")
+            String path = uri.getPath().replaceFirst("^/a/[a-f0-9]{32}/", "/");
+            if (!(path.matches("/api/spaces/[^/]+/(?:git/[^/]+/download|file_download)")
                     || (path.equals("/api/direct") && uri.getQueryParameter("attachment") != null))) return;
             download = url;
             String name = uri.getQueryParameter("path");
@@ -252,7 +259,7 @@ public final class MainActivity extends Activity implements ServiceConnection {
             String url = download;
             download = null;
             Uri dest = data == null ? null : data.getData();
-            if (result == RESULT_OK && url != null && url.startsWith(root + "api/")
+            if (result == RESULT_OK && url != null && isApiDownload(url)
                     && dest != null && "content".equals(dest.getScheme())) {
                 String cookie = CookieManager.getInstance().getCookie(url);
                 new Thread(() -> saveFile(url, cookie, dest)).start();

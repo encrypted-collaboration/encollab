@@ -1,3 +1,6 @@
+// The selected account belongs to this page. Never infer it from a shared
+// cookie or a mutable process-wide 'active account' during async operations.
+const accountBase = location.pathname.match(/^\/a\/[a-f0-9]{32}(?=\/)/)?.[0] || '';
 const SPACE_COLORS = ['#2563eb', '#2ea043', '#8957e5', '#c97a16', '#bf4b8a', '#0ea5e9', '#d97706'];
 const HOUR_PX = 48;
 
@@ -333,7 +336,7 @@ let state = {
 };
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, {
+  const res = await fetch(accountBase+path, {
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
@@ -364,7 +367,7 @@ function toast(msg, isErr = false) {
   window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3400);
 }
 
-const OS_NOTIF_KEY = 'encollab.osNotifications';
+const OS_NOTIF_KEY = accountBase+'encollab.osNotifications';
 const PII_DISMISS_KEY = 'encollab.gitPii';
 
 function osNotificationsEnabled() {
@@ -386,8 +389,8 @@ async function ensureOsNotificationPermission() {
   }
 }
 
-function showOsNotification(title, body, tag, onClick) {
-  if (!osNotificationsEnabled() || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+function showOsNotification(title, body, tag, onClick, background = false) {
+  if ((!background && !osNotificationsEnabled()) || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
   try {
     const n = new Notification(title, { body, tag, silent: false });
     n.onclick = () => {
@@ -503,14 +506,14 @@ function resolveImageUrl(rawSrc, baseFilePath) {
     if (parts.length >= 3 && parts[1] === 'folder') {
       const sp = parts[0] === 'me' ? state.me.user_id : parts[0];
       const fpath = safeDecodeUri(parts.slice(2).join('/'));
-      return `/api/spaces/${encodeURIComponent(sp)}/file_raw?path=${encodeURIComponent(fpath)}`;
+      return `${accountBase}/api/spaces/${encodeURIComponent(sp)}/file_raw?path=${encodeURIComponent(fpath)}`;
     }
     return '';
   }
   if (/^(https?:|javascript:|data:|vbscript:)/i.test(src)) return '';
   const resolved = resolveVaultPath(baseFilePath, src);
   if (!resolved) return '';
-  return `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(resolved)}`;
+  return `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(resolved)}`;
 }
 
 function renderInlineMd(text, baseFilePath) {
@@ -790,11 +793,9 @@ async function applyHashRoute(href) {
       const dm = parts[0] === 'me' && /^dm-u1[a-z0-9]+$/.test(parts[2] || '');
       chooseDirect(dm ? parts[2].slice(3) : null);
       if (!dm && parts[2]) state.channel = safeDecodeUri(parts[2]);
-      if (navigator.userAgent.includes(' EncollabAndroid/')) {
-        state.activeThreadId = parts[3] === 'thread' && parts[4] ? safeDecodeUri(parts[4]) : null;
-        state.chatQuery = '';
-        markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
-      }
+      state.activeThreadId = parts[3] === 'thread' && parts[4] ? safeDecodeUri(parts[4]) : null;
+      state.chatQuery = '';
+      markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
       await render();
     } else if (kind === 'issues') {
       state.tab = 'issues';
@@ -828,7 +829,7 @@ async function applyHashRoute(href) {
       } else if (parts[2]) {
         const evId = safeDecodeUri(parts[2]);
         const evs = await api('/api/calendar/merged').catch(() => []);
-        const ev = evs.find(x => x.event_id === evId);
+        const ev = evs.find(x => x.event_id === evId && x.space_id === state.space);
         if (ev) state.calDate = new Date(ev.start_ms);
         await render();
         if (ev) openCalEventDetail(`${ev.space_id}:${ev.event_id}`);
@@ -989,7 +990,7 @@ let updatingView = Promise.resolve();
 
 function connectLocalWs() {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
+  const ws = new WebSocket(`${proto}//${window.location.host}${accountBase}/api/ws`);
   state.ws = ws;
   const badge = document.getElementById('wsStatus');
   ws.onopen = () => {
@@ -1010,6 +1011,7 @@ function connectLocalWs() {
   ws.onmessage = async (ev) => {
     try {
       const msg = JSON.parse(ev.data);
+      if (msg.kind === 'locked') { location.reload(); return; }
       if (msg.kind === 'space_change' || msg.kind === 'chat_message') {
         const data = JSON.parse(msg.payload);
         if (msg.kind === 'space_change' || data.type === 'message' || data.type === 'ephemeral') {
@@ -1527,7 +1529,7 @@ document.addEventListener('focusout', () => setTimeout(hideRefAc, 160), true);
 const DEFAULT_ISSUE_FILTER = () => ({ q: '', status: '', priority: '', assignee_id: '', tag: '', date_field: 'updated', from: '', to: '' });
 
 function issuePrefsKey(spaceId) {
-  return `encollab_issue_prefs:${spaceId || 'default'}`;
+  return accountBase+`encollab_issue_prefs:${spaceId || 'default'}`;
 }
 function saveIssuePrefs() {
   if (!state.space) return;
@@ -1589,6 +1591,7 @@ async function init() {
   await refreshSpaces();
   // Subscribing can immediately replay queued events and trigger a render.
   connectLocalWs();
+  startAccounts().catch(console.warn);
   updateChatNotifBadges(false);
   updateContactsNavBadge();
   loadIssuePrefs();
@@ -1608,7 +1611,14 @@ async function refreshSpaces() {
     state.teams.map(t => `<option value="${esc(t.team_id)}">${esc(t.name || t.team_id.slice(0, 14) + '...')} [${esc(t.role)}]</option>`).join('');
   if (!state.space) state.space = state.teams[0]?.team_id || state.me.user_id;
   sel.value = state.space;
+  renderAccountGroups();
   sel.onchange = async () => {
+    const destination = sel.selectedOptions[0]?.dataset.account;
+    if (destination !== undefined) {
+      const target = sel.selectedOptions[0].dataset.space;
+      sel.value = state.space;
+      return visitAccount(destination,'/#/'+encodeURIComponent(target)+'/chat/general');
+    }
     if (!(await flushPendingDocSave())) {
       sel.value = state.space;
       return;
@@ -1677,7 +1687,8 @@ async function syncNow() {
 }
 
 async function lockKeystore() {
-  await fetch('/setup/lock', { method: 'POST', credentials: 'same-origin' });
+  if (!(await flushPendingDocSave())) return;
+  await fetch(accountBase+'/setup/lock', { method: 'POST', credentials: 'same-origin' });
   window.location.reload();
 }
 
@@ -4056,7 +4067,7 @@ async function renderFiles(el, snapshot, pushedDoc) {
         <div class="row-wrap">
           <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
           <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
-          <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
+          <a href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
           <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
         </div>
       </div>`;
@@ -4151,16 +4162,16 @@ async function renderFiles(el, snapshot, pushedDoc) {
           </div>
         </div>`;
     } else if (kind === 'image' || f.mime_type.startsWith('image/')) {
-      const imgSrc = `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
+      const imgSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `<div class="focused-image-stage"><img src="${imgSrc}" alt="${esc(f.path)}" /></div>`;
     } else if (kind === 'pdf' || f.mime_type === 'application/pdf') {
-      const pdfSrc = `/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
+      const pdfSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `
         <div class="card u-e2c960fb">
           <iframe src="${pdfSrc}" title="${esc(f.path)}" class="u-pdf-frame"></iframe>
         </div>`;
     } else if (kind === 'text' || f.mime_type.startsWith('text/')) {
-      const txtRes = await fetch(`/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}`, { credentials: 'same-origin' });
+      const txtRes = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}`, { credentials: 'same-origin' });
       const textBody = txtRes.ok ? await txtRes.text() : 'Failed to load file contents.';
       if (state.textFileEditing) {
         state.docSavePending = { space: state.space, path: f.path, kind: 'text', versionId: f.version_id, mimeType: f.mime_type };
@@ -4184,7 +4195,7 @@ async function renderFiles(el, snapshot, pushedDoc) {
         <div class="card">
           <h4 class="u-mt-0">Encrypted Binary File</h4>
           <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
-          <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="primary">Download Decrypted File</button></a>
+          <a href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="primary">Download Decrypted File</button></a>
         </div>`;
     }
 
@@ -4246,7 +4257,7 @@ async function renderFiles(el, snapshot, pushedDoc) {
           <span class="mono muted">${f.total_size} B</span>
         </div>
         <div class="row" data-ui-click="[&quot;uiNoop&quot;]" data-ui-stop="1">
-          <a href="/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
+          <a href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
           <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
         </div>
       </div>`;
@@ -4299,7 +4310,7 @@ async function submitRenameFile(oldPath) {
         method: 'POST', body: JSON.stringify({ path: newPath, content: docData.content })
       });
     } else {
-      const res = await fetch(`/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(oldPath)}`, { credentials: 'same-origin' });
+      const res = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(oldPath)}`, { credentials: 'same-origin' });
       const buf = await res.arrayBuffer();
       await uploadBytesToPath(newPath, f?.mime_type || 'application/octet-stream', buf, null);
     }
@@ -4412,7 +4423,7 @@ async function uploadBytesToPathInSpace(spaceId, path, mimeType, body, parentVer
     headers['X-Encollab-Parent-Version'] = parentVer;
     headers['X-Encollab-Editor'] = editorOrigin;
   }
-  const res = await fetch(`/api/spaces/${encodeURIComponent(spaceId)}/files`, {
+  const res = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(spaceId)}/files`, {
     method: 'PUT',
     credentials: 'same-origin',
     headers,
@@ -4531,7 +4542,7 @@ function renderDiffHtml(diffText) {
 
 function gitCloneUrlFor(repoName) {
   const proto = window.location.protocol, host = window.location.host, tok = state.me?.git_token || '';
-  return `${proto}//encollab:${tok}@${host}/git/${state.space}/${repoName}.git`;
+  return `${proto}//encollab:${tok}@${host}${accountBase}/git/${state.space}/${repoName}.git`;
 }
 
 function openCloneRepoModal(repoName) {
@@ -4810,7 +4821,7 @@ async function renderGit(el, snapshot) {
             <div class="row">
               <button class="sm" data-ui-click="[&quot;uiClearBlob&quot;]">← Back to ${esc(treePath || 'root')}</button>
               <span class="mono"><b>${esc(state.activeBlobPath)}</b></span>
-              <a download="${esc(state.activeBlobPath.split('/').pop())}" href="/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(state.activeRepo)}/download?ref=${encodeURIComponent(page.oid)}&amp;path=${encodeURIComponent(state.activeBlobPath)}">Download</a>
+              <a download="${esc(state.activeBlobPath.split('/').pop())}" href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/git/${encodeURIComponent(state.activeRepo)}/download?ref=${encodeURIComponent(page.oid)}&amp;path=${encodeURIComponent(state.activeBlobPath)}">Download</a>
             </div>
             ${isMd ? `<button class="sm" data-ui-click="[&quot;uiToggleBlobRaw&quot;]">${state.gitBlobRaw ? 'Rendered Markdown' : 'View Raw'}</button>` : ''}
           </div>
@@ -4913,7 +4924,7 @@ async function renderGit(el, snapshot) {
     <div class="pii-banner">
       <b>Privacy Warning (Git PII):</b> Git embeds <code>user.name</code> and <code>user.email</code> in every commit object. Set pseudonymous repo-local config before committing:<br/>
       <code class="mono">git config user.name "anon" &amp;&amp; git config user.email "${esc(state.me.user_id.slice(0, 14))}@encollab.invalid"</code>
-      <div class="u-mt-6"><a href="/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a> <button class="sm" data-ui-click="[&quot;gitPrivacyDismiss&quot;]">Dismiss</button></div>
+      <div class="u-mt-6"><a href="${accountBase}/api/git/pre-commit-hook" download="pre-commit">Download PII-check pre-commit hook</a> <button class="sm" data-ui-click="[&quot;gitPrivacyDismiss&quot;]">Dismiss</button></div>
     </div>
     <div class="card row"><button class="primary" data-ui-click="[&quot;openCreateRepoModal&quot;]">+ Create Encrypted Git Repo</button></div>
     ${repos.map(r => `
@@ -5635,7 +5646,7 @@ document.getElementById('editProfile').onclick = async () => {
 const directHeads = new Map();
 const directHistory = new Map();
 const directDrafts = new Map();
-const readKey = peer => 'dm.read.' + state.me.user_id + '.' + peer;
+const readKey = peer => accountBase+'dm.read.' + state.me.user_id + '.' + peer;
 const directChannel = peer => 'dm-' + peer;
 let chatVersion = 0;
 
@@ -5705,7 +5716,7 @@ function applyDirectRow(history, peer, row) {
     messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,
       channel_id:directChannel(peer),timestamp_ms:row.timestamp,reactions:[],
       reply_to:a ? 'dm-'+a.target : null,also_in_channel:!!a?.also,
-      attachment:row.name ? {name:row.name,url:directUrl(peer)+'&attachment='+row.id} : null});
+      attachment:row.name ? {name:row.name,url:accountBase+directUrl(peer)+'&attachment='+row.id} : null});
     return;
   }
   const m = messages.get(a.target);
@@ -5905,6 +5916,273 @@ async function generatePairQr() {
       return;
     }
   } catch(e) { room.textContent = e.message; }
+}
+
+// Account navigation uses full page transitions so a previous account's
+// in-flight requests, caches, editor state and socket never change identity.
+let accounts = [];
+let directoryRevision = 0;
+const accountHeaders = {'X-Encollab-Accounts':'1','Content-Type':'application/json'};
+const accountLabel = a => a.unlocked ? a.name+' · '+a.server :
+  (a.base ? 'Account '+a.base.slice(3,9) : 'Original account')+(a.pending?' · Finish setup':' · Locked');
+const accountSpaces = a => [{team_id:a.user,name:'Personal'}, ...a.teams];
+const accountSpaceLabel = (a,id) => accountSpaces(a).find(t=>t.team_id===id)?.name || id;
+const activityLabels = {chat_message:'Message',calendar_reminder:'Calendar reminder',
+  alert:'Security alert',inbox:'Inbox',team_revoked:'Team access revoked'};
+
+async function visitAccount(base, route='/') {
+  if (state.call.active && !confirm('Leave this call to switch views?')) return;
+  closeModal();
+  if (!(await flushPendingDocSave())) return;
+  if (base===accountBase && route.startsWith('/#/')) {
+    closeNav();
+    return handleHashNav(route.slice(1));
+  }
+  location.assign(base+route);
+}
+
+async function accountAction(action,base) {
+  const response = await fetch('/_accounts',{method:'POST',headers:accountHeaders,
+    body:JSON.stringify({action,base})});
+  if (!response.ok) throw Error('Account action failed ('+response.status+')');
+  if (action==='add') return (await response.json()).base;
+}
+
+async function addLocalAccount() {
+  if (!(await flushPendingDocSave())) return;
+  try { await visitAccount(await accountAction('add')); }
+  catch(e) { toast(e.message,true); }
+}
+
+function renderAccountGroups() {
+  const select = document.getElementById('spaceSelect');
+  select.querySelectorAll('optgroup[data-account]').forEach(group=>group.remove());
+  for (const a of accounts) {
+    if (!a.unlocked || a.base===accountBase) continue;
+    const group = document.createElement('optgroup');
+    group.label = accountLabel(a);
+    group.dataset.account = a.base;
+    for (const t of accountSpaces(a)) {
+      // Unique even when two accounts belong to the same team.
+      const option = new Option(t.name || t.team_id, a.base+':'+t.team_id);
+      option.dataset.account = a.base;
+      option.dataset.space = t.team_id;
+      group.append(option);
+    }
+    select.append(group);
+  }
+}
+
+function drawAccounts() {
+  const list = document.getElementById('accountList');
+  list.replaceChildren();
+  let unread = 0;
+  for (const a of accounts) {
+    const button = document.createElement('button');
+    const current = a.base===accountBase;
+    const count = current ? 0 : (a.recent||[]).filter(item=>
+      item.time > Number(localStorage.getItem('activity.seen'+a.base)||0)).length;
+    unread += count;
+    button.className = 'account-item';
+    button.disabled = current;
+    button.textContent = (current?'✓ ':'')+accountLabel(a)+(count?' ('+count+')':'');
+    button.onclick = () => visitAccount(a.base);
+    list.append(button);
+    if (current) document.getElementById('accountName').textContent = accountLabel(a);
+  }
+  document.getElementById('otherUnread').textContent = unread ? '('+unread+')' : '';
+  document.getElementById('allAccounts').classList.toggle('hidden',accounts.length<2);
+}
+
+async function refreshAccounts() {
+  const revision = ++directoryRevision;
+  const response = await fetch('/_accounts',{headers:accountHeaders,cache:'no-store'});
+  if (!response.ok) return false;
+  const rows = await response.json();
+  if (revision !== directoryRevision || !Array.isArray(rows) || !rows.length) return false;
+  const current = rows.find(a=>a.base===accountBase);
+  if (!current) { location.replace('/'); return false; }
+  if (!current.unlocked || current.user!==state.me.user_id) { location.reload(); return false; }
+  accounts = rows;
+  localStorage.setItem('activity.seen'+accountBase,String(Date.now()));
+  drawAccounts();
+  renderAccountGroups();
+  const panel = document.getElementById('accountPanel');
+  if (panel && !panel.closest('.hidden')) showAccountView(panel.dataset.view);
+  return true;
+}
+
+function startAccountFeed() {
+  const ws = new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/_accounts/ws');
+  ws.onopen = () => refreshAccounts().catch(console.warn);
+  ws.onclose = () => setTimeout(startAccountFeed,4000);
+  ws.onmessage = ev => {
+    const item = JSON.parse(ev.data);
+    const account = accounts.find(a=>a.base===item.base);
+    if (item.refresh || !account?.unlocked) return refreshAccounts().catch(console.warn);
+    if (account.recent.some(n=>n.id===item.id)) return;
+    account.recent.unshift(item);
+    account.recent.length = Math.min(30,account.recent.length);
+    drawAccounts();
+    if (document.getElementById('accountPanel')?.dataset.view==='Activity') showAccountView('Activity');
+    if (item.base===accountBase || item.viewing) return;
+    const label = activityLabels[item.kind]+' · '+accountSpaceLabel(account,item.space);
+    if (localStorage.getItem(item.base+'encollab.osNotifications')!=='0')
+      showOsNotification(accountLabel(account),label,'activity:'+item.id,()=>visitAccount(item.base,item.route),true);
+    toast(account.name+' · '+label);
+  };
+}
+
+async function startAccounts() {
+  if (!await refreshAccounts()) return;
+  document.getElementById('addAccount').onclick = addLocalAccount;
+  document.getElementById('manageAccounts').onclick = () => openAccounts('Manage');
+  document.getElementById('allAccounts').onclick = () => openAccounts('Activity');
+  window.addEventListener('storage',e=>{ if (e.key?.startsWith('activity.seen')) drawAccounts(); });
+  window.addEventListener('pageshow',e=>{ if (e.persisted) location.reload(); });
+  startAccountFeed();
+}
+
+function openAccounts(view) {
+  closeNav();
+  document.getElementById('accountMenu').open = false;
+  openModal(`<div class="row u-row-between"><h3>All accounts</h3><button id="closeAccounts">Close</button></div>
+    <div class="row-wrap" id="accountViews"></div><div id="accountPanel"></div>`);
+  document.getElementById('closeAccounts').onclick = closeModal;
+  for (const name of ['Activity','Agenda','Search','Manage']) {
+    const b = document.createElement('button');
+    b.textContent = name;
+    b.onclick = () => showAccountView(name);
+    document.getElementById('accountViews').append(b);
+  }
+  showAccountView(view);
+}
+
+function accountResult(parent, account, title, detail, route) {
+  const button = document.createElement('button');
+  button.className = 'account-item';
+  button.innerHTML = `<b>${esc(title)}</b><small>${esc(accountLabel(account))} · ${esc(detail)}</small>`;
+  button.onclick = () => visitAccount(account.base,route);
+  parent.append(button);
+}
+
+function manageRow(panel, a) {
+  const row = document.createElement('div');
+  row.className = 'account-manage';
+  const label = document.createElement('strong');
+  label.textContent = accountLabel(a)+(a.base===accountBase?' (current)':'');
+  row.append(label);
+  const action = (title,fn)=>{
+    const b = document.createElement('button');
+    b.className='sm';
+    b.textContent = title;
+    b.onclick = async () => { try { await fn(); } catch(e) { toast(e.message,true); } };
+    row.append(b);
+  };
+  if (a.base!==accountBase) action(a.unlocked?'Open':'Unlock',()=>visitAccount(a.base));
+  if (a.unlocked) action('Lock',async ()=>{
+    if (a.base===accountBase) return lockKeystore();
+    if (!confirm('Lock '+accountLabel(a)+' in every window? Save any edits in its other windows first.')) return;
+    const res = await fetch(a.base+'/setup/lock',{method:'POST'});
+    if (!res.ok) throw Error('Could not lock account');
+    await refreshAccounts();
+  });
+  if (a.base && !a.pending) action('Remove from list',async ()=>{
+    if (!confirm('Remove '+accountLabel(a)+' from this device’s list? This closes its sessions. Files remain on disk and the server account is unchanged.')) return;
+    if (a.base===accountBase && !(await flushPendingDocSave())) return;
+    await accountAction('remove',a.base);
+    if (a.base===accountBase) location.replace('/');
+    else await refreshAccounts();
+  });
+  panel.append(row);
+}
+
+async function accountRead(a,path) {
+  const res = await fetch(a.base+'/api/'+path,{cache:'no-store'});
+  if (!res.ok || !res.headers.get('content-type')?.includes('application/json'))
+    throw Error('Account unavailable');
+  return res.json();
+}
+
+async function showAccountView(view) {
+  const panel = document.getElementById('accountPanel');
+  if (!panel || panel.closest('.hidden')) return;
+  panel.dataset.view = view;
+  for (const b of document.querySelectorAll('#accountViews button'))
+    b.classList.toggle('primary',b.textContent===view);
+  const body = document.createElement('div');
+  panel.replaceChildren(body);
+  const online = accounts.filter(a=>a.unlocked);
+  if (view==='Manage') {
+    for (const a of accounts) manageRow(body,a);
+    const add = document.createElement('button');
+    add.textContent = '+ Add account';
+    add.onclick = addLocalAccount;
+    body.append(add);
+    return;
+  }
+  if (view==='Activity') {
+    const recent = online.flatMap(a=>a.recent.map(n=>({a,n}))).sort((x,y)=>y.n.time-x.n.time);
+    if (!recent.length) body.textContent = 'No recent notifications from unlocked accounts.';
+    for (const {a,n} of recent) accountResult(body,a,activityLabels[n.kind]+' · '+accountSpaceLabel(a,n.space),
+      new Date(n.time).toLocaleString(),n.route);
+    return;
+  }
+  if (view==='Agenda') {
+    const now = Date.now(), end = now+30*86400000;
+    body.textContent = 'Loading calendars…';
+    const missing = [];
+    const results = await Promise.all(online.map(async a=>{
+      try {
+        const events = await accountRead(a,'calendar/merged');
+        return expandRecurringEvents(events,now,end).filter(e=>e.end_ms>=now && e.start_ms<=end)
+          .map(e=>({a,e}));
+      } catch { missing.push(a.name); return []; }
+    }));
+    body.textContent = 'Next 30 days · unlocked accounts'+(missing.length?' · Unavailable: '+missing.join(', '):'');
+    const agenda = results.flat().sort((x,y)=>x.e.start_ms-y.e.start_ms);
+    for (const {a,e} of agenda) accountResult(body,a,e.title,
+      new Date(e.start_ms).toLocaleString()+' · '+accountSpaceLabel(a,e.space_id),
+      '/#/'+encodeURIComponent(e.space_id)+'/calendar/'+encodeURIComponent(e.event_id));
+    if (!agenda.length) body.append(document.createElement('p'),'No upcoming events.');
+    return;
+  }
+  body.innerHTML = `<form class="row"><input aria-label="Search accounts" placeholder="Channels, issues and pull requests" required>
+    <button>Search</button></form><p>Search local data from unlocked accounts.</p><div></div>`;
+  const input = body.querySelector('input');
+  input.focus();
+  body.querySelector('form').onsubmit = async ev => {
+    ev.preventDefault();
+    const q = input.value.trim();
+    if (!q) return;
+    const results = document.createElement('div');
+    body.lastElementChild.replaceWith(results);
+    const status = body.querySelector('p');
+    status.textContent = 'Searching…';
+    const jobs = [];
+    for (const a of online) {
+      jobs.push(async ()=>{
+        for (const ref of await accountRead(a,'refs/all')) {
+          if (!(ref.key+' '+ref.title).toLowerCase().includes(q.toLowerCase())) continue;
+          accountResult(results,a,ref.key+' · '+ref.title,accountSpaceLabel(a,ref.space_id),
+            '/#/'+encodeURIComponent(ref.space_id)+'/'+ref.kind+'/'+encodeURIComponent(ref.key));
+        }
+      });
+      for (const t of accountSpaces(a)) jobs.push(async ()=>{
+        const space = encodeURIComponent(t.team_id);
+        const messages = await accountRead(a,'spaces/'+space+'/messages/search?q='+encodeURIComponent(q));
+        for (const msg of messages) accountResult(results,a,(msg.body_md||'').slice(0,160),
+          (t.name||t.team_id)+' · #'+msg.channel_id,'/#/'+space+'/chat/'+encodeURIComponent(msg.channel_id));
+      });
+    }
+    let failed = 0;
+    await Promise.all(Array.from({length:4}, async ()=>{
+      while (jobs.length && results.isConnected) {
+        try { await jobs.shift()(); } catch { failed++; }
+      }
+    }));
+    if (results.isConnected) status.textContent = results.childElementCount+' matches'+(failed?' · Some sources unavailable':'');
+  };
 }
 
 init();

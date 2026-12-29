@@ -4,20 +4,29 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>encollab — Encrypted Collaboration</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-<link rel="stylesheet" href="/assets/app.css" />
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="assets/app.css" />
 </head>
 <body>
 <aside>
   <button id="navClose" class="sm nav-close">Close menu</button>
   <div class="brand">
-    <img class="brand-mark" src="/favicon.svg" width="30" height="30" alt="" />
+    <img class="brand-mark" src="favicon.svg" width="30" height="30" alt="" />
     <div>
       <h3>encollab</h3>
       <div class="muted brand-ver">Encrypted Collaboration · v{{ENCOLLAB_VERSION}}</div>
     </div>
   </div>
-  <button id="editProfile" class="row"><span id="myAvatar" class="msg-avatar">●</span> Edit profile</button>
+  <details id="accountMenu">
+    <summary class="row"><span id="myAvatar" class="msg-avatar">●</span><span id="accountName">Accounts</span><span aria-hidden="true">▾</span></summary>
+    <div id="accountList"></div>
+    <div class="row-wrap">
+      <button class="sm" id="editProfile">Edit profile</button>
+      <button class="sm" id="addAccount">+ Add account</button>
+      <button class="sm" id="manageAccounts">Manage</button>
+    </div>
+  </details>
+  <button id="allAccounts" class="hidden">All accounts <span id="otherUnread"></span></button>
   <div id="meBox" class="me-card mono muted">Loading identity...</div>
   <div class="row">
     <select id="spaceSelect" aria-label="Active workspace"></select>
@@ -49,7 +58,7 @@
         🔔 <span id="chatNotifCount" class="notif-count hidden-inline">0</span>
       </button>
       <div id="alertBadge" class="ok-text">No alerts</div>
-      <button id="lockBtn" class="sm" title="Lock this device">Lock</button>
+      <button id="lockBtn" class="sm" title="Lock this account">Lock</button>
     </div>
   </header>
   <div id="chatNotifPopover" class="notif-popover hidden"></div>
@@ -61,8 +70,8 @@
   <div id="modalBody" class="modal-box"></div>
 </div>
 <div id="presenterOverlay" class="presenter-overlay hidden"></div>
-<script src="/assets/csp.js"></script>
-<script src="/assets/sheet.js"></script>
-<script src="/assets/app.js"></script>
+<script src="assets/csp.js"></script>
+<script src="assets/sheet.js"></script>
+<script src="assets/app.js"></script>
 </body>
 </html>

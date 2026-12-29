@@ -16,6 +16,7 @@ public final class ClientService extends Service {
     private static int port; // STARTUP thread only
     private static ClientService current;
     private static boolean unlocked;
+    private static final java.util.Set<String> accounts = new java.util.HashSet<>();
     private static native int startClient(String directory, String token);
     private static native void setActive(boolean active);
 
@@ -158,14 +159,23 @@ public final class ClientService extends Service {
     // Called by JNI from Tokio workers. Never retain a WebView or Activity in Rust.
     private static void onClientEvent(String kind, String route) {
         MAIN.post(() -> {
-            if ("unlocked".equals(kind)) unlocked = true;
-            if ("locked".equals(kind)) unlocked = false;
+            if ("unlocked".equals(kind)) accounts.add(route);
+            if ("locked".equals(kind)) accounts.remove(route);
+            unlocked = !accounts.isEmpty();
             if (current != null) current.deliver(kind, route);
         });
     }
 
     private void deliver(String kind, String route) {
         if ("locked".equals(kind)) {
+            if (unlocked) {
+                // Clear only notifications for the account that locked.
+                for (android.service.notification.StatusBarNotification item : manager.getActiveNotifications()) {
+                    if (item.getTag() != null && item.getTag().startsWith(route + ":"))
+                        manager.cancel(item.getTag(), item.getId());
+                }
+                return;
+            }
             disable();
             manager.cancelAll();
             return;
@@ -186,7 +196,8 @@ public final class ClientService extends Service {
         };
         if (text == null) return;
         try {
-            manager.notify(kind + route.hashCode(), 2, notice(ALERTS, text, route)
+            String base = route.startsWith("/a/") ? route.substring(0, route.indexOf('/', 3)) : "";
+            manager.notify(base + ":" + kind + route.hashCode(), 2, notice(ALERTS, text, route)
                 .setAutoCancel(true).build());
         } catch (SecurityException ignored) { /* Permission changed while posting. */ }
     }

@@ -1,3 +1,32 @@
+const setupBase = location.pathname.match(/^\/a\/[a-f0-9]{32}(?=\/)/)?.[0] || '';
+
+async function accountChooser() {
+  const headers = {'X-Encollab-Accounts':'1','Content-Type':'application/json'};
+  const res = await fetch('/_accounts',{headers});
+  if (!res.ok) return;
+  const accounts = await res.json();
+  if (!accounts.length) return;
+  const area = document.getElementById('accountChooser');
+  for (const a of accounts) {
+    const button = document.createElement('button');
+    button.textContent = a.unlocked ? a.name+' · '+a.server :
+      (a.base ? 'Account '+a.base.slice(3,9) : 'Original account') + (a.pending ? ' · Finish setup' : ' · Locked');
+    button.disabled = a.base === setupBase;
+    button.onclick = () => location.assign(a.base+'/');
+    area.append(button);
+  }
+  if (accounts.some(a=>a.base===setupBase)) {
+    const add = document.createElement('button');
+    add.textContent = '+ Add account';
+    add.onclick = async () => {
+      const r = await fetch('/_accounts',{method:'POST',headers,body:JSON.stringify({action:'add'})});
+      if (r.ok) location.assign((await r.json()).base+'/');
+      else document.getElementById('errBox').textContent = 'Could not create a new account directory.';
+    };
+    area.append(add);
+  }
+}
+
 let mode = 'register';
 let defaultSrv = '';
 
@@ -39,7 +68,7 @@ function bindFormActions() {
 }
 
 async function loadState() {
-  const res = await fetch('/setup/status');
+  const res = await fetch(setupBase+'/setup/status');
   const st = await res.json();
   if (st.version) document.getElementById('appVersion').textContent = 'v' + st.version;
   defaultSrv = st.default_server_url || '';
@@ -53,6 +82,7 @@ async function loadState() {
     return;
   }
   if (st.unlocked) { window.location.reload(); return; }
+  if (st.has_keystore || setupBase) accountChooser().catch(console.warn);
   if (st.has_keystore) {
     if (!st.needs_passphrase) {
       document.getElementById('subtitle').textContent = 'This device has no passphrase. Unlock to open encollab.';
@@ -156,7 +186,7 @@ async function doUnlock() {
   const btn = document.getElementById('unlockBtn');
   if (btn) { btn.disabled = true; btn.textContent = 'Unlocking keystore...'; }
   const rem = !!document.getElementById('remUnlock')?.checked;
-  const res = await fetch('/setup/unlock', {
+  const res = await fetch(setupBase+'/setup/unlock', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({ passphrase: document.getElementById('pass')?.value || '', remember_unlocked: rem })
   });
@@ -200,7 +230,7 @@ function downloadPaperKey() {
   URL.revokeObjectURL(a.href);
 }
 async function ackPaperKey() {
-  const res = await fetch('/setup/paper-key-ack', { method: 'POST' });
+  const res = await fetch(setupBase+'/setup/paper-key-ack', { method: 'POST' });
   if (!res.ok) return showErr(await res.text());
   window.location.reload();
 }
@@ -209,7 +239,7 @@ async function doRegister() {
   const btn = document.getElementById('regBtn');
   btn.disabled = true; btn.textContent = 'Registering...';
   try {
-    const res = await fetch('/setup/register', {
+    const res = await fetch(setupBase+'/setup/register', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({
         server_url: document.getElementById('srv').value.trim(),
@@ -228,7 +258,7 @@ async function doRegister() {
 }
 async function doPairRequest() {
   document.getElementById('errBox').style.display = 'none';
-  const res = await fetch('/setup/pair/request', {
+  const res = await fetch(setupBase+'/setup/pair/request', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
       server_url: document.getElementById('srv').value.trim(),
@@ -243,7 +273,7 @@ async function doPairRequest() {
 }
 async function doPairComplete() {
   document.getElementById('errBox').style.display = 'none';
-  const res = await fetch('/setup/pair/complete', {
+  const res = await fetch(setupBase+'/setup/pair/complete', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
       server_url: document.getElementById('srv').value.trim(),
@@ -258,7 +288,7 @@ async function doRecover() {
   document.getElementById('errBox').style.display = 'none';
   const btn = document.getElementById('recBtn');
   btn.disabled = true; btn.textContent = 'Verifying SigChain & unwrapping PQ keys...';
-  const res = await fetch('/setup/recover', {
+  const res = await fetch(setupBase+'/setup/recover', {
     method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({
       server_url: document.getElementById('srv').value.trim(),
@@ -330,7 +360,7 @@ function scanQrFrame(image,width,height) {
   ctx.drawImage(image,0,0,w,h);
   const rgba = ctx.getImageData(0,0,w,h).data, gray = new Uint8Array(w*h);
   for (let i=0;i<gray.length;i++) gray[i]=(rgba[i*4]+2*rgba[i*4+1]+rgba[i*4+2])/4;
-  return fetch('/setup/pair/scan?width='+w+'&height='+h,{method:'POST',body:gray});
+  return fetch(setupBase+'/setup/pair/scan?width='+w+'&height='+h,{method:'POST',body:gray});
 }
 
 async function readPairQr(e, response = null) {
@@ -341,7 +371,7 @@ async function readPairQr(e, response = null) {
   const manual = document.getElementById('pairReqBtn');
   const server = document.getElementById('srv'), uid = document.getElementById('uid');
   const json = async (path, options) => {
-    const res = await fetch(path, {method:'POST', ...options});
+    const res = await fetch(setupBase+path, {method:'POST', ...options});
     if (!res.ok) throw new Error(await res.text());
     return res.json();
   };
