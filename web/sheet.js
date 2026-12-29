@@ -164,24 +164,79 @@ function restoreWorkbook(raw) {
 function switchSheet(index) {
   syncActiveTab();
   activateTab(index);
+  refreshSheetEditor();
+}
+
+function refreshSheetEditor() {
   const root = document.getElementById('sheetEditorRoot');
   if (!root) return;
   root.outerHTML = renderSheetEditorHtml(state.sheetMeta.loadedPath, '');
   attachSheetHandlers();
 }
 
+function openSheetNameDialog(rename) {
+  const m = state.sheetMeta, current = m.sheets[m.index];
+  let n = m.sheets.length+1;
+  while (m.sheets.some(t=>t.name.toLowerCase()==='sheet'+n)) n++;
+  const action = rename ? 'Rename' : 'Add';
+  openModal(
+    '<h3>'+action+' sheet</h3>'+
+    '<label for="sheetName">Sheet name</label>'+
+    '<input id="sheetName" autofocus autocomplete="off">'+
+    '<p id="sheetNameError" role="alert"></p>'+
+    '<div class="row"><button id="confirmSheetName" class="primary">'+action+'</button>'+
+    '<button data-ui-click="[&quot;closeModal&quot;]">Cancel</button></div>');
+  const input = document.getElementById('sheetName');
+  input.value = rename ? current.name : 'Sheet'+n;
+  input.select();
+  document.getElementById('confirmSheetName').onclick = () => {
+    if (state.sheetMeta !== m || m.sheets[m.index] !== current) return closeModal();
+    const error = rename ? renameSheet(input.value) : addSheet(input.value);
+    if (!error) return closeModal();
+    document.getElementById('sheetNameError').textContent = error;
+    input.focus();
+  };
+}
+
+function sheetNameError(name, tabs, except) {
+  if (!name) return 'Enter a sheet name.';
+  if (/[!:\[\]\\/?*\n\r]/.test(name)) return 'Sheet names cannot contain ! : [ ] \\ / ? or *.';
+  if (tabs.some(t=>t!==except && t.name.toLowerCase()===name.toLowerCase()))
+    return 'A sheet with this name already exists.';
+}
+
 function addSheet(name) {
   const tabs = syncActiveTab();
-  let n = tabs.length+1;
-  const exists = v => tabs.some(t => t.name.toLowerCase() === v.toLowerCase());
-  while (exists('Sheet'+n)) n++;
-  if (name === undefined) name = prompt('New sheet name', 'Sheet'+n);
-  if (name == null) return;
   name = name.trim();
-  if (!name || exists(name) || /[!:\[\]\\/?*\n\r]/.test(name)) return toast('Choose a unique, valid sheet name',true);
+  const error = sheetNameError(name,tabs);
+  if (error) return error;
   pushSheetUndo();
   tabs.push({name, ...loadSheetPayload('')});
   switchSheet(tabs.length-1);
+}
+
+function renameSheet(name) {
+  const tabs = syncActiveTab(), current = tabs[state.sheetMeta.index];
+  name = name.trim();
+  if (name === current.name) return;
+  const error = sheetNameError(name,tabs,current);
+  if (error) return error;
+  pushSheetUndo();
+  const old = current.name.toLowerCase();
+  const qualifier = /^[a-z_][\w.]*$/i.test(name) ? name : "'"+name.replaceAll("'","''")+"'";
+  for (const tab of tabs) {
+    for (const row of tab.grid) {
+      row.forEach((raw,c)=>{
+        if (typeof raw !== 'string' || !raw.trimStart().startsWith('=')) return;
+        row[c] = raw.replace(sheetRefPattern,(full,prefix)=>{
+          if (!prefix || prefix.replace(/^'|'$/g,'').replace(/''/g,"'").toLowerCase()!==old) return full;
+          return qualifier+full.slice(prefix.length);
+        });
+      });
+    }
+  }
+  current.name = name;
+  refreshSheetEditor();
 }
 
 function saveWorkbook() { return saveLiveDocText(serializeSheetPayload()); }
@@ -928,7 +983,21 @@ function renderSheetEditorHtml(filePath, rawContent, pushed = false) {
   return `
     <div class="card" id="sheetEditorRoot" data-path="${esc(filePath)}" tabindex="0">
       <div class="row-wrap u-row-between u-mb-8">
-        <div class="row-wrap">
+        <div class="row-wrap sheet-tools">
+          <details id="sheetFile">
+            <summary>File ▾</summary>
+            <div class="sheet-file-panel">
+              <strong>Workbook</strong>
+              <button data-import="sheetOds">Import ODS…</button>
+              <button data-ui-click="[&quot;exportOds&quot;]">Export ODS</button>
+              <strong>Current sheet</strong>
+              <button data-import="sheetCsv">Import CSV…</button>
+              <button data-ui-click="[&quot;exportSheetCsv&quot;,true]">Export CSV (values)</button>
+              <button data-ui-click="[&quot;exportSheetCsv&quot;,false]">Export CSV (formulas)</button>
+            </div>
+          </details>
+          <input id="sheetOds" type="file" accept=".ods" class="hidden" data-ui-change="[&quot;importOds&quot;,&quot;$el&quot;]" />
+          <input id="sheetCsv" type="file" accept=".csv,text/csv" class="hidden" data-ui-change="[&quot;importCsvIntoSheet&quot;,&quot;$el&quot;]" />
           <button class="sm" data-ui-click="[&quot;sheetUndo&quot;]" title="Undo (Ctrl+Z)">↶ Undo</button>
           <button class="sm" data-ui-click="[&quot;sheetRedo&quot;]" title="Redo (Ctrl+Y)">↷ Redo</button>
           <span class="sheet-sep"></span>
@@ -949,31 +1018,25 @@ function renderSheetEditorHtml(filePath, rawContent, pushed = false) {
             <option value="#30240b" ${activeStyle.bg === '#30240b' ? 'selected' : ''}>Amber</option>
             <option value="#36161a" ${activeStyle.bg === '#36161a' ? 'selected' : ''}>Red</option>
           </select>
-          <button class="sm" data-ui-click="[&quot;sheetAutoFill&quot;]" title="Extend forumla from upper-left cell">Auto-fill</button>
-          <button class="sm" data-ui-click="[&quot;openAddChartModal&quot;]" title="Create Bar, Line, Pie, or X-Y Chart">📊 Add Chart</button>
+          <button class="sm" data-ui-click="[&quot;sheetAutoFill&quot;]" title="Extend formula from upper-left cell">Auto-fill</button>
+          <button class="sm" data-ui-click="[&quot;openAddChartModal&quot;]" title="Create Bar, Line, Pie, or X-Y Chart">Add chart</button>
           <button class="sm ${state.sheetMeta.freezeHeader ? 'primary' : ''}" data-ui-click="[&quot;uiToggleFreezeHeader&quot;]">Freeze Row 1</button>
           <button class="sm" data-ui-click="[&quot;openSheetFindReplaceModal&quot;]">Find/Replace</button>
-          <label class="u-pointer">
-            <input type="file" accept=".csv,text/csv" data-ui-change="[&quot;importCsvIntoSheet&quot;,&quot;$el&quot;]" class="hidden" />
-            <span class="btn-like-sm">Import CSV</span>
-          </label>
-          <label class="u-pointer"><input type="file" accept=".ods" class="hidden" data-ui-change="[&quot;importOds&quot;,&quot;$el&quot;]" /><span class="btn-like-sm">Import ODS</span></label>
-          <button class="sm" data-ui-click="[&quot;exportOds&quot;]">Export ODS</button>
-          <button class="sm" data-ui-click="[&quot;exportSheetCsv&quot;,true]">Export CSV</button>
-          <button class="sm" data-ui-click="[&quot;exportSheetCsv&quot;,false]">Export Formulas</button>
           <button class="sm primary" data-ui-click="[&quot;saveWorkbook&quot;]">Save</button>
         </div>
       </div>
 
-      <div class="row-wrap u-mb-8" aria-label="Workbook sheets">
+      <div class="sheet-tabs u-mb-8">
+        <div class="sheet-strip" role="group" aria-label="Workbook sheets">
         ${state.sheetMeta.sheets.map((t,i) => `<button class="sm ${i===state.sheetMeta.index?'primary':''}" aria-pressed="${i===state.sheetMeta.index}" data-ui-click="[&quot;switchSheet&quot;,${i}]">${esc(t.name)}</button>`).join('')}
-        <button class="sm" data-ui-click="[&quot;addSheet&quot;]">+ Sheet</button>
-        <span class="muted">Reference a tab with =Sheet1!A1 or ='New York'!B2</span>
+        </div>
+        <button class="sm" data-ui-click="[&quot;openSheetNameDialog&quot;,false]">+ Sheet</button>
+        <button class="sm" data-ui-click="[&quot;openSheetNameDialog&quot;,true]" title="Rename current sheet">Rename</button>
       </div>
       <div class="formula-bar-wrap">
         <span id="sheetActiveAddr" class="formula-addr mono">${selectionLabel()}</span>
         <span class="formula-fx">fx</span>
-        <input id="sheetFormulaBar" class="mono" value="${esc(activeRaw)}" placeholder="Enter value or =SUM(A1:A5), =IF(...), =VLOOKUP(...)" />
+        <input id="sheetFormulaBar" class="mono" value="${esc(activeRaw)}" placeholder="Enter a value or formula, e.g. =SUM(A1:A5) or ='New York'!B2" />
         <span id="sheetFnHint" class="formula-hint muted"></span>
       </div>
 
@@ -1031,10 +1094,36 @@ function renderSheetEditorHtml(filePath, rawContent, pushed = false) {
     </div>`;
 }
 
+document.addEventListener('click', e => {
+  const menu = document.getElementById('sheetFile');
+  if (menu?.open && !menu.contains(e.target)) menu.open = false;
+});
+
 function attachSheetHandlers() {
   const root = document.getElementById('sheetEditorRoot');
   if (!root) return;
   const fbar = document.getElementById('sheetFormulaBar');
+
+  const strip = root.querySelector('.sheet-strip');
+  const activeTab = strip.querySelector('[aria-pressed=true]');
+  strip.scrollLeft = activeTab.offsetLeft - (strip.clientWidth-activeTab.offsetWidth)/2;
+  const menu = root.querySelector('#sheetFile');
+  const dismiss = () => {
+    menu.open = false;
+    menu.querySelector('summary').focus();
+  };
+  menu.addEventListener('keydown', e => {
+    if (e.key === 'Escape') dismiss();
+  });
+  menu.addEventListener('focusout', e => {
+    if (e.relatedTarget && !menu.contains(e.relatedTarget)) menu.open = false;
+  });
+  menu.addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    dismiss();
+    if (button.dataset.import) document.getElementById(button.dataset.import).click();
+  });
 
   const stopDrag = () => { if (state.sheetMeta) state.sheetMeta.dragMode = null; };
   window.removeEventListener('mouseup', window._sheetStopDrag);

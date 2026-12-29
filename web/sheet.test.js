@@ -409,6 +409,31 @@ describe('workbook', () => {
     c.commitCellValue(0,1,'=Missing!A1');
     assert.equal(c.evalSheetCellDisplay(0,1,c.state.sheetData),'#REF!');
   });
+  it('renames references across tabs without changing text, with undo and redo', () => {
+    const c = createHarness();
+    c.ensureSheetState('book.sheet','[["2"],["3"]]');
+    c.addSheet('Totals');
+    c.commitCellValue(0,0,'=SUM(sheet1!$A$1:A2)');
+    c.commitCellValue(0,1,'="Sheet1!A1"&Sheet1!A1');
+    c.commitCellValue(0,2,'Sheet1!A1');
+    c.switchSheet(0);
+    const depth = c.state.sheetMeta.undoStack.length;
+    for (const bad of ['totals','   ','a:b','a!b']) assert.ok(c.renameSheet(bad));
+    assert.equal(c.state.sheetMeta.undoStack.length,depth);
+    c.renameSheet("Q1 O'Brien");
+    const row = c.state.sheetMeta.sheets[1].grid[0];
+    assert.equal(row[0],"=SUM('Q1 O''Brien'!$A$1:A2)");
+    assert.equal(row[1],`="Sheet1!A1"&'Q1 O''Brien'!A1`);
+    assert.equal(row[2],'Sheet1!A1');
+    c.sheetUndo();
+    assert.equal(c.state.sheetMeta.sheets[1].grid[0][0],'=SUM(sheet1!$A$1:A2)');
+    c.sheetRedo();
+    c.renameSheet('Sales');
+    c.ensureSheetState('saved.sheet',c.serializeSheetPayload());
+    c.switchSheet(1);
+    assert.equal(c.state.sheetData[0][0],'=SUM(Sales!$A$1:A2)');
+    assert.equal(c.evalSheetCellDisplay(0,0,c.state.sheetData),'5');
+  });
   it('moves references when source rows change and undoes across tabs', () => {
     const c = createHarness();
     c.ensureSheetState('book.sheet','[["5"]]');
