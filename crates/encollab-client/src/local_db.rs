@@ -8,7 +8,7 @@ use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
 use encollab_crypto::{Hash32, UserId};
 use encollab_proto::{
-    CalendarInviteDetails, EventPayload, FileChunkRef, HlcTimestamp, IssueLinkRelation,
+    CalendarInviteDetails, ChannelNotificationMode, EventPayload, FileChunkRef, HlcTimestamp, IssueLinkRelation,
     IssueLinkTarget, IssueScalarField, PrReviewVerdict, PrState, RsvpStatus, SpaceId,
 };
 
@@ -36,6 +36,7 @@ pub struct ChannelView {
     pub channel_id: String,
     pub name: String,
     pub topic: String,
+    pub notification_mode: ChannelNotificationMode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -565,6 +566,19 @@ impl LocalDb {
         }
 
         match payload {
+            EventPayload::ChannelNotifications { target_space, channel_id, mode } => {
+                anyhow::ensure!(*space_id == SpaceId::Personal(*author_id),
+                    "notification preferences require the owner's personal space");
+                let target = target_space.as_str_id();
+                if lww_accept(&conn, &format!("channel-notifications:{target}"), channel_id, hlc, &ev_hex)? {
+                    conn.execute(
+                        "INSERT INTO channel_notifications(space_id, channel_id, mode_json)
+                         VALUES (?1, ?2, ?3) ON CONFLICT(space_id, channel_id)
+                         DO UPDATE SET mode_json=excluded.mode_json",
+                        params![target, channel_id, serde_json::to_string(mode)?],
+                    )?;
+                }
+            }
             EventPayload::ContactsAccepted { contacts } => {
                 anyhow::ensure!(*space_id == SpaceId::Personal(*author_id),
                     "contact acceptance requires the owner's personal space");
@@ -1489,10 +1503,41 @@ impl LocalDb {
         )))
     }
 
+    fn decode_notification_mode(raw: Option<String>) -> rusqlite::Result<ChannelNotificationMode> {
+        match raw {
+            None => Ok(ChannelNotificationMode::All),
+            Some(json) => serde_json::from_str(&json).map_err(|e|
+                rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))),
+        }
+    }
+
+    pub fn notification_mode(&self, space: SpaceId, channel: &str) -> rusqlite::Result<ChannelNotificationMode> {
+        let raw = self.conn.lock().unwrap().query_row(
+            "SELECT mode_json FROM channel_notifications WHERE space_id=?1 AND channel_id=?2",
+            params![space.as_str_id(), channel], |r| r.get(0),
+        ).optional()?;
+        Self::decode_notification_mode(raw)
+    }
+
+    pub(crate) fn is_my_message(&self, space: SpaceId, channel: &str, id: &str, me: UserId)
+        -> rusqlite::Result<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages
+             WHERE space_id=?1 AND channel_id=?2 AND message_id=?3 AND author_id=?4)",
+            params![space.as_str_id(), channel, id, me.encode()], |r| r.get(0))
+    }
+
     pub fn list_channels(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<ChannelView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT channel_id, name, topic FROM channels WHERE space_id = ?1 ORDER BY name ASC",
+            "WITH visible AS (
+                 SELECT channel_id, name, topic FROM channels WHERE space_id=?1
+                 UNION ALL SELECT 'general','general','' WHERE NOT EXISTS
+                    (SELECT 1 FROM channels WHERE space_id=?1 AND channel_id='general')
+             )
+             SELECT c.channel_id, c.name, c.topic, n.mode_json FROM visible c
+             LEFT JOIN channel_notifications n ON n.space_id=?1 AND n.channel_id=c.channel_id
+             ORDER BY c.name ASC",
         )?;
         let rows = stmt
             .query_map(params![space_id.as_str_id()], |r| {
@@ -1501,6 +1546,7 @@ impl LocalDb {
                     channel_id: r.get(0)?,
                     name: r.get(1)?,
                     topic: r.get(2)?,
+                    notification_mode: Self::decode_notification_mode(r.get(3)?)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -3285,6 +3331,12 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             ignored INTEGER NOT NULL DEFAULT 0,
             note TEXT NOT NULL,
             updated_at_ms INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS channel_notifications (
+            space_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            mode_json TEXT NOT NULL,
+            PRIMARY KEY (space_id, channel_id)
         );
         CREATE TABLE IF NOT EXISTS channels (
             space_id TEXT NOT NULL,

@@ -390,9 +390,25 @@ pub enum IssueLinkTarget {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelNotificationMode {
+    #[default]
+    All,
+    Messages,
+    Mentions,
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
+    /// Encrypted in the owner's personal log, even for team channels.
+    ChannelNotifications {
+        target_space: SpaceId,
+        channel_id: String,
+        mode: ChannelNotificationMode,
+    },
     // Private address book. Never valid in a team space.
     ContactsAccepted {
         contacts: Vec<(UserId, String)>,

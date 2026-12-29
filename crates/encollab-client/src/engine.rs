@@ -2030,8 +2030,8 @@ impl ClientEngine {
     ) -> anyhow::Result<u64> {
         // Hold through append and local application so two sends cannot sign
         // different events with the same next_author_seq.
-        if matches!(&payload, EventPayload::ContactsAccepted { .. }) {
-            anyhow::ensure!(space_id == SpaceId::Personal(self.user_id()), "contacts are personal");
+        if matches!(&payload, EventPayload::ContactsAccepted { .. } | EventPayload::ChannelNotifications { .. }) {
+            anyhow::ensure!(space_id == SpaceId::Personal(self.user_id()), "private event requires personal space");
         }
         let _writer = self.event_writer(space_id).await;
         self.reconcile_pending(space_id).await?;
@@ -2583,6 +2583,9 @@ impl ClientEngine {
             false,
             live,
         )?;
+        if applied && !live && matches!(&payload, EventPayload::ChannelNotifications { .. }) {
+            self.push_projection(space_id, &payload, author_uid, ev.header.hlc.wall_ms);
+        }
         if applied && !live && matches!(&payload, EventPayload::ContactsAccepted { .. }) {
             self.notify_ui("contacts_changed", &space_id.as_str_id());
         }
@@ -2930,7 +2933,8 @@ impl ClientEngine {
             Err(_) => return,
         };
         let tid_str = msg.team_id.clone();
-        let notify = msg.sender_user_id != self.user_id().encode() && msg.sender_user_id != "reminder";
+        let notify = msg.sender_user_id != self.user_id().encode() && msg.sender_user_id != "reminder"
+            && self.channel_alert(SpaceId::Team(tid), &msg.room_name, &msg.body, None, false);
         let data = serde_json::json!({
             "type":"ephemeral", "row":msg, "channel_id":msg.room_name,
             "author_id":msg.sender_user_id, "timestamp_ms":msg.timestamp_ms,

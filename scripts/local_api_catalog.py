@@ -79,7 +79,7 @@ text frames:
 |---|---|
 | `event` | Space state changed; re-fetch the relevant `/api` resource |
 | `chat_message` | Chat notification; `payload` is JSON with message metadata |
-| `ephemeral` | Ephemeral room traffic |
+| `space_change` | Local update without an alert, including muted messages, ephemeral chat and `{type:"channel_notifications", channel_id, mode}` preference changes |
 | `calendar_reminder` | Reminder fired; `payload` is JSON |
 | `membership_changed` | Team membership changed |
 | `team_revoked` | This user lost access to the team |
@@ -257,9 +257,17 @@ user-controlled channel, not by scraping this field.
         "methods": ["GET", "POST"],
         "group": "Chat, ephemeral rooms, and calls",
         "doc": """
-`GET` lists `{ space_id, channel_id, name, topic }`.
+`GET` lists `{ space_id, channel_id, name, topic, notification_mode }`, including the default general channel.
 
 `POST` body `{ channel_id, name, topic }`. `204`.
+""",
+    },
+    "/api/spaces/{space_id}/channel_notifications": {
+        "methods": ["POST"],
+        "group": "Chat, ephemeral rooms, and calls",
+        "doc": """
+Send `{ channel_id, mode }` to save a private preference across linked devices. Returns the effective mode.
+`all` (default) includes all messages, threads and reactions to your messages. `messages` includes channel posts, replies to your messages and mentions in threads. `mentions` only alerts on a structured @mention of your user ID. `never` silences the channel. All modes keep messages visible.
 """,
     },
     "/api/spaces/{space_id}/messages": {

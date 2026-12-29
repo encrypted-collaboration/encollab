@@ -2122,6 +2122,10 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
         "UTC", None, -1, "", "",
     ).await?;
 
+    alice1.publish_event(SpaceId::Personal(alice1.user_id()), EventPayload::ChannelNotifications {
+        target_space: space, channel_id: "general".into(), mode: encollab_proto::ChannelNotificationMode::Mentions,
+    }).await?;
+
     // 2. Interactive 2-step pairing for Device 2
     let dev2_dir = tmp.path().join("alice2");
     let (req_b64, sas2) =
@@ -2147,6 +2151,8 @@ async fn test_paper_key_full_recovery_and_interactive_device_pairing() -> anyhow
     }).await?;
     assert_eq!(profiles[0].2.name,"avatar");
     live.close();
+    alice2.sync_space(SpaceId::Personal(alice2.user_id())).await?;
+    assert_eq!(alice2.db.notification_mode(space, "general")?, encollab_proto::ChannelNotificationMode::Mentions);
     // Deliver the newest frame before initial HTTP sync, exactly as a fast
     // live subscription can do. Concurrent local sends need distinct counters.
     let (a, b) = tokio::join!(
@@ -2363,6 +2369,110 @@ async fn test_trusted_endpoint_autounlock_lifecycle() -> anyhow::Result<()> {
     assert!(!alice_fast.is_autounlock_enabled());
     assert!(ClientEngine::open_autounlock(&client_dir, "http://127.0.0.1:8080/".to_string()).is_err());
 
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn channel_alerts_are_private_and_keep_live_rows() -> anyhow::Result<()> {
+    use encollab_proto::ChannelNotificationMode::*;
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_a) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_b) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("a"),
+        &server_url,
+        &ca_pem,
+        &inv_a,
+        "Alice",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("b"),
+        &server_url,
+        &ca_pem,
+        &inv_b,
+        "Bob",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    let team_id = alice.create_team("ThreadTeam", "", "TH").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    let space = SpaceId::Team(team_id);
+
+
+    let personal = SpaceId::Personal(bob.user_id());
+    let pref = |mode| EventPayload::ChannelNotifications {
+        target_space: space, channel_id: "general".into(), mode,
+    };
+    assert!(bob.publish_event(space, pref(Never)).await.is_err());
+    bob.sync_space(space).await?;
+    let mine = bob.send_chat_message(space, "general", "mine", None, None).await?;
+    let theirs = alice.send_chat_message(space, "general", "theirs", None, None).await?;
+    bob.sync_space(space).await?;
+    let rt = encollab_client::RealtimeHandle::connect(bob.clone()).await?;
+    rt.subscribe_space(space);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let mut events = bob.subscribe_ui_events();
+    while events.try_recv().is_ok() {}
+    macro_rules! expect {
+        ($kind:literal, $part:expr) => {{
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await??;
+            assert_eq!(event.kind, $kind, "{event:?}");
+            assert!(event.payload.as_deref().unwrap_or("").contains($part), "{event:?}");
+        }};
+    }
+    assert_eq!(bob.db.notification_mode(space, "general")?, All);
+    alice.send_thread_reply(space, "general", &theirs, "all threads", false).await?;
+    expect!("chat_message", "all threads");
+    bob.publish_event(personal, pref(Messages)).await?;
+    expect!("space_change", "channel_notifications");
+    alice.send_thread_reply(space, "general", &theirs, "unrelated", false).await?;
+    expect!("space_change", "unrelated");
+    alice.send_thread_reply(space, "general", &mine, "to me", false).await?;
+    expect!("chat_message", "to me");
+    alice.send_chat_message(space, "general", "channel post", None, None).await?;
+    expect!("chat_message", "channel post");
+    let mention = format!("{} @[Robert](user:{})", "x".repeat(180), bob.user_id().encode());
+    alice.send_thread_reply(space, "general", &theirs, &mention, false).await?;
+    expect!("chat_message", "Robert");
+    bob.publish_event(personal, pref(Mentions)).await?;
+    expect!("space_change", "channel_notifications");
+    alice.send_thread_reply(space, "general", &mine, "no mention", false).await?;
+    expect!("space_change", "no mention");
+    alice.send_chat_message(space, "general", &mention, None, None).await?;
+    expect!("chat_message", "Robert");
+    alice.send_chat_message(space, "general", &format!("@[Bob](user:{})", alice.user_id().encode()), None, None).await?;
+    expect!("space_change", "Bob");
+    bob.publish_event(personal, pref(Never)).await?;
+    expect!("space_change", "channel_notifications");
+    let warm = bob.transport.request_count();
+    alice.send_chat_message(space, "general", &mention, None, None).await?;
+    expect!("space_change", "Robert");
+    alice.react_chat_message(space, "general", &mine, "👍", true).await?;
+    expect!("space_change", "👍");
+    alice.send_chat_message(space, "other", "still enabled", None, None).await?;
+    expect!("chat_message", "still enabled");
+    assert_eq!(bob.transport.request_count(), warm);
+    assert_eq!(bob.db.notification_mode(personal, "general")?, All);
+    assert_eq!(alice.db.notification_mode(space, "general")?, All);
+    assert!(bob.db.list_channels(&space)?.iter().any(|c|
+        c.channel_id == "general" && c.notification_mode == Never));
+    rt.close();
     running.shutdown();
     Ok(())
 }

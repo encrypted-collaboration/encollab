@@ -49,6 +49,7 @@ const assert = require('node:assert/strict');
         path: 'web/' + p.slice(8)
       });
       let json = [];
+      if (p.endsWith('/channel_notifications')) json = req.postDataJSON().mode;
       if (p === '/api/me') json = {
         user_id: 'u1me',
         display_name: 'Me',
@@ -189,6 +190,20 @@ const assert = require('node:assert/strict');
     await page.waitForSelector('#chatIn');
     await page.fill('#chatIn','keep my draft');
     requests.length = 0;
+    const selector = page.locator('#channelNotifications');
+    assert.equal(await selector.inputValue(),'all');
+    assert.deepEqual(await selector.locator('option').allTextContents(),
+      ['All messages and threads','Messages and replies to me','Only @mentions','Never notify']);
+    for (const mode of ['messages','mentions','never','all']) {
+      await selector.selectOption(mode);
+      await page.waitForFunction(m => !document.querySelector('#channelNotifications').disabled &&
+        window._curChan.notification_mode === m,mode);
+    }
+    assert.deepEqual(requests,Array(4).fill('POST /api/spaces/t1team/channel_notifications'));
+    requests.length = 0;
+    await delta({type:'channel_notifications',channel_id:'general',mode:'never'});
+    assert.equal(await selector.inputValue(),'never');
+    await delta({type:'channel_notifications',channel_id:'other',mode:'all'});
     const row = {message_id:'m1',channel_id:'general',author_id:'u1bob',body_md:'channel update',
       timestamp_ms:Date.now(),reactions:[]};
     await delta({type:'message',channel_id:'general',message_id:'m1',row});
@@ -196,6 +211,8 @@ const assert = require('node:assert/strict');
     row.reactions = [['👍',['u1me']]];
     await delta({type:'message',channel_id:'general',message_id:'m1',row});
     await page.waitForSelector('#msg-m1 .react-pill');
+    assert.equal(await selector.inputValue(),'never');
+    console.log('Channel preferences, linked-device update and silent rendering passed');
     assert.equal(await page.inputValue('#chatIn'),'keep my draft');
     await delta({type:'files',path:'other',rows:[]});
     assert.deepEqual(requests,[]);

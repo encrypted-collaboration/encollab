@@ -177,6 +177,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/spaces/{space_id}/channels",
             get(api_list_channels).post(api_create_channel),
         )
+        .route("/api/spaces/{space_id}/channel_notifications", post(api_channel_notifications))
         .route(
             "/api/spaces/{space_id}/messages",
             get(api_list_messages).post(api_send_message),
@@ -1251,6 +1252,28 @@ async fn api_list_channels(
     let channels = st.engine.db.list_channels(&space).map_err(internal_err)?;
     st.engine.spawn_sync_notify(space);
     Ok(Json(channels))
+}
+
+#[derive(Deserialize)]
+struct ChannelNotificationsBody {
+    channel_id: String,
+    mode: encollab_proto::ChannelNotificationMode,
+}
+
+async fn api_channel_notifications(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<ChannelNotificationsBody>,
+) -> Result<Json<encollab_proto::ChannelNotificationMode>, (StatusCode, String)> {
+    let target_space = parse_space(&space_str)?;
+    let personal = SpaceId::Personal(st.engine.user_id());
+    if body.channel_id.is_empty() || matches!(target_space, SpaceId::Personal(_) if target_space != personal) {
+        return Err((StatusCode::BAD_REQUEST, "invalid channel or space".into()));
+    }
+    st.engine.publish_event(personal, encollab_proto::EventPayload::ChannelNotifications {
+        target_space, channel_id: body.channel_id.clone(), mode: body.mode,
+    }).await.map_err(internal_err)?;
+    st.engine.db.notification_mode(target_space, &body.channel_id).map(Json).map_err(internal_err)
 }
 
 #[derive(Deserialize)]
