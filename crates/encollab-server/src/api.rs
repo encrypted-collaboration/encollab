@@ -831,8 +831,10 @@ async fn direct_send(State(state): State<AppState>, Extension(peer): Extension<P
     -> Result<Response, ApiError> {
     let (uid, did, _) = require_auth(&state, &peer)?;
     let req: encollab_proto::DirectSend = decode_cbor(&body)?;
-    let receipt = state.store.direct_send(uid, did, &req)?;
-    state.hub.notify_direct(&req.record, req.sender_head, receipt);
+    let (receipt, inserted) = state.store.direct_send(uid, did, &req)?;
+    if inserted {
+        state.hub.notify_direct(&req.record, req.sender_head, receipt);
+    }
     cbor_resp(&receipt)
 }
 

@@ -1302,7 +1302,7 @@ impl ServerStore {
     // ========================================================================
 
     pub fn direct_send(&self, uid: UserId, did: DeviceId, req: &encollab_proto::DirectSend)
-        -> StoreResult<encollab_proto::DirectReceipt> {
+        -> StoreResult<(encollab_proto::DirectReceipt, bool)> {
         let msg = &req.record;
         let attachment = &req.attachment;
         let raw = to_cbor(msg)?;
@@ -1315,6 +1315,17 @@ impl ServerStore {
         let tx = conn.transaction()?;
         let sender = uid.encode();
         let recipient = msg.recipient.encode();
+        // The transport may retry an identical POST after losing its response.
+        // Sealed records are randomized, so independent sends of the same text
+        // have different digests. A retry must not bill or fan out twice.
+        let digest = blake3::hash(&raw);
+        let prior = tx.query_row(
+            "SELECT id, previous FROM direct_receipts WHERE digest=?1",
+            params![digest.as_bytes().as_slice()],
+            |r| Ok(encollab_proto::DirectReceipt { id:r.get(0)?, previous:r.get(1)? })
+        ).optional()?;
+        if let Some(receipt) = prior { return Ok((receipt, false)); }
+
         // Validate the two verified key versions atomically with the append.
         // A rotation racing a send must never commit under a stale recipient key.
         for (user, expected) in [(&sender, req.sender_head), (&recipient, req.recipient_head)] {
@@ -1346,8 +1357,11 @@ impl ServerStore {
             params![sender, recipient, msg.profile, raw, data])?;
         let id = tx.last_insert_rowid();
         add_space_bytes_locked(&tx, &SpaceId::Personal(uid), delta)?;
+        tx.execute("INSERT INTO direct_receipts(id, previous, digest) VALUES(?,?,?)",
+            params![id, previous, digest.as_bytes().as_slice()])?;
+        tx.execute("DELETE FROM direct_receipts WHERE id <= ?1", [id - 4096])?;
         tx.commit()?;
-        Ok(encollab_proto::DirectReceipt { id: id as u64, previous })
+        Ok((encollab_proto::DirectReceipt { id: id as u64, previous }, true))
     }
 
     // Return only this user's conversations, without loading message bodies.
@@ -1711,6 +1725,9 @@ fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             raw_head BLOB NOT NULL,
             updated_at_ms INTEGER NOT NULL,
             PRIMARY KEY (team_id, repo_id_hash, ref_name_hash)
+        );
+        CREATE TABLE IF NOT EXISTS direct_receipts (
+            id INTEGER PRIMARY KEY, previous INTEGER NOT NULL, digest BLOB NOT NULL UNIQUE
         );
         CREATE TABLE IF NOT EXISTS direct (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

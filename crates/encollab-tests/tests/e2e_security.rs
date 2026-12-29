@@ -147,6 +147,17 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     let history = alice.read_direct(query(bob.user_id(),None)).await?;
     assert!(matches!(&history[1].2.action,Some(DirectAction::React {target,added:true,..}) if *target == id));
 
+    let (_, record, _) = store.direct_read(bob.user_id(), query(alice.user_id(),None))?.pop().unwrap();
+    let retry = encollab_proto::DirectSend {
+        record, attachment:None,
+        sender_head:bob.fetch_and_verify_user(&bob.user_id()).await?.head_hash,
+        recipient_head:bob.fetch_and_verify_user(&alice.user_id()).await?.head_hash,
+    };
+    let prior_usage = usage(alice.admin_list_users().await?,bob.user_id());
+    let receipt: encollab_proto::DirectReceipt = bob.transport.post_cbor("/v1/direct/send",&retry).await?;
+    assert_eq!((receipt.previous,receipt.id),(id,history[1].0));
+    assert_eq!(usage(alice.admin_list_users().await?,bob.user_id()),prior_usage);
+
     bob.send_direct_action(alice.user_id(),false,String::new(),String::new(),None,
         Some(DirectAction::React {target:id,emoji:"👍".into(),added:false})).await?;
     let removal = tokio::time::timeout(std::time::Duration::from_secs(5),alice_alerts.recv()).await??;
@@ -704,10 +715,24 @@ async fn test_multi_device_provisioning_and_revocation() -> anyhow::Result<()> {
         .iter()
         .any(|m| m.body_md == "Hello from Device 2!"));
 
+    let invite = alice_dev1.admin_create_invite(ServerRole::Ordinary, 1, None).await?.invite_code;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"), &server_url, &ca_pem, &invite, "Bob", "pass",
+        "http://127.0.0.1:8080/".into()).await?;
+    bob.send_direct(alice_dev1.user_id(),false,"before".into(),String::new(),None).await?;
+
     // Revoke Device 2 -> PUK rotates 1 -> 2, server rejects Device 2 mTLS immediately!
     let new_puk_gen = alice_dev1.revoke_device(alice_dev2.device_id()).await?;
     assert_eq!(new_puk_gen, 2);
     assert!(alice_dev2.list_my_teams().await.is_err());
+    // A cached recipient head is now stale. Refresh and re-seal once; only
+    // the accepted attempt should appear in the conversation.
+    bob.send_direct(alice_dev1.user_id(),false,"after".into(),String::new(),None).await?;
+    let history = alice_dev1.read_direct(encollab_proto::DirectQuery {
+        peer:bob.user_id(),profile:false,after:0,attachment:None
+    }).await?;
+    assert_eq!(history.len(),2);
+    assert_eq!(history[1].2.text,"after");
 
     running.shutdown();
     Ok(())

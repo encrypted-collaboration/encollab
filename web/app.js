@@ -5431,28 +5431,28 @@ function readDirectThrough(peer,id) {
 
 // Fold only verified envelopes. A peer may never edit or delete another author's message.
 function applyDirectRow(history, peer, row) {
-    const messages = history.messages;
-    history.after = row.id;
-    const a = row.action;
-    if (!a || a.kind === 'reply') {
-      messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,
-        channel_id:directChannel(peer),timestamp_ms:row.timestamp,reactions:[],
-        reply_to:a ? 'dm-'+a.target : null,also_in_channel:!!a?.also,
-        attachment:row.name ? {name:row.name,url:directUrl(peer)+'&attachment='+row.id} : null});
-      return;
-    }
-    const m = messages.get(a.target);
-    if (!m) return;
-    if (a.kind === 'react') {
-      const users = new Set(m.reactions.find(([emoji])=>emoji===a.emoji)?.[1] || []);
-      if (a.added) users.add(row.sender); else users.delete(row.sender);
-      m.reactions = m.reactions.filter(([emoji])=>emoji!==a.emoji);
-      if (users.size) m.reactions.push([a.emoji,[...users]]);
-    } else if (a.kind === 'pin') m.pinned = a.pinned;
-    else if (row.sender === m.author_id) {
-      if (a.kind === 'edit') { m.body_md = row.text; m.edited = true; }
-      if (a.kind === 'delete') messages.delete(a.target);
-    }
+  const messages = history.messages;
+  history.after = row.id;
+  const a = row.action;
+  if (!a || a.kind === 'reply') {
+    messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,
+      channel_id:directChannel(peer),timestamp_ms:row.timestamp,reactions:[],
+      reply_to:a ? 'dm-'+a.target : null,also_in_channel:!!a?.also,
+      attachment:row.name ? {name:row.name,url:directUrl(peer)+'&attachment='+row.id} : null});
+    return;
+  }
+  const m = messages.get(a.target);
+  if (!m) return;
+  if (a.kind === 'react') {
+    const users = new Set(m.reactions.find(([emoji])=>emoji===a.emoji)?.[1] || []);
+    if (a.added) users.add(row.sender); else users.delete(row.sender);
+    m.reactions = m.reactions.filter(([emoji])=>emoji!==a.emoji);
+    if (users.size) m.reactions.push([a.emoji,[...users]]);
+  } else if (a.kind === 'pin') m.pinned = a.pinned;
+  else if (row.sender === m.author_id) {
+    if (a.kind === 'edit') { m.body_md = row.text; m.edited = true; }
+    if (a.kind === 'delete') messages.delete(a.target);
+  }
 }
 
 // A page and a live delivery can overlap. Only a page or a matching
@@ -5488,18 +5488,18 @@ async function refreshDirectView(peer) {
   const focused = active && el.contains(active) && active.tagName.match(/^(INPUT|TEXTAREA)$/);
   const cursor = focused && [active.id, active.value, active.selectionStart, active.selectionEnd];
   const list = document.getElementById('chatMsgList');
-  const keepScroll = list && list.scrollHeight-list.scrollTop-list.clientHeight > 60;
+  const savedScroll = list && list.scrollHeight-list.scrollTop-list.clientHeight > 60 ? list.scrollTop : null;
   await renderChat(el,true);
   if (state.dm !== peer || state.tab !== 'chat') return;
-  if (cursor) {
+  if (cursor && cursor[0]) {
     const input = document.getElementById(cursor[0]);
-    if (input) {
+    if (input && input.type !== 'file') {
       input.value = cursor[1];
       input.focus({preventScroll:true});
       input.setSelectionRange(cursor[2],cursor[3]);
     }
   }
-  if (keepScroll) document.getElementById('chatMsgList').scrollTop = list.scrollTop;
+  if (savedScroll !== null) document.getElementById('chatMsgList').scrollTop = savedScroll;
   hydrateProfiles(el,true);
 }
 
@@ -5535,7 +5535,7 @@ async function acceptDirect(peer, {previous,row}) {
       }
     }
     readDirectThrough(peer,h.after);
-    if (document.hidden) refreshDirectList(true);
+    if (document.hidden || state.chatQuery) refreshDirectList(true);
     return;
   }
   await refreshDirectView(peer);
