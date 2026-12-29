@@ -17,8 +17,9 @@ const assert = require('node:assert/strict');
     });
     await page.addInitScript(() => {
       window.WebSocket = class {
-        constructor() {
-          window.sock = this;
+        constructor(url) {
+          if (url.endsWith('/_accounts/ws')) window.accountSocket = this;
+          else window.sock = this;
           setTimeout(() => this.onopen?.(), 10);
         }
       };
@@ -37,10 +38,28 @@ const assert = require('node:assert/strict');
     let camera = false,
       mode = false;
     const requests = [];
+    const second = '/a/'+'b'.repeat(32);
+    const scoped = [];
+    let multiple = false;
     await page.route('**/*', async r => {
       const req = r.request(),
         u = new URL(req.url()),
-        p = u.pathname;
+        other = u.pathname.startsWith(second+'/'),
+        p = other ? u.pathname.slice(second.length) : u.pathname;
+      if (multiple && p.startsWith('/api/')) scoped.push(u.pathname);
+      if (multiple && p === '/_accounts') {
+        if (req.method()==='POST') return r.fulfill({json:{base:second}});
+        return r.fulfill({json:['',second].map(base=>({
+          base, unlocked:true, user:base?'u1work':'u1me', name:base?'Work':'Home',
+          server:base?'https://work.example':'https://home.example',
+          teams:[{team_id:'t1team',name:base?'Work team':'Home team'}],recent:[]
+        }))});
+      }
+      if (multiple && p === '/api/calendar/merged')
+        return r.fulfill({json:[{space_id:'t1team',event_id:'e1',title:other?'Work event':'Home event',
+          start_ms:Date.now()+60000,end_ms:Date.now()+120000}]});
+      if (multiple && p.endsWith('/messages/search'))
+        return r.fulfill({json:[{body_md:other?'Work result':'Home result',channel_id:'general'}]});
       if (p.startsWith('/api/')) requests.push(req.method() + ' ' + p);
       if (p === '/') return r.fulfill({
         path: 'web/' + (mode ? 'onboarding' : 'index') + '.html'
@@ -51,7 +70,7 @@ const assert = require('node:assert/strict');
       let json = [];
       if (p.endsWith('/channel_notifications')) json = req.postDataJSON().mode;
       if (p === '/api/me') json = {
-        user_id: 'u1me',
+        user_id: other?'u1work':'u1me',
         display_name: 'Me',
         server_role: 'owner'
       };
@@ -303,6 +322,35 @@ const assert = require('node:assert/strict');
     assert.equal(await page.inputValue('#sheetFormulaBar'),"=SUM('Quarter One'!A1:A2)");
     await page.evaluate(() => clearDocDirty());
     console.log('Sheet file menu and rename passed');
+    multiple = true;
+    await page.goto('http://localhost:8050/');
+    await page.waitForSelector('#allAccounts:visible');
+    await page.evaluate(base=>accountSocket.onmessage({data:JSON.stringify({
+      base,id:'alert1',kind:'chat_message',time:Date.now(),space:'t1team',route:'/#/t1team/chat/general'
+    })}),second);
+    await page.waitForSelector('#otherUnread:has-text("(1)")');
+    await page.click('#allAccounts');
+    await page.waitForSelector('#accountPanel:has-text("Work team")');
+    await page.click('#accountViews button:has-text("Agenda")');
+    await page.waitForSelector('#accountPanel:has-text("Work event")');
+    await page.waitForSelector('#accountPanel:has-text("Home event")');
+    await page.click('#accountViews button:has-text("Search")');
+    await page.fill('#accountPanel input','result');
+    await page.press('#accountPanel input','Enter');
+    await page.waitForSelector('#accountPanel:has-text("Home result")');
+    await page.waitForSelector('#accountPanel:has-text("Work result")');
+    await page.click('#closeAccounts');
+    scoped.length = 0;
+    await page.selectOption('#spaceSelect',second+':t1team');
+    await page.waitForURL('**'+second+'/#/t1team/chat/general');
+    await page.waitForSelector('#accountName:has-text("work.example")');
+    await page.waitForSelector('#chatIn');
+    assert(scoped.includes(second+'/api/me'));
+    assert(scoped.every(p=>p.startsWith(second+'/api/')),JSON.stringify(scoped));
+    assert((await page.evaluate(()=>gitCloneUrlFor('repo'))).includes(second+'/git/t1team/'));
+    assert.equal(await page.evaluate(()=>state.me.user_id),'u1work');
+    console.log('Account navigation, background alert, unified search, agenda and scoped requests passed');
+    multiple = false;
     mode = true;
     await page.goto('http://localhost:8050/');
     await page.click('[data-mode=pair]');
