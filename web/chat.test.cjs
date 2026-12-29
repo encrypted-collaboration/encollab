@@ -230,6 +230,28 @@ const assert = require('node:assert/strict');
     await delta({type:'files',path:'notes.md',rows:[]});
     assert.equal(await page.locator('.file-row').count(),0);
     assert.deepEqual(requests,[]);
+    const file = {path:'notes.md',version_id:'v1',total_size:5,is_live_doc:true,mime_type:'text/markdown'};
+    const origin = await page.evaluate(async file => {
+      state.activeFile = file;
+      document.getElementById('content').innerHTML = '<textarea id="liveMdEditor">saved</textarea>';
+      const input = document.getElementById('liveMdEditor');
+      input.focus();
+      await writeLiveDoc(state.space,file.path,input.value);
+      input.value = 'new draft';
+      markDocDirty();
+      return editorOrigin;
+    },file);
+    const change = {type:'files',path:file.path,rows:[{...file,version_id:'v2'}],content:'saved'};
+    await delta({...change,editor_origin:origin});
+    await page.waitForFunction(() => state.activeFile.version_id === 'v2');
+    assert.equal(await page.locator('#newVersion').count(),0);
+    assert.equal(await page.inputValue('#liveMdEditor'),'new draft');
+    assert(await page.evaluate(() => state.docDirty && document.activeElement.id === 'liveMdEditor'));
+    await delta({...change,editor_origin:'another-tab',content:'remote'});
+    await page.waitForSelector('#newVersion:has-text("File changed")');
+    assert.equal(await page.inputValue('#liveMdEditor'),'new draft');
+    await page.evaluate(() => { clearDocDirty(); state.activeFile = null; });
+    console.log('Local save preserves draft and focus, another editor prompts reload');
     await tab('issues');
     await delta({type:'issue',id:'i',row:{title:'Live task',issue_id:'i',issue_key:'ENG-5',tags:[],
       status:'Backlog',priority:'medium',reporter_id:'u1me'}});

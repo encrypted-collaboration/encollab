@@ -1773,6 +1773,17 @@ async function applySpaceChange(space, d) {
     if (!state.activeFile) return renderFiles(el,v.files);
     if (state.activeFile.path !== d.path) return;
     const file = v.files.find(f => f.path === d.path);
+    if (file && d.editor_origin === editorOrigin) {
+      // Save acknowledgements can race the HTTP response and subsequent edits.
+      // Refresh metadata without replacing the editor or clearing dirty state.
+      state.activeFile = file;
+      const pending = state.docSavePending;
+      if (pending?.kind === 'text' && pending.space === space && pending.path === d.path)
+        pending.versionId = file.version_id;
+      const size = document.getElementById('activeFileSize');
+      if (size) size.textContent = file.total_size + ' B';
+      return;
+    }
     if (!file || typeof d.content !== 'string' || state.docDirty || el.contains(document.activeElement)) {
       if (!file || file.version_id !== state.activeFile.version_id || typeof d.content === 'string')
         showNewVersion(el,file ? 'File changed · Reload' : 'File deleted · Back to files');
@@ -3859,12 +3870,16 @@ function importCsvIntoSheet(inputEl) {
 
 let editRevision = 0;
 let liveSave = null;
+// Per page, so another tab using the same client still sees external edits.
+const editorOrigin = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte => byte.toString(16).padStart(2,'0')).join('');
 
 function writeLiveDoc(space, path, content) {
   const revision = editRevision;
   const write = (liveSave || Promise.resolve()).catch(() => {}).then(() =>
     api(`/api/spaces/${encodeURIComponent(space)}/live_doc/save`, {
-      method: 'POST', body: JSON.stringify({ path, content })
+      method: 'POST', headers: {'Content-Type':'application/json','X-Encollab-Editor':editorOrigin},
+      body: JSON.stringify({ path, content })
     }));
   liveSave = write;
   return write.then(() => {
@@ -4393,7 +4408,10 @@ async function uploadBytesToPathInSpace(spaceId, path, mimeType, body, parentVer
     'Content-Type': mimeType || 'application/octet-stream',
     'X-Encollab-Path': encodeURIComponent(path),
   };
-  if (parentVer) headers['X-Encollab-Parent-Version'] = parentVer;
+  if (parentVer) {
+    headers['X-Encollab-Parent-Version'] = parentVer;
+    headers['X-Encollab-Editor'] = editorOrigin;
+  }
   const res = await fetch(`/api/spaces/${encodeURIComponent(spaceId)}/files`, {
     method: 'PUT',
     credentials: 'same-origin',
@@ -4429,7 +4447,8 @@ async function uploadImageIntoMd(inputEl) {
 async function savePlainTextFile(path, parentVer, mimeType) {
   const text = document.getElementById('plainTextEd').value;
   try {
-    await uploadBytesToPath(path, mimeType || 'text/plain', new TextEncoder().encode(text), parentVer);
+    const version = state.activeFile?.path === path ? state.activeFile.version_id : parentVer;
+    await uploadBytesToPath(path, mimeType || 'text/plain', new TextEncoder().encode(text), version);
     clearDocDirty();
     state.textFileEditing = false;
     render();
