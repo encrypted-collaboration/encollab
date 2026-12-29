@@ -751,6 +751,84 @@ async fn account_action(State(hub): State<Accounts>, headers: HeaderMap, Json(bo
     }
 }
 
+// Fan out inside the local daemon. A query must not start a team refresh or
+// trigger a server sync for every account and workspace.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "view")]
+enum AccountQuery {
+    Search { text: String },
+    Agenda,
+}
+
+fn account_rows(engine: &ClientEngine, query: &AccountQuery) -> anyhow::Result<Value> {
+    let mut spaces = vec![SpaceId::Personal(engine.user_id())];
+    spaces.extend(engine.cached_my_teams()?.into_iter().map(|t| SpaceId::Team(t.team_id)));
+    let AccountQuery::Search { text } = query else {
+        let ids: Vec<String> = spaces.iter().map(|s| s.as_str_id()).collect();
+        let mut events = engine.db.list_merged_calendar_events(&[])?;
+        events.retain(|event| ids.contains(&event.space_id));
+        return Ok(json!(events));
+    };
+    let needle = text.trim().to_lowercase();
+    // Treat the user's words as a literal FTS phrase, including punctuation.
+    let phrase = format!("\"{}\"", needle.replace('"', "\"\""));
+    let mut rows = Vec::new();
+    for space in spaces {
+        let id = space.as_str_id();
+        let mut add = |kind: &str, key: &str, title: String| {
+            if rows.len() < 200 && (kind == "chat" || title.to_lowercase().contains(&needle)) {
+                rows.push(json!({"space":id, "kind":kind, "key":key, "title":title}));
+            }
+        };
+        for issue in engine.db.list_issues(&space)? {
+            add("issue", &issue.issue_key, format!("{} · {}", issue.issue_key, issue.title));
+        }
+        for pr in engine.db.list_pull_requests(&space, None)? {
+            add("pr", &pr.pr_key, format!("{} · {}", pr.pr_key, pr.title));
+        }
+        for file in engine.db.list_files(&space)? {
+            add("folder", &file.path, file.path.clone());
+        }
+        for msg in engine.db.search_messages(&space, &phrase, 50)? {
+            add("chat", &msg.channel_id, format!("#{} · {}", msg.channel_id,
+                msg.body_md.chars().take(160).collect::<String>()));
+        }
+        if rows.len() >= 200 { break; }
+    }
+    Ok(Value::Array(rows))
+}
+
+async fn account_query(State(hub): State<Accounts>, headers: HeaderMap, Json(query): Json<AccountQuery>) -> Response {
+    if !hub.authorized(&headers) || !headers.contains_key("x-encollab-accounts") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let AccountQuery::Search { text } = &query {
+        if text.trim().is_empty() || text.len() > 1024 { return StatusCode::BAD_REQUEST.into_response(); }
+    }
+    let engines: Vec<_> = hub.entries.read().unwrap().values().filter_map(|(st, _)| {
+        if st.pending_paper.read().unwrap().is_some() { return None; }
+        st.inner.read().unwrap().as_ref().map(|(e, _, _)| e.clone())
+    }).collect();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut out = BTreeMap::new();
+        for engine in &engines {
+            if let Some(feed) = &engine.account_feed {
+                out.insert(feed.base.clone(), account_rows(engine, &query).unwrap_or(Value::Null));
+            }
+        }
+        for engine in &engines {
+            if let Some(feed) = &engine.account_feed {
+                if !feed.current() { out.remove(&feed.base); }
+            }
+        }
+        out
+    }).await;
+    match result {
+        Ok(rows) => ([(header::CACHE_CONTROL, "no-store")], Json(rows)).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 async fn account_socket(State(hub): State<Accounts>, headers: HeaderMap,
     ws: axum::extract::ws::WebSocketUpgrade) -> Response {
     use axum::extract::ws::Message;
@@ -839,6 +917,7 @@ async fn managed_router(
     }
     Ok(Router::new()
         .route("/_accounts", get(account_list).post(account_action))
+        .route("/_accounts/query", post(account_query))
         .route("/_accounts/ws", get(account_socket))
         .fallback(dispatch_account)
         .with_state(hub))
@@ -847,53 +926,53 @@ async fn managed_router(
 impl Accounts {
     async fn load(&self, base: String, data_dir: PathBuf, default_server_url: Option<String>,
         ca_cert_pem: Option<String>, initial_passphrase: Option<String>) -> anyhow::Result<()> {
-    let url = format!("{}{base}", ui_url(self.addr));
-    let state = ManagedState {
-        base: base.clone(), url: url.clone(), events: self.events.clone(), setup: Default::default(),
-        data_dir: data_dir.clone(),
-        default_server_url,
-        ca_cert_pem,
-        assets: self.assets.clone(),
-        inner: Arc::new(RwLock::new(None)),
-        session: Arc::new(AtomicU64::new(0)),
-        pending_paper: Arc::new(RwLock::new(None)),
-    };
-    if let Some(pass) = initial_passphrase {
-        if data_dir.join("keystore.enc").exists() {
-            let engine = ClientEngine::open_existing(&data_dir, &pass, url.clone())?;
-            state.activate(engine).await;
-        }
-    } else if data_dir.join("keystore.enc").exists() && data_dir.join("autounlock.key").exists() {
-        match ClientEngine::open_autounlock(&data_dir, url.clone()) {
-            Ok(engine) => {
-                tracing::info!("Auto-unlocked keystore from trusted endpoint keyfile");
+        let url = format!("{}{base}", ui_url(self.addr));
+        let state = ManagedState {
+            base: base.clone(), url: url.clone(), events: self.events.clone(), setup: Default::default(),
+            data_dir: data_dir.clone(),
+            default_server_url,
+            ca_cert_pem,
+            assets: self.assets.clone(),
+            inner: Arc::new(RwLock::new(None)),
+            session: Arc::new(AtomicU64::new(0)),
+            pending_paper: Arc::new(RwLock::new(None)),
+        };
+        if let Some(pass) = initial_passphrase {
+            if data_dir.join("keystore.enc").exists() {
+                let engine = ClientEngine::open_existing(&data_dir, &pass, url.clone())?;
                 state.activate(engine).await;
             }
-            Err(e) => {
-                tracing::warn!("Failed auto-unlock (falling back to passphrase prompt): {e}");
+        } else if data_dir.join("keystore.enc").exists() && data_dir.join("autounlock.key").exists() {
+            match ClientEngine::open_autounlock(&data_dir, url.clone()) {
+                Ok(engine) => {
+                    tracing::info!("Auto-unlocked keystore from trusted endpoint keyfile");
+                    state.activate(engine).await;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed auto-unlock (falling back to passphrase prompt): {e}");
+                }
             }
         }
-    }
 
-    let app = Router::new()
-        .route("/setup/status", get(setup_status))
-        .route("/setup/unlock", post(setup_unlock))
-        .route("/setup/lock", post(setup_lock))
-        .route("/setup/register", post(setup_register))
-        .route("/setup/recover", post(setup_recover))
-        .route("/setup/pair/scan", post(scan_pair_qr))
-        .route("/setup/pair/qr", post(join_qr))
-        .route("/setup/pair/request", post(setup_pair_request))
-        .route("/setup/pair/complete", post(setup_pair_complete))
-        .route("/setup/paper-key-ack", post(setup_paper_key_ack))
-        .route("/favicon.svg", get(serve_favicon))
-        .route("/assets/onboarding.css", get(serve_onboarding_css))
-        .route("/assets/onboarding.js", get(serve_onboarding_js))
-        .fallback(dispatch_to_unlocked_or_onboarding)
-        .layer(middleware::from_fn(csp_middleware))
-        .with_state(state.clone());
-    self.entries.write().unwrap().insert(base, (state, app));
-    Ok(())
+        let app = Router::new()
+            .route("/setup/status", get(setup_status))
+            .route("/setup/unlock", post(setup_unlock))
+            .route("/setup/lock", post(setup_lock))
+            .route("/setup/register", post(setup_register))
+            .route("/setup/recover", post(setup_recover))
+            .route("/setup/pair/scan", post(scan_pair_qr))
+            .route("/setup/pair/qr", post(join_qr))
+            .route("/setup/pair/request", post(setup_pair_request))
+            .route("/setup/pair/complete", post(setup_pair_complete))
+            .route("/setup/paper-key-ack", post(setup_paper_key_ack))
+            .route("/favicon.svg", get(serve_favicon))
+            .route("/assets/onboarding.css", get(serve_onboarding_css))
+            .route("/assets/onboarding.js", get(serve_onboarding_js))
+            .fallback(dispatch_to_unlocked_or_onboarding)
+            .layer(middleware::from_fn(csp_middleware))
+            .with_state(state.clone());
+        self.entries.write().unwrap().insert(base, (state, app));
+        Ok(())
     }
 }
 
@@ -1184,12 +1263,18 @@ async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Resul
     let rows = value(call(&app,"/_accounts",&session,None).await).await;
     assert_eq!(rows.as_array().unwrap().len(),2);
     assert_ne!(rows[0]["server"],rows[1]["server"]);
+    for body in [json!({"view":"search","text":"notes"}), json!({"view":"agenda"})] {
+        let results = value(call(&app,"/_accounts/query",&session,Some(body)).await).await;
+        assert!(results[""].is_array() && results[other].is_array(), "{results}");
+    }
     assert_eq!(call(&app,"/api/me",&tokens[1],None).await.status(),StatusCode::UNAUTHORIZED);
     assert_eq!(call(&app,&format!("{other}/api/me"),&tokens[0],None).await.status(),StatusCode::UNAUTHORIZED);
     call(&app,"/setup/lock",&tokens[0],Some(json!({}))).await;
     let remaining = value(call(&app,&format!("{other}/api/me"),&tokens[1],None).await).await;
     assert_eq!(remaining["display_name"],"Bob");
     let rows = value(call(&app,"/_accounts",&session,None).await).await;
+    let results = value(call(&app,"/_accounts/query",&session,Some(json!({"view":"agenda"}))).await).await;
+    assert!(results.get("").is_none() && results[other].is_array());
     assert_eq!(rows[0]["unlocked"],false);
     assert_eq!(rows[1]["unlocked"],true);
     assert!(call(&app,"/_accounts",&session,Some(json!({"action":"remove","base":other}))).await.status().is_success());
