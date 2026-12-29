@@ -982,12 +982,22 @@ function openConfirmModal(title, message, confirmLabel, onConfirm) {
     </div>`);
 }
 
+let localConnectedOnce = false;
+let loadingView = null;
+let currentView = {};
+let updatingView = Promise.resolve();
+
 function connectLocalWs() {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${window.location.host}/api/ws`);
   state.ws = ws;
   const badge = document.getElementById('wsStatus');
   ws.onopen = () => {
+    if (localConnectedOnce) {
+      refreshAllRefs();
+      if (!state.docDirty && !state.editingMsgId) render();
+    }
+    localConnectedOnce = true;
     profileCache.clear();
     hydrateProfiles(document);
     syncDirectHeads().catch(()=>{});
@@ -1000,6 +1010,16 @@ function connectLocalWs() {
   ws.onmessage = async (ev) => {
     try {
       const msg = JSON.parse(ev.data);
+      if (msg.kind === 'space_change' || msg.kind === 'chat_message') {
+        const data = JSON.parse(msg.payload);
+        if (msg.kind === 'space_change' || data.type === 'message') {
+          if (msg.kind === 'chat_message') handleIncomingChatNotification(msg.space_id, data);
+          const change = [msg.space_id, data];
+          if (loadingView) loadingView.push(change);
+          else await enqueueChange(change);
+          return;
+        }
+      }
       if (msg.kind === 'webrtc_signal' && msg.payload) {
         await handleInboundWebRtcSignal(msg.space_id, JSON.parse(msg.payload));
         return;
@@ -1085,6 +1105,7 @@ function connectLocalWs() {
       } else if (msg.kind === 'event' && state.teams.some(t => !t.name && t.team_id === msg.space_id)) {
         await refreshSpaces();
       }
+      if (['event','membership_changed','team_revoked'].includes(msg.kind)) refreshAllRefs();
       const activeEl = document.activeElement;
       const activeId = activeEl?.id || '';
       const activeTag = activeEl?.tagName;
@@ -1672,8 +1693,149 @@ async function switchTab(t) {
   render();
 }
 
+// Render only the affected view from its last local snapshot plus committed
+// rows. Serialize deliveries, including those received during initial loading.
+function enqueueChange(change) {
+  updatingView = updatingView.then(() => {
+    if (loadingView) loadingView.push(change);
+    else return applySpaceChange(...change);
+  }).catch(e => console.warn('Could not apply space update', e));
+  return updatingView;
+}
+
+function replaceRow(rows, field, id, row) {
+  const at = rows.findIndex(x => x[field] === id);
+  if (at >= 0) rows.splice(at, 1, ...(row ? [row] : []));
+  else if (row) rows.push(row);
+}
+
+function showNewVersion(el, label) {
+  let btn = el.querySelector('#newVersion');
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.id = 'newVersion';
+    btn.className = 'sm primary';
+    btn.onclick = async () => { if (await flushPendingDocSave()) render(); };
+    el.prepend(btn);
+  }
+  btn.textContent = label;
+}
+
+async function applySpaceChange(space, d) {
+  const el = document.getElementById('content');
+  const v = currentView;
+  const r = d.row;
+  if (d.type === 'workspace' && r) {
+    const team = state.teams.find(t => t.team_id === space);
+    if (team) team.name = r.name;
+    if (space === state.space) {
+      v.workspace = r;
+      document.getElementById('headerTitle').textContent = state.tab.toUpperCase()+' — '+spaceLabel(space);
+      if (state.tab === 'issues' && v.issues) await renderIssues(el,v.issues);
+    }
+    return;
+  }
+  if (d.type === 'pr' || d.type === 'issue') {
+    const key = r?.issue_key || r?.pr_key || d.key;
+    state.allRefs = state.allRefs.filter(x => x.space_id !== space || x.kind !== d.type || x.key !== key);
+    if (r) state.allRefs.push({space_id:space,kind:d.type,key,id:r.issue_id || r.pr_id,
+      title:r.title,status:r.status || r.state,repo_name:r.repo_name});
+  }
+  if (d.type === 'calendar' && state.tab === 'calendar' && v.calendar) {
+    const rows = v.calendar.filter(e => e.space_id !== space || e.event_id !== d.id);
+    if (r) rows.push(r);
+    return renderCalendar(el,rows.sort((a,b) => a.start_ms-b.start_ms));
+  }
+  if (space !== state.space) return;
+  if (state.tab === 'chat' && v.messages && !state.dm) {
+    if (d.type === 'channels') visibleDirectChannels = d.rows;
+    else if (d.type === 'message' && d.channel_id === state.channel) {
+      if (state.chatQuery) return showNewVersion(el,'Messages changed · Refresh search');
+      replaceRow(v.messages,'message_id',d.message_id,r);
+      v.messages.sort((a,b) => a.timestamp_ms-b.timestamp_ms);
+    } else return;
+    if (!state.editingMsgId && !state.call.active) await refreshChatView(state.dm);
+    return;
+  }
+  if (d.type === 'files' && state.tab === 'files' && v.files) {
+    replaceRow(v.files,'path',d.path,null);
+    for (const row of d.rows) replaceRow(v.files,'path',row.path,row);
+    v.files.sort((a,b) => a.path.localeCompare(b.path));
+    if (!state.activeFile) return renderFiles(el,v.files);
+    if (state.activeFile.path !== d.path) return;
+    const file = v.files.find(f => f.path === d.path);
+    if (!file || typeof d.content !== 'string' || state.docDirty || el.contains(document.activeElement)) {
+      if (!file || file.version_id !== state.activeFile.version_id || typeof d.content === 'string')
+        showNewVersion(el,file ? 'File changed · Reload' : 'File deleted · Back to files');
+      if (!file) document.getElementById('newVersion').onclick = backToFiles;
+      return;
+    }
+    if (['rdoc','md','deck','sheet'].includes(docKind(d.path))) {
+      await renderFiles(el,v.files,{content:d.content});
+    }
+    return;
+  }
+  if (state.tab === 'issues') {
+    if (v.issues && d.type === 'issue') {
+      const f = state.issueFilter;
+      if (f.q || (state.issueView === 'search' && (f.tag || f.status || f.priority || f.assignee_id || f.from || f.to)))
+        return showNewVersion(el,'Issues changed · Refresh search');
+      replaceRow(v.issues,'issue_id',d.id,r);
+      return renderIssues(el,v.issues);
+    }
+    const detail = v.issue;
+    if (!detail) return;
+    const id = detail.issue.issue_id;
+    if (d.type === 'issue' && d.id === id) {
+      if (!r) return showNewVersion(el,'Issue deleted · Reload');
+      Object.assign(detail,{issue:r,comments:d.comments,activity:d.activity});
+    } else if (d.type === 'links' && d.id === id) detail.links = d.rows;
+    else if (d.type === 'unlink') detail.links = detail.links.filter(l => l.link_id !== d.id);
+    else if (d.type === 'git_links') {
+      const link = d.links.find(([k]) => k.toUpperCase() === detail.issue.issue_key.toUpperCase());
+      if (!link) return;
+      detail.git_links = link[1];
+    } else return;
+    if (state.issueEditingTitle || state.issueEditingDesc || el.querySelector('#idComment')?.value ||
+        el.contains(document.activeElement)) return showNewVersion(el,'Issue changed · Reload');
+    return renderIssuePage(el,id,window._activeKanbanCols,detail);
+  }
+  if (state.tab !== 'git') return;
+  if (d.type === 'repo' && r && v.repos && !state.activeRepo) {
+    replaceRow(v.repos,'repo_name',r.repo_name,r);
+    return renderGit(el,v);
+  }
+  if (!state.activeRepo || !v.prs) return;
+  if (d.type === 'pr' && r?.repo_name === state.activeRepo) {
+    replaceRow(v.prs,'pr_id',r.pr_id,r);
+    const tab = document.getElementById('prTab');
+    if (tab) tab.textContent = 'Pull Requests ('+v.prs.filter(x => x.state === 'open').length+')';
+    if (state.activeRepoView !== 'prs') return;
+    if (state.activePrId) {
+      if (v.pr?.pr.pr_id !== r.pr_id) return;
+      Object.assign(v.pr,{pr:r,reviews:d.reviews});
+      if (el.querySelector('#prRevBody')?.value) return showNewVersion(el,'Review changed · Reload');
+    }
+    return renderGit(el,v);
+  }
+  if (d.type === 'git_ref' && d.repo === state.activeRepo && d.ref_name.startsWith('refs/heads/')) {
+    const name = d.ref_name.slice(11);
+    const branches = window._activeRepoBranches;
+    const old = branches.find(b => b.name === name);
+    if (old?.oid === d.oid) return;
+    replaceRow(branches,'name',name,{name,ref_name:d.ref_name,oid:d.oid,is_head:!!old?.is_head,last_subject:'',last_date:''});
+    if (state.activeRepoView === 'branches') return renderGit(el,v);
+    // Keep the rendered tree/downloads pinned to the displayed commit. Loading
+    // the new tree may require downloading packs and is a user action.
+    showNewVersion(el,name+' updated to '+d.oid.slice(0,10)+' · Load changes');
+  }
+}
+
+let viewVersion = 0;
 async function render() {
-  if (state.tab !== 'git' || !state.activeRepo || state.activeRepoView !== 'tree') refreshAllRefs();
+  const pending = loadingView = loadingView || [];
+  const version = ++viewVersion;
+  currentView = {};
   syncHashFromState();
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const el = document.getElementById('content');
@@ -1689,6 +1851,11 @@ async function render() {
     else if (state.tab === 'admin') await renderAdmin(el);
   } catch (e) {
     el.innerHTML = `<div class="alert-banner">${esc(e.message)}</div>`;
+  } finally {
+    if (viewVersion === version) {
+      loadingView = null;
+      for (const change of pending) enqueueChange(change);
+    }
   }
 }
 
@@ -1802,14 +1969,16 @@ async function renderChat(el, fromMemory = false) {
   window._curChan = curChan;
   if (!peer) markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
   const q = state.chatQuery.trim();
-  if (peer) visibleDirectChannels = channels;
-  const msgs = peer ? (fromMemory ? [...directHistory.get(peer).messages.values()] : await loadDirect(peer)).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : q
+  visibleDirectChannels = channels;
+  const msgs = peer ? (fromMemory ? [...directHistory.get(peer).messages.values()] : await loadDirect(peer)).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : fromMemory ? currentView.messages : q
     ? await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/search?q=${encodeURIComponent(q)}`)
     : await api(`/api/spaces/${encodeURIComponent(state.space)}/messages?channel=${encodeURIComponent(state.channel)}`);
   const isTeam = !peer && state.space.startsWith('t1');
-  const eph = isTeam ? await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral?room=${encodeURIComponent(state.channel)}`) : [];
+  const eph = fromMemory ? currentView.eph : isTeam ? await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral?room=${encodeURIComponent(state.channel)}`) : [];
 
   if (version !== chatVersion || state.tab !== 'chat' || peer !== state.dm) return;
+  currentView.messages = msgs;
+  currentView.eph = eph;
   if (peer) readDirectThrough(peer,directHistory.get(peer).after);
   window._chatMsgsMap = new Map(msgs.map(m => [m.message_id, m]));
   const threadRepliesMap = new Map();
@@ -2504,11 +2673,12 @@ function buildIssueSearchQueryString() {
   return qs ? `?${qs}` : '';
 }
 
-async function renderIssues(el) {
-  const [members, wsMeta] = await Promise.all([
+async function renderIssues(el, snapshot) {
+  const [members, wsMeta] = snapshot ? [state.spaceMembers, currentView.workspace] : await Promise.all([
     api(`/api/spaces/${encodeURIComponent(state.space)}/members`).catch(() => []),
     api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`).catch(() => null),
   ]);
+  currentView.workspace = wsMeta;
   state.spaceMembers = members;
   const cols = (wsMeta?.kanban_columns?.length ? wsMeta.kanban_columns : ['Backlog', 'In Progress', 'Review', 'Done']);
   window._activeKanbanCols = cols;
@@ -2521,7 +2691,7 @@ async function renderIssues(el) {
   const qs = state.issueView === 'search'
     ? buildIssueSearchQueryString()
     : (state.issueFilter.q?.trim() ? `?q=${encodeURIComponent(state.issueFilter.q.trim())}` : '');
-  const issues = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues${qs}`);
+  const issues = currentView.issues = snapshot ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/issues${qs}`);
 
   const headerBar = `
     <div class="card row-wrap u-row-between">
@@ -2854,10 +3024,10 @@ function navigateToIssueLink(kind, targetId, metaJson) {
   }
 }
 
-async function renderIssuePage(el, issueId, cols) {
+async function renderIssuePage(el, issueId, cols, snapshot) {
   let d;
   try {
-    d = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}`);
+    d = currentView.issue = snapshot ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/issues/${encodeURIComponent(issueId)}`);
   } catch (e) {
     state.activeIssueId = null;
     state.activeIssueKey = null;
@@ -3302,9 +3472,9 @@ function expandRecurringEvents(events, rangeStartMs, rangeEndMs) {
   return expanded;
 }
 
-async function renderCalendar(el) {
+async function renderCalendar(el, snapshot) {
   const allSpaces = [state.me.user_id, ...state.teams.map(t => t.team_id)];
-  const evs = await api('/api/calendar/merged');
+  const evs = currentView.calendar = snapshot ?? await api('/api/calendar/merged');
   const baseVisible = evs.filter(e => !state.disabledCalendars.has(e.space_id));
   window._calEventsMap = new Map(baseVisible.map(e => [e.space_id + ':' + e.event_id, e]));
 
@@ -3770,8 +3940,8 @@ async function toggleMdViewMode(nextMode) {
   render();
 }
 
-async function renderFiles(el) {
-  const files = await api(`/api/spaces/${encodeURIComponent(state.space)}/files`);
+async function renderFiles(el, snapshot, pushedDoc) {
+  const files = currentView.files = snapshot ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/files`);
 
   // FOCUSED SINGLE-FILE MODE: render ONLY the selected file
   if (state.activeFile) {
@@ -3803,7 +3973,7 @@ async function renderFiles(el) {
     let bodyHtml = '';
     state.docSavePending = null;
     if (kind === 'md') {
-      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       if (state.mdViewMode === 'edit') {
         state.docSavePending = { space: state.space, path: f.path, kind: 'md' };
         bodyHtml = `
@@ -3834,7 +4004,7 @@ async function renderFiles(el) {
           </div>`;
       }
     } else if (kind === 'rdoc') {
-      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       state.docSavePending = { space: state.space, path: f.path, kind: 'rdoc' };
       bodyHtml = `
         <div class="card">
@@ -3854,11 +4024,11 @@ async function renderFiles(el) {
           <div id="richEd" class="rich-editor" contenteditable="true" data-ui-input="[&quot;markDocDirty&quot;]">${sanitizeRichHtml(docData.content)}</div>
         </div>`;
     } else if (kind === 'sheet') {
-      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       state.docSavePending = { space: state.space, path: f.path, kind: 'sheet' };
       bodyHtml = renderSheetEditorHtml(f.path, docData.content);
     } else if (kind === 'deck') {
-      const docData = await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
+      const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       state.docSavePending = { space: state.space, path: f.path, kind: 'deck' };
       let slides;
       try { slides = JSON.parse(docData.content); } catch (_) { slides = [{ title: 'Title Slide', body: '' }]; }
@@ -4378,7 +4548,7 @@ async function loadMoreGitCommits(repoName, branch) {
 }
 
 let gitRenderRequest = 0;
-async function renderGit(el) {
+async function renderGit(el, snapshot) {
   if (!state.space.startsWith('t1')) {
     el.innerHTML = `<div class="card">Git repositories belong to a team. Open <button class="sm" data-ui-click="[&quot;switchTab&quot;,&quot;contacts&quot;]">Contacts &amp; Teams</button> to create or join a team, then switch to that team.</div>`;
     return;
@@ -4393,11 +4563,13 @@ async function renderGit(el) {
     if (state.activeGitBranch) query.set('branch', state.activeGitBranch);
     if (state.activeBlobPath) query.set('blob', state.activeBlobPath);
     else if (state.activeRepoPath) query.set('folder', state.activeRepoPath);
-    const [page, prs] = await Promise.all([
+    const [page, prs] = snapshot ? [snapshot.page, snapshot.prs] : await Promise.all([
       api(`/api/spaces/${encodeURIComponent(state.space)}/git/${repoEnc}/${files ? 'browse?' + query : 'branches'}`),
       api(`/api/spaces/${encodeURIComponent(state.space)}/prs?repo=${repoEnc}`),
     ]);
     if (request !== gitRenderRequest || state.tab !== 'git') return;
+    currentView.page = page;
+    currentView.prs = prs;
     const branches = files ? page.branches : page;
     if (!state.activeGitBranch || (branches.length && !branches.some(b => b.name === state.activeGitBranch))) {
       state.activeGitBranch = (branches.find(b => b.is_head) || branches[0])?.name || 'HEAD';
@@ -4411,7 +4583,7 @@ async function renderGit(el) {
     let mainHtml = '';
     if (state.activeRepoView === 'prs') {
       if (state.activePrId) {
-        const detail = await api(`/api/spaces/${encodeURIComponent(state.space)}/prs/${encodeURIComponent(state.activePrId)}`);
+        const detail = currentView.pr = snapshot?.pr ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/prs/${encodeURIComponent(state.activePrId)}`);
         const pr = detail.pr;
         const revHtml = detail.reviews.map(r => {
           const pillCls = r.verdict === 'approved' ? 'ok' : (r.verdict === 'changes_requested' ? 'danger' : '');
@@ -4606,7 +4778,7 @@ async function renderGit(el) {
           <button class="sm ${state.activeRepoView === 'tree' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;tree&quot;]">Files</button>
           <button class="sm ${state.activeRepoView === 'commits' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;commits&quot;]">Commits</button>
           <button class="sm ${state.activeRepoView === 'branches' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;branches&quot;]">Branches (${branches.length})</button>
-          <button class="sm ${state.activeRepoView === 'prs' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;prs&quot;]">Pull Requests (${openPrCount})</button>
+          <button id="prTab" class="sm ${state.activeRepoView === 'prs' ? 'primary' : ''}" data-ui-click="[&quot;uiRepoView&quot;,&quot;prs&quot;]">Pull Requests (${openPrCount})</button>
         </div>
       </div>
       ${mainHtml}`;
@@ -4640,7 +4812,7 @@ async function renderGit(el) {
   }
 
   // REPOSITORY LIST VIEW
-  const repos = await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
+  const repos = currentView.repos = snapshot?.repos ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/git/repos`);
   if (request !== gitRenderRequest || state.tab !== 'git') return;
   el.innerHTML = `
     <div class="pii-banner">
@@ -5481,7 +5653,7 @@ async function loadDirect(peer) {
   return [...h.messages.values()];
 }
 
-async function refreshDirectView(peer) {
+async function refreshChatView(peer) {
   if (state.tab !== 'chat' || state.dm !== peer) return;
   const el = document.getElementById('content');
   const active = document.activeElement;
@@ -5522,7 +5694,7 @@ async function acceptDirect(peer, {previous,row}) {
   if (h.loading || previous !== h.after) {
     h.wanted = Math.max(h.wanted,row.id);
     await loadDirect(peer);
-    await refreshDirectView(peer);
+    await refreshChatView(peer);
     return;
   }
   applyDirectRow(h,peer,row);
@@ -5538,7 +5710,7 @@ async function acceptDirect(peer, {previous,row}) {
     if (document.hidden || state.chatQuery) refreshDirectList(true);
     return;
   }
-  await refreshDirectView(peer);
+  await refreshChatView(peer);
 }
 
 async function directAction(msgId, action, text='') {
@@ -5549,7 +5721,7 @@ async function directAction(msgId, action, text='') {
   const editing = state.dm === peer && state.editingMsgId === msgId;
   if (editing) state.editingMsgId = null;
   await acceptDirect(peer,result);
-  if (editing) await refreshDirectView(peer);
+  if (editing) await refreshChatView(peer);
 }
 
 async function sendDirectChat(thread) {

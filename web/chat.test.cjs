@@ -176,6 +176,60 @@ const assert = require('node:assert/strict');
     await page.click('#chatNotifPopup');
     await page.waitForSelector('#msg-dm-1');
     console.log("DM, alert, unread, draft isolation, profile status, reactions, mentions passed");
+    // Each route gets its initial data once. Pushed rows (including a
+    // calendar in another space) must update the DOM without fetches.
+    const delta = (data,space='t1team') => page.evaluate(([data,space]) =>
+      sock.onmessage({data:JSON.stringify({kind:'space_change',space_id:space,
+        payload:JSON.stringify(data)})}),[data,space]);
+    const tab = async name => {
+      await page.evaluate(async name => { state.tab = name; await render(); },name);
+      requests.length = 0;
+    };
+    await page.click('button:has-text("# general")');
+    await page.waitForSelector('#chatIn');
+    await page.fill('#chatIn','keep my draft');
+    requests.length = 0;
+    const row = {message_id:'m1',channel_id:'general',author_id:'u1bob',body_md:'channel update',
+      timestamp_ms:Date.now(),reactions:[]};
+    await delta({type:'message',channel_id:'general',message_id:'m1',row});
+    await page.waitForSelector('#msg-m1');
+    row.reactions = [['👍',['u1me']]];
+    await delta({type:'message',channel_id:'general',message_id:'m1',row});
+    await page.waitForSelector('#msg-m1 .react-pill');
+    assert.equal(await page.inputValue('#chatIn'),'keep my draft');
+    await delta({type:'files',path:'other',rows:[]});
+    assert.deepEqual(requests,[]);
+    await tab('calendar');
+    const now = Date.now();
+    await delta({type:'calendar',id:'c',row:{space_id:'u1me',event_id:'c',title:'WebSocket meeting',
+      start_ms:now,end_ms:now+60000,rsvps:[]}},'u1me');
+    await page.waitForSelector('.cal-chip:has-text("WebSocket meeting")');
+    await delta({type:'calendar',id:'c',row:null},'u1me');
+    assert.equal(await page.locator('.cal-chip').count(),0);
+    assert.deepEqual(requests,[]);
+    await tab('files');
+    await delta({type:'files',path:'notes.md',rows:[{path:'notes.md',total_size:123,is_live_doc:true}]});
+    await page.waitForSelector('.file-row:has-text("123 B")');
+    await delta({type:'files',path:'notes.md',rows:[]});
+    assert.equal(await page.locator('.file-row').count(),0);
+    assert.deepEqual(requests,[]);
+    await tab('issues');
+    await delta({type:'issue',id:'i',row:{title:'Live task',issue_id:'i',issue_key:'ENG-5',tags:[],
+      status:'Backlog',priority:'medium',reporter_id:'u1me'}});
+    await page.waitForSelector('#content:has-text("Live task")');
+    assert.deepEqual(requests,[]);
+    await tab('git');
+    await delta({type:'repo',row:{repo_name:'live-repo'}});
+    await page.waitForSelector('#content:has-text("live-repo")');
+    assert.deepEqual(requests,[]);
+    await page.evaluate(async () => { state.activeRepo='live-repo';state.activeRepoView='branches';await render(); });
+    requests.length = 0;
+    await delta({type:'git_ref',repo:'live-repo',ref_name:'refs/heads/main',oid:'abcd1234567890'});
+    await page.waitForSelector('#content:has-text("abcd123456")');
+    await delta({type:'pr',row:{pr_id:'p',pr_key:'PR-1',repo_name:'live-repo',state:'open'}});
+    assert.equal(await page.textContent('#prTab'),'Pull Requests (1)');
+    assert.deepEqual(requests,[]);
+    console.log('Verified chat, calendar, files, issues, repo, branch and PR pushes without HTTP');
     mode = true;
     await page.goto('http://localhost:8050/');
     await page.click('[data-mode=pair]');
