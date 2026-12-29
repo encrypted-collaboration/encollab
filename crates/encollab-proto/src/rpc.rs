@@ -306,11 +306,8 @@ pub enum RealtimeServerFrame {
     TeamAccessRevoked {
         team_id: TeamId,
     },
-    DirectChanged {
-        sender: UserId,
-        recipient: UserId,
-        profile: bool,
-        id: u64,
+    DirectDelivery {
+        delivery: Box<DirectDelivery>,
     },
     NewInboxMessage {
         msg_id: u64,
@@ -392,4 +389,31 @@ pub struct DirectQuery {
     pub profile: bool,
     pub after: u64,
     pub attachment: Option<u64>,
+}
+
+/// The predecessor belongs to this conversation. IDs themselves are global.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct DirectReceipt {
+    pub id: u64,
+    pub previous: u64,
+}
+
+/// One participant's sealed copy. Attachment ciphertext stays on the server.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectDelivery {
+    pub receipt: DirectReceipt,
+    pub sender: UserId,
+    pub device: DeviceId,
+    pub recipient: UserId,
+    pub profile: bool,
+    pub sender_head: Hash32,
+    pub sealed: SealedBox,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DirectSend {
+    pub record: DirectRecord,
+    pub attachment: Option<EncryptedEnvelope>,
+    pub sender_head: Hash32,
+    pub recipient_head: Hash32,
 }

@@ -122,12 +122,20 @@ impl RealtimeHub {
         }
     }
 
-    pub fn notify_direct(&self, sender: UserId, recipient: UserId, profile: bool, id: u64) {
+    pub fn notify_direct(&self, msg: &encollab_proto::DirectRecord, sender_head: Hash32,
+                         receipt: encollab_proto::DirectReceipt) {
         let inner = self.inner.lock().unwrap();
         for c in inner.conns.values() {
-            if c.user_id == recipient || (!profile && c.user_id == sender) {
-                let _ = c.tx.send(RealtimeServerFrame::DirectChanged { sender, recipient, profile, id });
-            }
+            let sealed = if c.user_id == msg.recipient {
+                &msg.incoming
+            } else if c.user_id == msg.sender && !msg.profile {
+                &msg.outgoing
+            } else { continue };
+            let delivery = encollab_proto::DirectDelivery {
+                receipt, sender_head, sender: msg.sender, device: msg.device,
+                recipient: msg.recipient, profile: msg.profile, sealed: sealed.clone(),
+            };
+            let _ = c.tx.send(RealtimeServerFrame::DirectDelivery { delivery: Box::new(delivery) });
         }
     }
 

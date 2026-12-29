@@ -85,6 +85,7 @@ impl RealtimeHandle {
                 fn drop(&mut self) { self.0.abort(); }
             }
             let _writer = Writer(writer);
+            let mut delivered = std::collections::VecDeque::with_capacity(256);
             loop {
                 let next = match tokio::time::timeout(std::time::Duration::from_secs(210), ws_rx.next()).await {
                     Ok(next) => next,
@@ -97,7 +98,7 @@ impl RealtimeHandle {
                 let Ok(frame) = from_cbor::<RealtimeServerFrame>(&data) else {
                     continue;
                 };
-                debug!("received realtime frame from server {:?}", frame);
+                debug!("received realtime frame {:?}", std::mem::discriminant(&frame));
                 match frame {
                     RealtimeServerFrame::NewEvent { event } => {
                         let space_str = event.header.space_id.as_str_id();
@@ -215,44 +216,47 @@ impl RealtimeHandle {
                         }
                         engine_rx.notify_ui("team_revoked", &team_id.encode());
                     }
-                    RealtimeServerFrame::DirectChanged { sender, recipient, profile, id } => {
+                    RealtimeServerFrame::DirectDelivery { delivery } => {
+                        use crate::engine::DirectAction;
                         let me = engine_rx.user_id();
-                        if sender != me && recipient != me { continue; }
-                        if profile {
-                            if recipient == me { engine_rx.notify_ui("profile_changed", &sender.encode()); }
-                            continue;
-                        }
-                        if sender == me {
-                            engine_rx.notify_ui("direct_changed", &recipient.encode());
-                            continue;
-                        }
-                        // The push is only a hint. Verify the signed record before alerting.
-                        let rows = engine_rx.read_direct(encollab_proto::DirectQuery {
-                            peer: sender, profile: false, after: id.saturating_sub(1), attachment: None,
-                        }).await;
-                        if let Ok(rows) = rows {
-                            if let Some((actual, author, body, _)) = rows.first() {
-                                if *actual == id && *author == sender && body.timestamp != 0 &&
-                                    matches!(&body.action, None | Some(crate::engine::DirectAction::Reply { .. })) {
-                                    let parent = match &body.action {
-                                        Some(crate::engine::DirectAction::Reply { target, .. }) => Some(format!("dm-{target}")),
-                                        _ => None,
-                                    };
-                                    let payload = serde_json::json!({
-                                        "channel_id": format!("dm-{}",sender.encode()),
-                                        "direct_peer": sender.encode(),
-                                        "message_id": format!("dm-{id}"),
-                                        "parent_message_id": parent,
-                                        "author_id": sender.encode(),
-                                        "snippet": if body.text.is_empty() { "Attachment".to_owned() } else { body.text.chars().take(140).collect::<String>() },
-                                        "timestamp_ms": body.timestamp,
-                                    });
-                                    engine_rx.notify_ui_payload("chat_message", &me.encode(), Some(payload.to_string()));
-                                    continue;
-                                }
+                        let d = *delivery;
+                        let id = d.receipt.id;
+                        if delivered.contains(&id) { continue; }
+                        let peer = if d.sender == me { d.recipient } else { d.sender };
+                        let body = match engine_rx.verify_direct_delivery(&d).await {
+                            Ok(body) => body,
+                            Err(e) => {
+                                warn!("direct record {id} verification failed: {e}");
+                                continue;
                             }
+                        };
+                        if delivered.len() == 256 { delivered.pop_front(); }
+                        delivered.push_back(id);
+                        let row = body.ui_row(id, d.sender);
+                        if d.profile {
+                            engine_rx.notify_ui_payload("profile_changed", &peer.encode(), Some(row.to_string()));
+                            continue;
                         }
-                        engine_rx.notify_ui("direct_changed", &sender.encode());
+                        let alert = d.sender != me && matches!(&body.action,
+                            None | Some(DirectAction::Reply { .. } | DirectAction::React { added: true, .. }));
+                        let parent = match &body.action {
+                            Some(DirectAction::Reply { target, .. }) => Some(format!("dm-{target}")),
+                            _ => None,
+                        };
+                        let snippet = match &body.action {
+                            Some(DirectAction::React { emoji, .. }) => format!("Reacted {emoji}"),
+                            _ if body.text.is_empty() => "Attachment".to_owned(),
+                            _ => body.text.chars().take(140).collect::<String>(),
+                        };
+                        let payload = serde_json::json!({
+                            "channel_id": format!("dm-{}",peer.encode()),
+                            "direct_peer": peer.encode(), "message_id": format!("dm-{id}"),
+                            "parent_message_id": parent, "author_id": d.sender.encode(),
+                            "snippet": snippet, "timestamp_ms": body.timestamp,
+                            "previous": d.receipt.previous, "row": row,
+                        });
+                        let (kind, space) = if alert { ("chat_message", me) } else { ("direct_changed", peer) };
+                        engine_rx.notify_ui_payload(kind, &space.encode(), Some(payload.to_string()));
                     }
                     RealtimeServerFrame::NewInboxMessage { .. } => {
                         let _ = engine_rx.pull_inbox().await;

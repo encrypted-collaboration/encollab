@@ -49,6 +49,7 @@ pub struct MtlsClient {
     port: u16,
     tls_connector: TlsConnector,
     conn: Arc<tokio::sync::Mutex<Option<CachedSender>>>,
+    requests: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl MtlsClient {
@@ -71,6 +72,7 @@ impl MtlsClient {
             port,
             tls_connector,
             conn: Arc::new(tokio::sync::Mutex::new(None)),
+            requests: Default::default(),
         }
     }
 
@@ -289,6 +291,11 @@ impl MtlsClient {
             .map_err(|e| TransportError::Http(e.to_string()))
     }
 
+    /// HTTP attempts on this client, including retries. WebSocket frames are excluded.
+    pub fn request_count(&self) -> u64 {
+        self.requests.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     async fn send_raw_once(
         &self,
         method: Method,
@@ -297,6 +304,7 @@ impl MtlsClient {
         body: Bytes,
         max_response_bytes: Option<usize>,
     ) -> TransportResult<Bytes> {
+        self.requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let req = self.build_request(method, path, content_type, body)?;
         let mut guard = self.conn.lock().await;
         if guard.as_ref().map(CachedSender::is_closed).unwrap_or(true) {

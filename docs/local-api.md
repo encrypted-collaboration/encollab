@@ -230,7 +230,7 @@ Current account conversations as [peer ID, last record ID, last incoming ID], ne
 
 #### `GET`, `POST` `/api/direct`
 
-GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender.
+GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo.
 
 #### `POST` `/api/devices/pair/qr`
 
