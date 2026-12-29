@@ -253,7 +253,12 @@ const assert = require('node:assert/strict');
       attachSheetHandlers();
       addSheet('New York');
       commitCellValue(0,0,'=SUM(Sheet1!A1:A2)');
-      const sheets = await parseOds(makeOds());
+      const file = makeOds();
+      const sheets = await parseOds(file);
+      const xml = (await odsContent(file)).replace('</table:table>',
+        '<table:table-row table:number-rows-repeated="1048574"><table:table-cell table:number-columns-repeated="16384"/></table:table-row></table:table>');
+      const padded = await parseOds(odsZip([['content.xml',xml]]));
+      if (padded[0].grid.length !== 2) throw Error('Expected trailing blank rows to be trimmed');
       const total = evalSheetCellDisplay(0,0,state.sheetData);
       clearDocDirty();
       return [sheets.map(t=>t.name),sheets[0].grid[0][1],sheets[1].grid[0][0],total];

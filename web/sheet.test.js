@@ -422,6 +422,25 @@ describe('workbook', () => {
     c.switchSheet(1);
     assert.equal(c.state.sheetData[0][0],'=Sheet1!A1');
   });
+  it('refreshes clean workbooks while keeping the active tab and protects local edits', () => {
+    const c = createHarness();
+    c.ensureSheetState('book.sheet','[["1"]]');
+    c.addSheet('Summary');
+    const book = JSON.parse(c.serializeSheetPayload());
+    book.sheets.unshift({name:'New',grid:[['3']]});
+    c.state.docDirty = true;
+    c.ensureSheetState('book.sheet',JSON.stringify(book),true);
+    assert.equal(c.state.sheetMeta.sheets.length,2);
+    c.state.docDirty = false;
+    c.ensureSheetState('book.sheet',JSON.stringify(book),true);
+    assert.equal(c.state.sheetMeta.index,2);
+    assert.equal(c.state.sheetMeta.sheets[0].name,'New');
+  });
+  it('keeps sheet names, absolute addresses and quoted strings intact on fill', () => {
+    const c = createHarness();
+    assert.equal(c.moveFormulaRefs('=SUM(Q1!A1:$B$2)&"A1"',0,0,1,1,false),
+      '=SUM(Q1!B2:$B$2)&"A1"');
+  });
   it('renders labelled lines and converts OpenFormula ranges', () => {
     const c = createHarness([['a',1,2],['b',3,4]]);
     const chart = c.renderSingleChartCard({title:'Test',type:'line',xRange:'A1:A2',

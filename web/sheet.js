@@ -840,9 +840,11 @@ function shiftStylesMap(styles, axis, atIdx, delta) {
 // Sheet State, Undo/Redo, Selection, Context Menu, Autocomplete & Resize
 // ============================================================================
 
-function ensureSheetState(filePath, contentStr) {
+function ensureSheetState(filePath, contentStr, pushed = false) {
+  let selected;
   if (state.sheetMeta && state.sheetMeta.loadedPath === filePath && Array.isArray(state.sheetData)) {
-    return;
+    if (!pushed || state.docDirty || contentStr === serializeSheetPayload()) return;
+    selected = state.sheetMeta.sheets[state.sheetMeta.index].name;
   }
   const sheets = readWorkbook(contentStr);
   const parsed = sheets[0];
@@ -863,6 +865,8 @@ function ensureSheetState(filePath, contentStr) {
     acMatches: [],
     acIdx: 0,
   };
+  const index = sheets.findIndex(tab=>tab.name===selected);
+  if (index>0) activateTab(index);
 }
 
 function getNormalizedSelection() {
@@ -911,8 +915,8 @@ function sheetRedo() {
   render();
 }
 
-function renderSheetEditorHtml(filePath, rawContent) {
-  ensureSheetState(filePath, rawContent);
+function renderSheetEditorHtml(filePath, rawContent, pushed = false) {
+  ensureSheetState(filePath, rawContent, pushed);
   const grid = state.sheetData;
   const cols = grid[0]?.length || 8;
   const active = state.sheetMeta.active || { r: 0, c: 0 };
@@ -2268,7 +2272,7 @@ function makeOds() {
       if (raw==='' || raw==null) return '<table:table-cell/>';
       const formula = String(raw).trim().startsWith('=');
       const val = evalCellRaw(r,c,grid,new Set());
-      const numeric = Number.isFinite(val);
+      const numeric = Number.isFinite(val) && (formula || String(val)===String(raw));
       const text = numeric ? String(val) : formula ? formatSheetValue(val) : String(raw);
       const attrs = numeric ? 'office:value-type="float" office:value="'+val+'"' : 'office:value-type="string"';
       const f = formula ? ' table:formula="'+xml(toOpenFormula(String(raw).trim()))+'"' : '';
