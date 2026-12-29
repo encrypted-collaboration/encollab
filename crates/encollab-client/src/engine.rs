@@ -71,8 +71,7 @@ pub struct UiPushEvent {
 }
 
 impl UiPushEvent {
-    #[cfg(any(test, target_os = "android"))]
-    fn native_route(&self) -> Option<String> {
+    pub(crate) fn native_route(&self) -> Option<String> {
         match self.kind.as_str() {
             "chat_message" => {
                 let mut route = self.chat_route()?;
@@ -138,6 +137,7 @@ pub struct ClientEngine {
     file_chunk_cache: Arc<Mutex<FileChunkCache>>,
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
+    pub(crate) account_feed: Option<crate::managed_ui::AccountFeed>,
     #[cfg(target_os = "android")]
     pub(crate) android_session: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
     /// Notifications waiting for a WebSocket subscriber (maximum 5).
@@ -491,6 +491,7 @@ impl ClientEngine {
                 FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
             ))),
             ui_tx,
+            account_feed: None,
             #[cfg(target_os = "android")]
             android_session: None,
             ui_pending: Arc::new(Mutex::new(VecDeque::new())),
@@ -504,6 +505,12 @@ impl ClientEngine {
             teams_refresh_inflight: Arc::new(AtomicBool::new(false)),
             team_members_refresh_inflight: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    pub(crate) fn close_windows(&self) {
+        let _ = self.ui_tx.send(UiPushEvent {
+            kind: "locked".into(), space_id: String::new(), payload: None,
+        });
     }
 
     pub fn subscribe_ui_events(&self) -> tokio::sync::broadcast::Receiver<UiPushEvent> {
@@ -555,6 +562,7 @@ impl ClientEngine {
         drop(last);
 
         if let Some(route) = event.chat_route() {
+            url.truncate(url.trim_end_matches('/').len());
             url.push_str(&route);
         }
         open_browser(&url);
@@ -571,11 +579,18 @@ impl ClientEngine {
             payload,
         };
 
+        let mut delivered = false;
+        if let Some(feed) = &self.account_feed {
+            if !feed.current() { return; }
+            delivered = feed.publish(&event, self.ui_tx.receiver_count() > 0);
+        }
         #[cfg(target_os = "android")]
         if let Some((generation, current)) = &self.android_session {
             if generation.load(Ordering::SeqCst) == *current {
                 if let Some(route) = event.native_route() {
-                    crate::managed_ui::android_event(&event.kind, &route);
+                    let base = self.account_feed.as_ref().map_or("", |f| f.base.as_str());
+                    let path = if route.is_empty() { "/" } else { &route };
+                    crate::managed_ui::android_event(&event.kind, &format!("{base}{path}"));
                 }
             }
         }
@@ -586,6 +601,8 @@ impl ClientEngine {
             return;
         }
 
+        // Other accounts' windows have their own lightweight notification feed.
+        if delivered && self.ui_tx.receiver_count() == 0 { return; }
         // Serialize notification delivery with subscription and queue flushing.
         {
             let mut pending = self.ui_pending.lock().unwrap();

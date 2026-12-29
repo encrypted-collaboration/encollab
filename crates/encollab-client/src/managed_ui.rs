@@ -1,4 +1,7 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -30,6 +33,10 @@ struct PendingPaperKey {
 
 #[derive(Clone)]
 struct ManagedState {
+    base: String,
+    url: String,
+    events: broadcast::Sender<String>,
+    setup: Arc<tokio::sync::Mutex<()>>,
     data_dir: PathBuf,
     default_server_url: Option<String>,
     ca_cert_pem: Option<String>,
@@ -40,15 +47,19 @@ struct ManagedState {
 }
 
 impl ManagedState {
-    async fn activate(&self, engine: ClientEngine) {
+    async fn activate(&self, mut engine: ClientEngine) {
         let session_gen = self.session.fetch_add(1, Ordering::SeqCst) + 1;
+        engine.account_feed = Some(AccountFeed {
+            base: self.base.clone(), events: self.events.clone(), recent: Default::default(),
+            generation: self.session.clone(), session: session_gen,
+        });
         #[cfg(target_os = "android")]
         let mut changes = ANDROID_ACTIVE.subscribe();
         #[cfg(target_os = "android")]
         let engine = {
             let mut engine = engine;
             engine.android_session = Some((self.session.clone(), session_gen));
-            android_event("unlocked", "");
+            android_event("unlocked", &self.base);
             ANDROID_ACTIVE.send_modify(|_| {});
             engine
         };
@@ -60,6 +71,7 @@ impl ManagedState {
             require_auth: true,
         });
         *self.inner.write().unwrap() = Some((engine.clone(), router, rt_slot.clone()));
+        self.changed();
         let self_session = self.session.clone();
         let (live, generation) = (rt_slot.clone(), self.session.clone());
         let session = self.session.clone();
@@ -380,20 +392,18 @@ async fn setup_status(State(st): State<ManagedState>) -> Json<SetupStatus> {
     })
 }
 
-fn session_cookie_header(token: &str) -> axum::http::HeaderValue {
+fn session_cookie_header(token: &str, base: &str) -> axum::http::HeaderValue {
     axum::http::HeaderValue::from_str(&format!(
-        "encollab_session={token}; Path=/; HttpOnly; SameSite=Strict"
+        "encollab_session={token}; Path={base}/; HttpOnly; SameSite=Strict"
     ))
     .unwrap()
 }
 
 async fn setup_unlock(
     State(st): State<ManagedState>,
-    headers: HeaderMap,
     Json(req): Json<UnlockReq>,
 ) -> Result<Response, (StatusCode, String)> {
-    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
-    let url = "http://".to_string() + host + "/";
+    let url = st.url.clone();
     let engine = unlock_engine(&st.data_dir, &req.passphrase, url)
         .map_err(|e| (StatusCode::UNAUTHORIZED, unlock_error_message(e)))?;
     if keystore_has_no_passphrase(&st.data_dir) {
@@ -409,18 +419,16 @@ async fn setup_unlock(
     st.activate(engine).await;
     Ok((
         StatusCode::NO_CONTENT,
-        [(header::SET_COOKIE, session_cookie_header(&token))],
+        [(header::SET_COOKIE, session_cookie_header(&token, &st.base))],
     )
         .into_response())
 }
 
 async fn setup_register(
     State(st): State<ManagedState>,
-    headers: HeaderMap,
     Json(req): Json<RegisterReq>,
 ) -> Result<Response, (StatusCode, String)> {
-    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
-    let url = "http://".to_string() + host + "/";
+    let url = st.url.clone();
     let (engine, paper_key) = ClientEngine::register_with_invite_opt_ca(
         &st.data_dir,
         &req.server_url,
@@ -448,7 +456,7 @@ async fn setup_register(
     st.activate(engine).await;
     Ok((
         StatusCode::OK,
-        [(header::SET_COOKIE, session_cookie_header(&token))],
+        [(header::SET_COOKIE, session_cookie_header(&token, &st.base))],
         Json(resp),
     )
         .into_response())
@@ -456,6 +464,7 @@ async fn setup_register(
 
 async fn setup_paper_key_ack(State(st): State<ManagedState>) -> StatusCode {
     *st.pending_paper.write().unwrap() = None;
+    st.changed();
     StatusCode::NO_CONTENT
 }
 
@@ -464,10 +473,12 @@ async fn setup_lock(State(st): State<ManagedState>) -> Response {
     #[cfg(target_os = "android")]
     {
         ANDROID_ACTIVE.send_modify(|_| {});
-        android_event("locked", "");
+        android_event("locked", &st.base);
     }
     let old = st.inner.write().unwrap().take();
-    if let Some((_, _, rt_slot)) = old {
+    if let Some((engine, _, rt_slot)) = old {
+        engine.close_windows();
+        st.changed();
         if let Some(rt) = rt_slot.write().unwrap().take() {
             rt.close();
         }
@@ -476,9 +487,9 @@ async fn setup_lock(State(st): State<ManagedState>) -> Response {
         StatusCode::NO_CONTENT,
         [(
             header::SET_COOKIE,
-            axum::http::HeaderValue::from_static(
-                "encollab_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
-            ),
+            axum::http::HeaderValue::from_str(&format!(
+                "encollab_session=; Path={}/; Max-Age=0; HttpOnly; SameSite=Strict", st.base,
+            )).unwrap(),
         )],
     )
         .into_response()
@@ -496,11 +507,9 @@ struct RecoverReq {
 
 async fn setup_recover(
     State(st): State<ManagedState>,
-    headers: HeaderMap,
     Json(req): Json<RecoverReq>,
 ) -> Result<Response, (StatusCode, String)> {
-    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
-    let url = "http://".to_string() + host + "/";
+    let url = st.url.clone();
     let uid = UserId::decode(&req.user_id).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let engine = ClientEngine::recover_with_paper_key_opt_ca(
         &st.data_dir,
@@ -520,7 +529,7 @@ async fn setup_recover(
     st.activate(engine).await;
     Ok((
         StatusCode::OK,
-        [(header::SET_COOKIE, session_cookie_header(&token))],
+        [(header::SET_COOKIE, session_cookie_header(&token, &st.base))],
         Json(serde_json::json!({ "user_id": uid_s, "device_id": did_s })),
     )
         .into_response())
@@ -565,11 +574,9 @@ struct PairCompleteReq {
 
 async fn setup_pair_complete(
     State(st): State<ManagedState>,
-    headers: HeaderMap,
     Json(req): Json<PairCompleteReq>,
 ) -> Result<Response, (StatusCode, String)> {
-    let host = headers.get(header::HOST).unwrap().to_str().unwrap();
-    let url = "http://".to_string() + host + "/";
+    let url = st.url.clone();
     let engine = ClientEngine::complete_pairing_request_opt_ca(
         &st.data_dir,
         &req.server_url,
@@ -585,7 +592,7 @@ async fn setup_pair_complete(
     st.activate(engine).await;
     Ok((
         StatusCode::OK,
-        [(header::SET_COOKIE, session_cookie_header(&token))],
+        [(header::SET_COOKIE, session_cookie_header(&token, &st.base))],
         Json(serde_json::json!({ "user_id": uid_s, "device_id": did_s })),
     )
         .into_response())
@@ -613,12 +620,196 @@ async fn dispatch_to_unlocked_or_onboarding(
         };
         if is_root {
             resp.headers_mut()
-                .append(header::SET_COOKIE, session_cookie_header(&token));
+                .append(header::SET_COOKIE, session_cookie_header(&token, &st.base));
         }
         resp
     } else {
         Html(st.assets.load("onboarding.html")).into_response()
     }
+}
+
+// The original account keeps its directory, browser URL and Git remotes. A
+// second account has an opaque local path independent of user and server IDs.
+#[derive(Clone)]
+struct Accounts {
+    root: PathBuf,
+    addr: SocketAddr,
+    entries: Arc<RwLock<BTreeMap<String, (ManagedState, Router)>>>,
+    events: broadcast::Sender<String>,
+    secret: String,
+    assets: WebAssets,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Clone)]
+pub(crate) struct AccountFeed {
+    pub base: String,
+    generation: Arc<AtomicU64>,
+    session: u64,
+    events: broadcast::Sender<String>,
+    recent: Arc<std::sync::Mutex<VecDeque<Value>>>,
+}
+
+impl AccountFeed {
+    pub fn current(&self) -> bool {
+        self.generation.load(Ordering::SeqCst) == self.session
+    }
+
+    // Never duplicate file projections, message bodies or keys on the shared feed.
+    pub fn publish(&self, ev: &crate::engine::UiPushEvent, viewing: bool) -> bool {
+        if matches!(ev.kind.as_str(), "membership_changed" | "team_revoked") {
+            let _ = self.events.send(json!({"refresh":true}).to_string());
+        }
+        let Some(route) = ev.native_route() else { return false };
+        let route = if route.is_empty() { "/" } else { &route };
+        let item = json!({"id":uuid::Uuid::new_v4().to_string(), "base":self.base,
+            "kind":ev.kind, "space":ev.space_id, "route":route,
+            "time":chrono::Utc::now().timestamp_millis(), "viewing":viewing});
+        let mut recent = self.recent.lock().unwrap();
+        if !self.current() { return false; }
+        recent.push_front(item.clone());
+        recent.truncate(30);
+        self.events.send(item.to_string()).is_ok()
+    }
+}
+
+impl ManagedState {
+    fn changed(&self) {
+        let _ = self.events.send(json!({"refresh":true}).to_string());
+    }
+}
+
+impl Accounts {
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let cookie = format!("encollab_accounts={}", self.secret);
+        headers.get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';')).any(|p| p.trim() == cookie)
+    }
+}
+
+async fn account_list(State(hub): State<Accounts>, headers: HeaderMap) -> Response {
+    if !hub.authorized(&headers) || !headers.contains_key("x-encollab-accounts") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let entries = hub.entries.read().unwrap();
+    let mut rows = Vec::new();
+    let mut cookies = HeaderMap::new();
+    for (base, (st, _)) in entries.iter() {
+        let pending = st.pending_paper.read().unwrap().is_some();
+        let inner = st.inner.read().unwrap();
+        if let Some((engine, _, _)) = inner.as_ref().filter(|_| !pending) {
+            cookies.append(header::SET_COOKIE, session_cookie_header(&engine.local_api_token(), base));
+            let teams = crate::web_ui::team_list_from_cache(engine).unwrap_or_default();
+            let recent = engine.account_feed.as_ref().map(|feed| feed.recent.lock().unwrap().clone());
+            rows.push(json!({"base":base,"unlocked":true,"name":engine.display_name(),
+                "user":engine.user_id().encode(),"server":engine.ks.read().unwrap().server_url,
+                "teams":teams,"recent":recent}));
+        } else if pending || st.data_dir.join("keystore.enc").exists() || base.is_empty() {
+            rows.push(json!({"base":base,"unlocked":false,"pending":pending}));
+        }
+    }
+    cookies.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    (cookies, Json(rows)).into_response()
+}
+
+async fn account_action(State(hub): State<Accounts>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !hub.authorized(&headers) || !headers.contains_key("x-encollab-accounts") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match body["action"].as_str() {
+        Some("add") => {
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let base = format!("/a/{id}");
+            let dir = hub.root.join("accounts").join(id);
+            if std::fs::create_dir(&dir).is_err() ||
+                hub.load(base.clone(), dir, None, None, None).await.is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Json(json!({"base":base})).into_response()
+        }
+        Some("remove") => {
+            // Keep the local files for recovery. Never remove the original data directory.
+            let Some(base) = body["base"].as_str().filter(|s| !s.is_empty()) else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let entry = hub.entries.read().unwrap().get(base).cloned();
+            let Some((st, _)) = entry else { return StatusCode::NOT_FOUND.into_response() };
+            let _guard = st.setup.lock().await;
+            if st.pending_paper.read().unwrap().is_some() { return StatusCode::CONFLICT.into_response(); }
+            if std::fs::write(st.data_dir.join("removed"), b"").is_err() {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            hub.entries.write().unwrap().remove(base);
+            let response = setup_lock(State(st.clone())).await;
+            st.changed();
+            response
+        }
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+async fn account_socket(State(hub): State<Accounts>, headers: HeaderMap,
+    ws: axum::extract::ws::WebSocketUpgrade) -> Response {
+    use axum::extract::ws::Message;
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !hub.authorized(&headers) || origin != Some(format!("http://{host}").as_str()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut events = hub.events.subscribe();
+    ws.on_upgrade(move |mut socket| async move {
+        loop {
+            tokio::select! {
+                event = events.recv() => {
+                    let Ok(data) = event else { break };
+                    if socket.send(Message::Text(data.into())).await.is_err() { break; }
+                }
+                packet = socket.recv() => {
+                    if !matches!(packet, Some(Ok(Message::Ping(_) | Message::Pong(_)))) { break; }
+                }
+            }
+        }
+    })
+}
+
+async fn dispatch_account(State(hub): State<Accounts>, mut req: axum::extract::Request) -> Response {
+    let path = req.uri().path();
+    let base = if let Some(rest) = path.strip_prefix("/a/") {
+        let Some((id, _)) = rest.split_once('/') else { return StatusCode::NOT_FOUND.into_response() };
+        if !valid_id(id) { return StatusCode::NOT_FOUND.into_response(); }
+        format!("/a/{id}")
+    } else { String::new() };
+    let entry = hub.entries.read().unwrap().get(&base).cloned();
+    let Some((st, app)) = entry else { return StatusCode::NOT_FOUND.into_response() };
+    if !base.is_empty() {
+        let target = &req.uri().path_and_query().unwrap().as_str()[base.len()..];
+        if target.starts_with("//") { return StatusCode::BAD_REQUEST.into_response(); }
+        let Ok(uri) = target.parse::<axum::http::Uri>() else { return StatusCode::BAD_REQUEST.into_response() };
+        *req.uri_mut() = uri;
+    }
+    let path = req.uri().path().to_owned();
+    let _guard = if path.starts_with("/setup/") && req.method() == "POST" {
+        let guard = st.setup.lock().await;
+        if st.data_dir.join("removed").exists() { return StatusCode::NOT_FOUND.into_response(); }
+        if matches!(path.as_str(), "/setup/register"|"/setup/recover"|"/setup/pair/complete")
+            && st.data_dir.join("keystore.enc").exists() {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if path == "/setup/unlock" && st.inner.read().unwrap().is_some() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Some(guard)
+    } else { None };
+    let mut response = app.oneshot(req).await.unwrap();
+    if path == "/" {
+        response.headers_mut().append(header::SET_COOKIE, header::HeaderValue::from_str(
+            &format!("encollab_accounts={}; Path=/; HttpOnly; SameSite=Strict",hub.secret)).unwrap());
+        response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 async fn managed_router(
@@ -630,19 +821,43 @@ async fn managed_router(
     web_dir: Option<PathBuf>,
 ) -> anyhow::Result<Router> {
     std::fs::create_dir_all(&data_dir)?;
+    let hub = Accounts {
+        root: data_dir.clone(), addr: bind_addr,
+        entries: Default::default(), events: broadcast::channel(128).0,
+        secret: uuid::Uuid::new_v4().simple().to_string(), assets: WebAssets { web_dir },
+    };
+    hub.load(String::new(), data_dir.clone(), default_server_url, ca_cert_pem, initial_passphrase).await?;
+    let profiles = data_dir.join("accounts");
+    std::fs::create_dir_all(&profiles)?;
+    for entry in std::fs::read_dir(profiles)? {
+        let entry = entry?;
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_dir() && valid_id(&id) && entry.path().join("keystore.enc").is_file()
+            && !entry.path().join("removed").exists() {
+            hub.load(format!("/a/{id}"), entry.path(), None, None, None).await?;
+        }
+    }
+    Ok(Router::new()
+        .route("/_accounts", get(account_list).post(account_action))
+        .route("/_accounts/ws", get(account_socket))
+        .fallback(dispatch_account)
+        .with_state(hub))
+}
+
+impl Accounts {
+    async fn load(&self, base: String, data_dir: PathBuf, default_server_url: Option<String>,
+        ca_cert_pem: Option<String>, initial_passphrase: Option<String>) -> anyhow::Result<()> {
+    let url = format!("{}{base}", ui_url(self.addr));
     let state = ManagedState {
+        base: base.clone(), url: url.clone(), events: self.events.clone(), setup: Default::default(),
         data_dir: data_dir.clone(),
         default_server_url,
         ca_cert_pem,
-        assets: WebAssets {
-            web_dir: web_dir.clone(),
-        },
+        assets: self.assets.clone(),
         inner: Arc::new(RwLock::new(None)),
         session: Arc::new(AtomicU64::new(0)),
         pending_paper: Arc::new(RwLock::new(None)),
     };
-    let url = ui_url(bind_addr);
-
     if let Some(pass) = initial_passphrase {
         if data_dir.join("keystore.enc").exists() {
             let engine = ClientEngine::open_existing(&data_dir, &pass, url.clone())?;
@@ -676,9 +891,10 @@ async fn managed_router(
         .route("/assets/onboarding.js", get(serve_onboarding_js))
         .fallback(dispatch_to_unlocked_or_onboarding)
         .layer(middleware::from_fn(csp_middleware))
-        .with_state(state);
-
-    Ok(app)
+        .with_state(state.clone());
+    self.entries.write().unwrap().insert(base, (state, app));
+    Ok(())
+    }
 }
 
 /// Used by the embedded Android runtime. Protect even pre-login and fallback routes.
@@ -913,5 +1129,70 @@ async fn qr_pairing_through_both_local_routers() -> anyhow::Result<()> {
     let linked = ClientEngine::open_existing(&fresh,"pass2","http://127.0.0.1:8080/".into())?;
     assert_eq!(linked.user_id(),expected);
     assert!(linked.admin_list_users().await?.iter().any(|u| u.user_id==expected && u.active_devices==2));
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Result<()> {
+    use axum::body::{Body, to_bytes};
+    use encollab_server::{spawn_server, ServerStore};
+
+    async fn call(app: &Router, path: &str, cookie: &str, body: Option<Value>) -> Response {
+        let req = axum::http::Request::builder().uri(path).method(if body.is_some() { "POST" } else { "GET" })
+            .header("host", "127.0.0.1:8080").header("cookie", cookie)
+            .header("x-encollab-accounts","1").header("content-type","application/json")
+            .body(Body::from(body.map(|v| v.to_string()).unwrap_or_default())).unwrap();
+        app.clone().oneshot(req).await.unwrap()
+    }
+    async fn value(res: Response) -> Value {
+        let status = res.status();
+        let body = to_bytes(res.into_body(), 2_000_000).await.unwrap();
+        assert!(status.is_success(), "{status}: {}", String::from_utf8_lossy(&body));
+        serde_json::from_slice(&body).unwrap()
+    }
+    fn cookie(res: &Response) -> String {
+        res.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().into()
+    }
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("client");
+    let addr = "127.0.0.1:8080".parse()?;
+    let app = managed_router(root.clone(),addr,None,None,None,None).await?;
+    let session = cookie(&call(&app,"/","",None).await);
+    assert_eq!(call(&app,"/_accounts","",None).await.status(), StatusCode::FORBIDDEN);
+    let created = value(call(&app,"/_accounts",&session,Some(json!({"action":"add"}))).await).await;
+    let other = created["base"].as_str().unwrap();
+    let mut tokens = Vec::new();
+    let mut servers = Vec::new();
+    for (base, name) in [("", "Alice"), (other, "Bob")] {
+        let store = ServerStore::open(&dir.path().join(name), &["localhost".into()])?;
+        let (_, invite) = store.admin_create_invite(encollab_crypto::ServerRole::Owner,1,None)?;
+        let running = spawn_server("127.0.0.1:0".parse()?,store).await?;
+        let server = format!("https://localhost:{}",running.local_addr.port());
+        servers.push(running);
+        let res = call(&app,&format!("{base}/setup/register"),"",Some(json!({
+            "server_url":server,"invite_code":invite,"display_name":name
+        }))).await;
+        assert!(res.status().is_success());
+        let token = cookie(&res);
+        assert!(res.headers()["set-cookie"].to_str()?.contains(&format!("Path={base}/;")));
+        assert!(call(&app,&format!("{base}/setup/paper-key-ack"),&token,Some(json!({}))).await.status().is_success());
+        let me = value(call(&app,&format!("{base}/api/me"),&token,None).await).await;
+        assert_eq!(me["display_name"],name);
+        tokens.push(token);
+    }
+    let rows = value(call(&app,"/_accounts",&session,None).await).await;
+    assert_eq!(rows.as_array().unwrap().len(),2);
+    assert_ne!(rows[0]["server"],rows[1]["server"]);
+    assert_eq!(call(&app,"/api/me",&tokens[1],None).await.status(),StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&app,&format!("{other}/api/me"),&tokens[0],None).await.status(),StatusCode::UNAUTHORIZED);
+    call(&app,"/setup/lock",&tokens[0],Some(json!({}))).await;
+    let remaining = value(call(&app,&format!("{other}/api/me"),&tokens[1],None).await).await;
+    assert_eq!(remaining["display_name"],"Bob");
+    let rows = value(call(&app,"/_accounts",&session,None).await).await;
+    assert_eq!(rows[0]["unlocked"],false);
+    assert_eq!(rows[1]["unlocked"],true);
+    assert!(call(&app,"/_accounts",&session,Some(json!({"action":"remove","base":other}))).await.status().is_success());
+    assert_eq!(call(&app,&format!("{other}/api/me"),&tokens[1],None).await.status(),StatusCode::NOT_FOUND);
     Ok(())
 }

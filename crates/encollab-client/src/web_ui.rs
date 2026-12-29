@@ -553,9 +553,10 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
 
     let send_task = tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
+            let locked = ev.kind == "locked";
             if let Ok(txt) = serde_json::to_string(&ev) {
                 debug!("websocket send {}", ev.kind);
-                if ws_tx.send(Message::Text(txt.into())).await.is_err() {
+                if ws_tx.send(Message::Text(txt.into())).await.is_err() || locked {
                     break;
                 }
             }
@@ -772,14 +773,14 @@ async fn api_call_signal(
 }
 
 #[derive(Serialize)]
-struct TeamListItem {
+pub(crate) struct TeamListItem {
     team_id: String,
     role: TeamRole,
     current_epoch: u32,
     name: Option<String>,
 }
 
-fn team_list_from_cache(engine: &ClientEngine) -> Result<Vec<TeamListItem>, (StatusCode, String)> {
+pub(crate) fn team_list_from_cache(engine: &ClientEngine) -> Result<Vec<TeamListItem>, (StatusCode, String)> {
     let memberships = engine.cached_my_teams().map_err(internal_err)?;
     let mut out = Vec::new();
     for m in memberships {
