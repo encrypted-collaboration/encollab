@@ -4102,7 +4102,7 @@ async function renderFiles(el, snapshot, pushedDoc) {
     } else if (kind === 'sheet') {
       const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       state.docSavePending = { space: state.space, path: f.path, kind: 'sheet' };
-      bodyHtml = renderSheetEditorHtml(f.path, docData.content);
+      bodyHtml = renderSheetEditorHtml(f.path, docData.content, !!pushedDoc);
     } else if (kind === 'deck') {
       const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       state.docSavePending = { space: state.space, path: f.path, kind: 'deck' };

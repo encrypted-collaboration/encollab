@@ -388,3 +388,67 @@ describe('normal paste regression', () => {
     ]);
   });
 });
+describe('workbook', () => {
+  it('loads legacy grids, resolves qualified references and round trips sheet metadata', () => {
+    const c = createHarness();
+    c.ensureSheetState('book.sheet',JSON.stringify([['3','4'],['7','8'],['','']]));
+    c.addSheet("Q1 O'Brien");
+    c.commitCellValue(0,0,'=SUM(sheet1!A1:B2)');
+    c.state.sheetMeta.styles.A1 = {bold:true};
+    assert.equal(c.evalSheetCellDisplay(0,0,c.state.sheetData),'22');
+    c.switchSheet(0);
+    c.commitCellValue(0,1,"='Q1 O''Brien'!A1");
+    assert.equal(c.evalSheetCellDisplay(0,1,c.state.sheetData),'#REF!');
+    c.commitCellValue(0,1,'4');
+    c.commitCellValue(2,0,"='Q1 O''Brien'!A1*2");
+    const raw = c.serializeSheetPayload();
+    c.ensureSheetState('new.sheet',raw);
+    assert.equal(c.evalSheetCellDisplay(2,0,c.state.sheetData),'44');
+    c.switchSheet(1);
+    assert.equal(c.state.sheetMeta.styles.A1.bold,true);
+    c.commitCellValue(0,1,'=Missing!A1');
+    assert.equal(c.evalSheetCellDisplay(0,1,c.state.sheetData),'#REF!');
+  });
+  it('moves references when source rows change and undoes across tabs', () => {
+    const c = createHarness();
+    c.ensureSheetState('book.sheet','[["5"]]');
+    c.addSheet('Report');
+    c.commitCellValue(0,0,'=Sheet1!A1');
+    c.switchSheet(0);
+    c.insertRowsAt(0);
+    c.switchSheet(1);
+    assert.equal(c.state.sheetData[0][0],'=Sheet1!A2');
+    c.sheetUndo();
+    c.switchSheet(1);
+    assert.equal(c.state.sheetData[0][0],'=Sheet1!A1');
+  });
+  it('refreshes clean workbooks while keeping the active tab and protects local edits', () => {
+    const c = createHarness();
+    c.ensureSheetState('book.sheet','[["1"]]');
+    c.addSheet('Summary');
+    const book = JSON.parse(c.serializeSheetPayload());
+    book.sheets.unshift({name:'New',grid:[['3']]});
+    c.state.docDirty = true;
+    c.ensureSheetState('book.sheet',JSON.stringify(book),true);
+    assert.equal(c.state.sheetMeta.sheets.length,2);
+    c.state.docDirty = false;
+    c.ensureSheetState('book.sheet',JSON.stringify(book),true);
+    assert.equal(c.state.sheetMeta.index,2);
+    assert.equal(c.state.sheetMeta.sheets[0].name,'New');
+  });
+  it('keeps sheet names, absolute addresses and quoted strings intact on fill', () => {
+    const c = createHarness();
+    assert.equal(c.moveFormulaRefs('=SUM(Q1!A1:$B$2)&"A1"',0,0,1,1,false),
+      '=SUM(Q1!B2:$B$2)&"A1"');
+  });
+  it('renders labelled lines and converts OpenFormula ranges', () => {
+    const c = createHarness([['a',1,2],['b',3,4]]);
+    const chart = c.renderSingleChartCard({title:'Test',type:'line',xRange:'A1:A2',
+      yRanges:['B1:B2','C1:C2'],names:['Costs','Sales']},0);
+    assert.equal(chart.match(/<polyline/g).length,2);
+    assert.match(chart,/Costs/);
+    assert.match(chart,/Sales/);
+    const f = "=SUM('New York'!A1:A2,$B$1)";
+    assert.equal(c.fromOpenFormula(c.toOpenFormula(f)),f);
+  });
+});
