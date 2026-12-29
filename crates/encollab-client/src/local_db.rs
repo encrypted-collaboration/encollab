@@ -1654,6 +1654,12 @@ impl LocalDb {
         Ok(out)
     }
 
+    pub(crate) fn issue_key(&self, space: SpaceId, id: &str) -> rusqlite::Result<Option<String>> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT issue_key FROM issues WHERE space_id=?1 AND issue_id=?2",
+            params![space.as_str_id(), id], |r| r.get(0)).optional()
+    }
+
     pub fn get_issue(
         &self,
         space_id: &SpaceId,

@@ -187,6 +187,7 @@ pub struct AppendEventsRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppendEventsResponse {
+    pub predecessor: String,
     pub assigned_seqs: Vec<u64>,
     pub head_seq: u64,
 }
@@ -325,6 +326,8 @@ pub enum RealtimeServerFrame {
         msg_id: u64,
     },
     EphemeralBroadcast {
+        team_head: (u64, String),
+        sender_hash: String,
         team_id: TeamId,
         room_hash: Hash32,
         epoch: u32,

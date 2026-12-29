@@ -944,6 +944,17 @@ impl ServerStore {
     // Event Log, Issue Sequence Allocator & Snapshots
     // ========================================================================
 
+    pub fn ephemeral_checkpoint(&self, user: &UserId, device: &DeviceId, team: TeamId)
+        -> StoreResult<((u64, String), String)> {
+        let conn = self.conn.lock().unwrap();
+        check_space_access_locked(&conn, user, &SpaceId::Team(team), true)?;
+        let hash = conn.query_row(
+            "SELECT u.sigchain_head_hash FROM users u JOIN devices d ON d.user_id=u.user_id
+             WHERE u.user_id=?1 AND d.device_id=?2 AND d.revoked=0 AND u.deleted=0",
+            params![user.encode(), device.encode()], |r| r.get(0))?;
+        Ok((Self::team_checkpoint(&conn, team)?, hash))
+    }
+
     fn team_checkpoint(conn: &Connection, id: TeamId) -> StoreResult<(u64, String)> {
         Ok(conn.query_row(
             "SELECT sigchain_head_seq, sigchain_head_hash FROM teams WHERE team_id=?1 AND deleted=0",

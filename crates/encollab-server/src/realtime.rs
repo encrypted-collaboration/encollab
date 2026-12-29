@@ -22,6 +22,9 @@ struct ActiveConn {
 #[derive(Default)]
 pub struct RealtimeHub {
     inner: Mutex<HubInner>,
+    // Preserve commit order through fanout, including revocation and subscribe.
+    // Fixed stripes bound memory independently of the number of subscriptions.
+    order: [tokio::sync::Mutex<()>; 32],
 }
 
 #[derive(Default)]
@@ -33,6 +36,13 @@ struct HubInner {
 impl RealtimeHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub async fn order_space(&self, space: SpaceId) -> tokio::sync::MutexGuard<'_, ()> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        space.hash(&mut h);
+        self.order[h.finish() as usize % self.order.len()].lock().await
     }
 
     pub fn register(

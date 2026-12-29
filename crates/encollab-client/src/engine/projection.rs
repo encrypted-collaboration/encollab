@@ -80,12 +80,18 @@ impl ClientEngine {
                 "row":db.get_pull_request(&space, pr_id)?,"reviews":db.list_pr_reviews(&space, pr_id)?}),
             IssueCreate { issue_id, .. } | IssueSetField { issue_id, .. } |
             IssueTagOp { issue_id, .. } | IssueCustomFieldSet { issue_id, .. } |
-            IssueDescriptionCrdt { issue_id, .. } | IssueComment { issue_id, .. } |
-            IssueDelete { issue_id } => json!({"type":"issue","id":issue_id,
+            IssueDescriptionCrdt { issue_id, .. } | IssueComment { issue_id, .. } => json!({"type":"issue","id":issue_id,
                 "row":db.get_issue(&space, issue_id)?,"comments":db.list_issue_comments(&space, issue_id)?,
                 "activity":db.get_issue_activity(&space, issue_id)?}),
-            IssueLinkUpsert { source_issue_id, .. } => json!({"type":"links","id":source_issue_id,
-                "rows":db.list_issue_links(&space, source_issue_id)?}),
+            IssueDelete { issue_id } => json!({"type":"issue","id":issue_id,
+                "key":db.issue_key(space,issue_id)?,"row":db.get_issue(&space,issue_id)?}),
+            IssueLinkUpsert { source_issue_id, target, .. } => {
+                let mut changes = vec![(source_issue_id, db.list_issue_links(&space,source_issue_id)?)];
+                if let encollab_proto::IssueLinkTarget::Issue { issue_id } = target {
+                    changes.push((issue_id, db.list_issue_links(&space,issue_id)?));
+                }
+                json!({"type":"links","changes":changes})
+            }
             IssueLinkRemove { link_id } => json!({"type":"unlink","id":link_id}),
             ContactsAccepted { .. } => unreachable!(),
         })

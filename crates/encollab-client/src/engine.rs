@@ -507,7 +507,20 @@ impl ClientEngine {
         let rx = self.ui_tx.subscribe();
 
         // Flush queued notifications to the newly connected subscriber.
-        while let Some(event) = pending.pop_front() {
+        while let Some(mut event) = pending.pop_front() {
+            // The browser loads current state on connection. An old queued
+            // alert must not undo edits or resurrect a deleted message.
+            if event.kind == "chat_message" {
+                if let Ok(mut data) = serde_json::from_str::<serde_json::Value>(
+                    event.payload.as_deref().unwrap_or_default()
+                ) {
+                    if matches!(data["type"].as_str(), Some("message" | "ephemeral")) {
+                        data["notification_only"] = serde_json::json!(true);
+                        data["row"] = serde_json::Value::Null;
+                        event.payload = Some(data.to_string());
+                    }
+                }
+            }
             let _ = self.ui_tx.send(event);
         }
 
@@ -2038,7 +2051,8 @@ impl ClientEngine {
 
     async fn publish_locked(&self, space_id: SpaceId, payload: EventPayload) -> anyhow::Result<u64> {
         if let SpaceId::Team(tid) = space_id {
-            self.refresh_team(&tid).await?;
+            // The server checks both the signed link sequence and epoch at commit.
+            if !self.is_live(space_id) { self.refresh_team(&tid).await?; }
         }
         let (epoch, key) = self.get_space_current_key(space_id).await?;
         let hlc = self.next_hlc();
@@ -2072,11 +2086,15 @@ impl ClientEngine {
         };
         let seq = *seq;
         anyhow::ensure!(seq > 0, "invalid assigned event sequence");
-        // Never skip a concurrent append when projecting our own write.
+        // The ACK can beat the stream. Recover missed peers before applying
+        // our own write and require the same predecessor on either path.
         let cursor = self.db.get_sync_cursor(&space_id)?;
         if seq > cursor.saturating_add(1) {
-            self.replay_locked(space_id, cursor, Some(seq - 1)).await?;
+            let (count, _) = self.replay_locked(space_id, cursor, Some(seq - 1)).await?;
+            if count > 0 { self.notify_ui("event", &space_id.as_str_id()); }
         }
+        anyhow::ensure!(self.predecessor_matches(space_id, seq - 1, &resp.predecessor)?,
+            "append predecessor mismatch");
         anyhow::ensure!(seq == self.db.get_sync_cursor(&space_id)?.saturating_add(1)
             && seq <= resp.head_seq, "invalid append position");
         self.db.apply_event(
@@ -2240,9 +2258,8 @@ impl ClientEngine {
         self.replay_locked(space_id, cursor, None).await
     }
 
-    // Only the ordered HTTP log advances the durable cursor. For an early
-    // WebSocket frame, replay just its predecessors so the live caller still
-    // receives the decrypted payload for notifications.
+    // HTTP recovery is serialized with live commits and local appends.
+    // Pin the requested boundary, never a later racing head.
     async fn replay_locked(
         &self,
         space_id: SpaceId,
@@ -2260,7 +2277,12 @@ impl ClientEngine {
             self.check_event_log_head(&space_id, resp.head_seq, &resp.head_event_hash, false)?;
             anyhow::ensure!(resp.head_seq >= through.unwrap_or(cursor), "event log behind requested sequence");
             anyhow::ensure!(!resp.events.is_empty() || cursor == resp.head_seq, "incomplete event page");
+            let mut last_hash = None;
             for ev in resp.events {
+                if ev.seq == resp.head_seq {
+                    anyhow::ensure!(ev.event_hash == resp.head_event_hash, "event log head mismatch");
+                }
+                last_hash = Some(ev.event_hash);
                 anyhow::ensure!(
                     ev.header.space_id == space_id && cursor.checked_add(1) == Some(ev.seq)
                         && ev.seq <= through.unwrap_or(resp.head_seq),
@@ -2283,7 +2305,12 @@ impl ClientEngine {
                 cursor = ev.seq;
             }
             self.db.set_sync_cursor(&space_id, cursor)?;
-            if through == Some(cursor) { break; }
+            if through == Some(cursor) {
+                if let Some(hash) = last_hash {
+                    self.check_event_log_head(&space_id, cursor, &hash, true)?;
+                }
+                break;
+            }
             if cursor == resp.head_seq {
                 // Pin only a head we actually reached, never a later racing append.
                 self.check_event_log_head(&space_id, cursor, &resp.head_event_hash, true)?;
@@ -2367,6 +2394,15 @@ impl ClientEngine {
         Ok(())
     }
 
+    fn predecessor_matches(&self, space: SpaceId, cursor: u64, previous: &str) -> anyhow::Result<bool> {
+        let prior = self.db.get_event_log_head(&space)?;
+        Ok(if cursor == 0 {
+            previous == Hash32::ZERO.to_hex() && prior.is_none()
+        } else {
+            prior.as_ref().is_some_and(|(n,h)| *n == cursor && h == previous)
+        })
+    }
+
     pub(crate) async fn receive_committed(&self, ev: &SignedEncryptedEvent,
         previous: &str, team_hash: Option<&str>) -> anyhow::Result<(bool, Option<EventPayload>)> {
         let space = ev.header.space_id;
@@ -2377,12 +2413,8 @@ impl ClientEngine {
                 "conflicting event at sequence {}", ev.seq);
             return Ok((false, None));
         }
-        let prior = self.db.get_event_log_head(&space)?;
-        let continuous = cursor.checked_add(1) == Some(ev.seq) && if cursor == 0 {
-            previous == Hash32::ZERO.to_hex() && prior.is_none()
-        } else {
-            prior.as_ref().is_some_and(|(n,h)| *n == cursor && h == previous)
-        };
+        let continuous = cursor.checked_add(1) == Some(ev.seq)
+            && self.predecessor_matches(space, cursor, previous)?;
         if !continuous {
             // Never advance from the server-assigned sequence alone. Recover
             // through the normal log, including verified state for missed rows.
@@ -2425,6 +2457,7 @@ impl ClientEngine {
         if ev.seq > cursor.saturating_add(1) {
             self.replay_locked(space_id, cursor, Some(ev.seq - 1)).await?;
         }
+        if let SpaceId::Team(id) = space_id { self.refresh_team(&id).await?; }
         self.apply_verified_locked(ev, false).await
     }
 
@@ -2445,7 +2478,10 @@ impl ClientEngine {
             return Ok((false, None));
         }
         if let SpaceId::Team(tid) = space_id {
-            if !live { self.refresh_team(&tid).await?; }
+            if !live && (self.current_team_link_seq(space_id) == 0
+                || ev.header.team_link_seq > self.current_team_link_seq(space_id)) {
+                self.refresh_team(&tid).await?;
+            }
         }
 
         // 1. Resolve and verify author's User SigChain (re-fetch if device not yet cached)
@@ -2565,6 +2601,27 @@ impl ClientEngine {
     ) -> anyhow::Result<()> {
         self.refresh_team(&team_id).await?;
         let user_st = self.fetch_and_verify_user(&sender_user_id).await?;
+        self.check_ephemeral(team_id, epoch, sender_user_id, sender_device_id, envelope, signature, &user_st)
+    }
+
+    pub(crate) async fn accept_ephemeral_at(&self, team: &(u64, String), sender_hash: &str,
+        id: TeamId, epoch: u32, sender: UserId, device: DeviceId, envelope: &EncryptedEnvelope,
+        signature: &HybridSignature) -> anyhow::Result<()> {
+        if !self.matches_team(id, team.0, &team.1) { self.refresh_team(&id).await?; }
+        anyhow::ensure!(self.matches_team(id, team.0, &team.1), "stale room membership");
+        let cached = self.user_cache.read().unwrap().get(&sender)
+            .filter(|u| u.head_hash.to_hex() == sender_hash).cloned();
+        let user = match cached {
+            Some(u) => u,
+            None => self.fetch_and_verify_user(&sender).await?,
+        };
+        anyhow::ensure!(user.head_hash.to_hex() == sender_hash, "stale room sender");
+        self.check_ephemeral(id, epoch, sender, device, envelope, signature, &user)
+    }
+
+    fn check_ephemeral(&self, team_id: TeamId, epoch: u32, sender_user_id: UserId,
+        sender_device_id: DeviceId, envelope: &EncryptedEnvelope, signature: &HybridSignature,
+        user_st: &VerifiedUserState) -> anyhow::Result<()> {
         let pk = user_st
             .device_sign_key(&sender_device_id)
             .ok_or_else(|| anyhow::anyhow!("ephemeral sender device not active"))?;
@@ -2873,6 +2930,12 @@ impl ClientEngine {
             Err(_) => return,
         };
         let tid_str = msg.team_id.clone();
+        let notify = msg.sender_user_id != self.user_id().encode() && msg.sender_user_id != "reminder";
+        let data = serde_json::json!({
+            "type":"ephemeral", "row":msg, "channel_id":msg.room_name,
+            "author_id":msg.sender_user_id, "timestamp_ms":msg.timestamp_ms,
+            "snippet":msg.body.chars().take(140).collect::<String>(), "is_ephemeral":true,
+        });
         let mut buf = self.ephemeral_buf.lock().unwrap();
         let q = buf.entry((tid, msg.room_name.clone())).or_default();
         q.push_back(msg);
@@ -2880,7 +2943,8 @@ impl ClientEngine {
             q.pop_front();
         }
         drop(buf);
-        self.notify_ui("ephemeral", &tid_str);
+        self.notify_ui_payload(if notify { "chat_message" } else { "space_change" },
+            &tid_str, Some(data.to_string()));
     }
 
     pub async fn create_channel(

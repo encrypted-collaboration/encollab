@@ -478,6 +478,7 @@ async fn team_sigchain_commit(
             added_users.push(target_user_id);
         }
     }
+    let _ordered = state.hub.order_space(SpaceId::Team(req.team_id)).await;
     let (merkle_root, leaf_idx, new_seq, removed_users) =
         state.store.commit_team_link(&uid, &req.team_id, req.link)?;
     // Immediately notify existing members, newly added members, and evict removed members
@@ -518,10 +519,12 @@ async fn sync_append(
 ) -> Result<Response, ApiError> {
     let (uid, did, _) = require_auth(&state, &peer)?;
     let req: AppendEventsRequest = decode_cbor(&body)?;
+    let _ordered = state.hub.order_space(req.space_id).await;
     let (committed, head_seq, mut previous_hash, team_hash) = state
         .store
         .append_for_delivery(&uid, &did, &req.space_id, req.events)?;
     let assigned_seqs: Vec<u64> = committed.iter().map(|e| e.seq).collect();
+    let predecessor = previous_hash.clone();
     for ev in committed {
         let next = ev.event_hash.to_hex();
         state.hub.broadcast_space(req.space_id, RealtimeServerFrame::NewEvent {
@@ -530,6 +533,7 @@ async fn sync_append(
         previous_hash = next;
     }
     cbor_resp(&AppendEventsResponse {
+        predecessor,
         assigned_seqs,
         head_seq,
     })
@@ -655,6 +659,7 @@ async fn git_cas_ref(
 ) -> Result<Response, ApiError> {
     let (uid, did, _) = require_auth(&state, &peer)?;
     let req: GitCasRefRequest = decode_cbor(&body)?;
+    let _ordered = state.hub.order_space(SpaceId::Team(req.new_head.team_id)).await;
     let head = Box::new(req.new_head.clone());
     let (resp, team_hash) = state.store.git_cas_update_ref(&uid, &did, req)?;
     if resp.accepted {
@@ -770,6 +775,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
             if let Ok(frame) = from_cbor::<RealtimeClientFrame>(&data) {
                 match frame {
                     RealtimeClientFrame::SubscribeSpace { space_id } => {
+                        let _ordered = state.hub.order_space(space_id).await;
                         if state
                             .store
                             .check_space_access(&user_id, &space_id, false)
@@ -807,18 +813,17 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
                         envelope,
                         signature,
                     } => {
-                        if sender_user_id == user_id
-                            && sender_device_id == device_id
-                            && state
-                                .store
-                                .check_space_access(&user_id, &SpaceId::Team(team_id), true)
-                                .is_ok()
+                        if sender_user_id != user_id || sender_device_id != device_id { continue; }
+                        let _ordered = state.hub.order_space(SpaceId::Team(team_id)).await;
+                        if let Ok((team_head, sender_hash)) =
+                            state.store.ephemeral_checkpoint(&user_id, &device_id, team_id)
                         {
                             // NEVER stored on disk — pure RAM relay!
                             state.hub.broadcast_ephemeral(
                                 team_id,
                                 room_hash,
                                 RealtimeServerFrame::EphemeralBroadcast {
+                                    team_head, sender_hash,
                                     team_id,
                                     room_hash,
                                     epoch,

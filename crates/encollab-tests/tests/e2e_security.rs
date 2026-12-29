@@ -3460,6 +3460,23 @@ async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -
     assert_eq!(bob.fetch_decrypted_git_refs(team_id).await?[0].1.target_oid, oid);
     assert_eq!(bob.transport.request_count(), warm);
     assert!(updates.try_recv().is_err());
+    // A lost stream must expire its ref snapshot and recover the log gap
+    // on resubscription even if the server has nothing more to broadcast.
+    rt_bob.close();
+    tokio::task::yield_now().await;
+    alice.send_chat_message(space, "general", "while offline", None, None).await?;
+    let next_oid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    assert!(alice.push_encrypted_git_pack(team_id, "demo", "refs/heads/main",
+        next_oid, b"new", &[], 1).await?.accepted);
+    let rt_bob = encollab_client::RealtimeHandle::connect(bob.clone()).await?;
+    rt_bob.subscribe_space(space);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while bob.db.get_sync_cursor(&space).unwrap() < start + 9 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await?;
+    assert_eq!(bob.fetch_decrypted_git_refs(team_id).await?[0].1.target_oid, next_oid);
+    assert!(bob.db.list_messages(&space, "general", 20)?.iter().any(|m| m.body_md == "while offline"));
     let (_applied, rejected) = bob.sync_space(SpaceId::Team(team_id)).await?;
     let alerts = bob.db.list_security_alerts()?;
     assert_eq!(

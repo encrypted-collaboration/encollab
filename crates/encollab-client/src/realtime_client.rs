@@ -141,6 +141,10 @@ impl RealtimeHandle {
                             }
                             Err(e) => {
                                 engine_rx.forget_live(event.header.space_id);
+                                if e.is::<rusqlite::Error>() || e.is::<crate::transport::TransportError>() {
+                                    warn!("retrying interrupted delivery on reconnect: {e}");
+                                    break;
+                                }
                                 warn!("realtime rejected invalid event: {}", e);
                                 let _ = engine_rx.db.record_security_alert(
                                     &space_str,
@@ -230,6 +234,7 @@ impl RealtimeHandle {
                         engine_rx.notify_ui("inbox", &engine_rx.user_id().encode());
                     }
                     RealtimeServerFrame::EphemeralBroadcast {
+                        team_head, sender_hash,
                         team_id,
                         room_hash,
                         epoch,
@@ -243,7 +248,7 @@ impl RealtimeHandle {
                         let Some(room_name) = room_name else { continue };
 
                         if engine_rx
-                            .accept_ephemeral_broadcast(
+                            .accept_ephemeral_at(&team_head, &sender_hash,
                                 team_id,
                                 epoch,
                                 sender_user_id,
@@ -283,31 +288,10 @@ impl RealtimeHandle {
                                     );
                                 } else {
                                     let ts_ms = chrono::Utc::now().timestamp_millis();
-                                    let snippet: String = body.chars().take(140).collect();
-                                    let room_for_notif = room_name.clone();
                                     engine_rx.record_ephemeral_in_ram(EphemeralMessageView {
-                                        team_id: team_id.encode(),
-                                        room_name,
-                                        sender_user_id: sender_user_id.encode(),
-                                        body,
-                                        timestamp_ms: ts_ms,
+                                        team_id: team_id.encode(), room_name,
+                                        sender_user_id: sender_user_id.encode(), body, timestamp_ms:ts_ms,
                                     });
-                                    if sender_user_id != engine_rx.user_id() {
-                                        let notif = serde_json::json!({
-                                            "channel_id": room_for_notif,
-                                            "message_id": serde_json::Value::Null,
-                                            "parent_message_id": serde_json::Value::Null,
-                                            "author_id": sender_user_id.encode(),
-                                            "snippet": snippet,
-                                            "is_ephemeral": true,
-                                            "timestamp_ms": ts_ms,
-                                        });
-                                        engine_rx.notify_ui_payload(
-                                            "chat_message",
-                                            &team_id.encode(),
-                                            Some(notif.to_string()),
-                                        );
-                                    }
                                 }
                             }
                         }

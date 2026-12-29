@@ -1012,8 +1012,9 @@ function connectLocalWs() {
       const msg = JSON.parse(ev.data);
       if (msg.kind === 'space_change' || msg.kind === 'chat_message') {
         const data = JSON.parse(msg.payload);
-        if (msg.kind === 'space_change' || data.type === 'message') {
+        if (msg.kind === 'space_change' || data.type === 'message' || data.type === 'ephemeral') {
           if (msg.kind === 'chat_message') handleIncomingChatNotification(msg.space_id, data);
+          if (data.notification_only) return;
           const change = [msg.space_id, data];
           if (loadingView) loadingView.push(change);
           else await enqueueChange(change);
@@ -1080,6 +1081,7 @@ function connectLocalWs() {
       }
       if (msg.kind === 'calendar_reminder' && msg.payload) {
         handleCalendarReminder(msg.space_id, JSON.parse(msg.payload));
+        return;
       }
       if (msg.kind === 'alert') {
         showOsNotification('encollab security alert', 'A security alert was recorded.', `alert:${msg.space_id}`);
@@ -1749,7 +1751,10 @@ async function applySpaceChange(space, d) {
   if (space !== state.space) return;
   if (state.tab === 'chat' && v.messages && !state.dm) {
     if (d.type === 'channels') visibleDirectChannels = d.rows;
-    else if (d.type === 'message' && d.channel_id === state.channel) {
+    else if (d.type === 'ephemeral' && d.channel_id === state.channel) {
+      v.eph.push(r);
+      if (v.eph.length > 200) v.eph.shift();
+    } else if (d.type === 'message' && d.channel_id === state.channel) {
       if (state.chatQuery) return showNewVersion(el,'Messages changed · Refresh search');
       replaceRow(v.messages,'message_id',d.message_id,r);
       v.messages.sort((a,b) => a.timestamp_ms-b.timestamp_ms);
@@ -1789,7 +1794,11 @@ async function applySpaceChange(space, d) {
     if (d.type === 'issue' && d.id === id) {
       if (!r) return showNewVersion(el,'Issue deleted · Reload');
       Object.assign(detail,{issue:r,comments:d.comments,activity:d.activity});
-    } else if (d.type === 'links' && d.id === id) detail.links = d.rows;
+    } else if (d.type === 'links') {
+      const change = d.changes.find(([key]) => key === id);
+      if (!change) return;
+      detail.links = change[1];
+    }
     else if (d.type === 'unlink') detail.links = detail.links.filter(l => l.link_id !== d.id);
     else if (d.type === 'git_links') {
       const link = d.links.find(([k]) => k.toUpperCase() === detail.issue.issue_key.toUpperCase());
@@ -2313,6 +2322,13 @@ async function uploadChatFiles(fileList, isThread = false) {
   document.getElementById(isThread ? 'threadIn' : 'chatIn')?.focus();
 }
 
+// Ordinary writes also produce one local projection, even if the remote
+// echo races the POST response. Reload only when the local stream is down.
+function afterChatWrite() {
+  if (state.ws?.readyState !== WebSocket.OPEN || state.chatQuery || !currentView.messages) return render();
+  return refreshChatView(state.dm);
+}
+
 async function saveChatEdit(msgId, channelId) {
   const box = document.getElementById(`editMsgBox-${msgId}`);
   if (!box) return;
@@ -2322,7 +2338,7 @@ async function saveChatEdit(msgId, channelId) {
       method: 'POST', body: JSON.stringify({ channel_id: channelId, body_md: box.value })
     });
     state.editingMsgId = null;
-    render();
+    afterChatWrite();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -2331,7 +2347,7 @@ async function deleteChatMsg(msgId, channelId) {
     if (state.dm) return await directAction(msgId,{kind:'delete'});
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}?channel=${encodeURIComponent(channelId)}`, { method: 'DELETE' });
     if (state.activeThreadId === msgId) state.activeThreadId = null;
-    render(); toast('Message deleted');
+    afterChatWrite(); toast('Message deleted');
   } catch (e) { toast(e.message, true); }
 }
 
@@ -2345,7 +2361,7 @@ async function toggleChatReaction(msgId, emoji, added) {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/react`, {
       method: 'POST', body: JSON.stringify({ channel_id: m?.channel_id || state.channel, emoji, added: finalAdded })
     });
-    render();
+    afterChatWrite();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -2356,7 +2372,7 @@ async function toggleChatPin(msgId, pinned) {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/${encodeURIComponent(msgId)}/pin`, {
       method: 'POST', body: JSON.stringify({ channel_id: m?.channel_id || state.channel, pinned })
     });
-    render(); toast(pinned ? 'Message pinned' : 'Unpinned');
+    afterChatWrite(); toast(pinned ? 'Message pinned' : 'Unpinned');
   } catch (e) { toast(e.message, true); }
 }
 
@@ -2447,10 +2463,12 @@ async function sendChat() {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/messages`, {
       method: 'POST', body: JSON.stringify({ channel_id: state.channel, body_md })
     });
-    if (inp) inp.value = '';
+    const current = document.getElementById('chatIn');
+    if (!current || state.dm || current.value.trim() !== text) return;
+    current.value = '';
     state.chatDraft = '';
     state.chatAttachments = [];
-    render();
+    afterChatWrite();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -2472,11 +2490,13 @@ async function sendThreadReply() {
         also_send_to_channel: also,
       })
     });
-    if (inp) inp.value = '';
+    const current = document.getElementById('threadIn');
+    if (!current || state.dm || current.value.trim() !== text) return;
+    current.value = '';
     state.threadDraft = '';
     state.threadAttachments = [];
     state.threadAlsoChannel = false;
-    await render();
+    await afterChatWrite();
     document.getElementById('threadIn')?.focus();
   } catch (e) { toast(e.message, true); }
 }
@@ -2487,7 +2507,9 @@ async function sendEph() {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/ephemeral`, {
       method: 'POST', body: JSON.stringify({ room: state.channel, body: inp.value })
     });
-    inp.value = ''; render();
+    const current = document.getElementById('ephIn');
+    if (current && current.value === inp.value) current.value = '';
+    afterChatWrite();
   } catch (e) { toast(e.message, true); }
 }
 async function wipeEph() {

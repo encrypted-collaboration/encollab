@@ -561,8 +561,13 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
         }
     });
 
-    while let Some(Ok(_)) = ws_rx.next().await {}
-    send_task.abort();
+    // A lagged broadcast receiver must close the socket so the browser
+    // reconnects and reloads its snapshot instead of going silently stale.
+    let mut sender = send_task;
+    tokio::select! {
+        _ = &mut sender => {}
+        _ = async { while let Some(Ok(_)) = ws_rx.next().await {} } => sender.abort(),
+    }
 }
 
 #[derive(Serialize)]
@@ -1947,7 +1952,9 @@ async fn api_merged_calendar(
         .db
         .list_merged_calendar_events(&[])
         .map_err(internal_err)?;
-    spawn_teams_refresh(st.clone());
+    if !st.engine.is_live(SpaceId::Personal(st.engine.user_id())) {
+        spawn_teams_refresh(st.clone());
+    }
     spawn_known_space_syncs(&st.engine);
     Ok(Json(events))
 }
@@ -2593,7 +2600,9 @@ async fn api_refs_all(
             spaces.push(SpaceId::Team(t.team_id));
         }
     }
-    spawn_teams_refresh(st.clone());
+    if !st.engine.is_live(SpaceId::Personal(st.engine.user_id())) {
+        spawn_teams_refresh(st.clone());
+    }
     let mut out = Vec::new();
     for sp in spaces {
         let sp_str = sp.as_str_id();
