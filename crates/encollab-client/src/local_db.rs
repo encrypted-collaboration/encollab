@@ -348,6 +348,12 @@ impl LocalDb {
         Ok(())
     }
 
+    pub(crate) fn applied_at(&self, space: SpaceId, seq: u64, hash: &Hash32) -> rusqlite::Result<bool> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM applied_events WHERE space_id=?1 AND seq=?2 AND event_hash=?3)",
+            params![space.as_str_id(), seq, hash.to_hex()], |r| r.get(0))
+    }
+
     pub fn has_applied_event(&self, event_hash: &Hash32) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap();
         let found: Option<i64> = conn
@@ -517,6 +523,7 @@ impl LocalDb {
         device: &str,
         counter: u64,
         local_append: bool,
+        advance_live: bool,
     ) -> anyhow::Result<bool> {
         // A replay marker must never survive a failed projection or counter write.
         let mut db = self.conn.lock().unwrap();
@@ -1338,10 +1345,20 @@ impl LocalDb {
             }
         }
 
+        if advance_live {
+            // The engine checked the predecessor while holding the space writer.
+            // Roll back the projection too if a concurrent writer moved the cursor.
+            let cursor: u64 = conn.query_row(
+                "SELECT last_seq FROM sync_cursors WHERE space_id=?1", params![space_key],
+                |r| r.get(0),
+            ).optional()?.unwrap_or(0);
+            anyhow::ensure!(cursor.checked_add(1) == Some(seq), "live cursor moved");
+            conn.execute("INSERT OR REPLACE INTO sync_cursors(space_id,last_seq) VALUES(?1,?2)",
+                params![space_key, seq])?;
+            conn.execute("INSERT OR REPLACE INTO event_log_heads(space_id,head_seq,head_hash) VALUES(?1,?2,?3)",
+                params![space_key, seq, ev_hex])?;
+        }
         conn.commit()?;
-        // Note: `sync_cursors` is advanced strictly by contiguous `sync_space()` fetches,
-        // NEVER by out-of-order local `publish_event()` calls, so concurrent peer events
-        // with lower sequence numbers are never skipped.
         Ok(true)
     }
 
@@ -1496,17 +1513,22 @@ impl LocalDb {
         channel_id: &str,
         limit: u32,
     ) -> rusqlite::Result<Vec<ChatMessageView>> {
+        self.channel_rows(space_id, channel_id, limit, None)
+    }
+
+    pub(crate) fn channel_rows(&self, space_id: &SpaceId, channel_id: &str,
+        limit: u32, message: Option<&str>) -> rusqlite::Result<Vec<ChatMessageView>> {
         let conn = self.conn.lock().unwrap();
         let space_key = space_id.as_str_id();
         let mut stmt = conn.prepare(
             "SELECT message_id, author_id, body_md, reply_to, calendar_invite_json, wall_ms, edited_at_ms, pinned, also_in_channel
              FROM chat_messages
-             WHERE space_id = ?1 AND channel_id = ?2 AND deleted = 0
+             WHERE space_id = ?1 AND channel_id = ?2 AND deleted = 0 AND (?4 IS NULL OR message_id=?4)
              ORDER BY wall_ms ASC, logical ASC, node_id ASC
              LIMIT ?3",
         )?;
         let raw_rows: Vec<_> = stmt
-            .query_map(params![space_key, channel_id, limit as i64], |r| {
+            .query_map(params![space_key, channel_id, limit as i64, message], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1950,13 +1972,19 @@ impl LocalDb {
         &self,
         enabled_spaces: &[String],
     ) -> rusqlite::Result<Vec<CalendarEventView>> {
+        self.calendar_rows(enabled_spaces, None, None)
+    }
+
+    pub(crate) fn calendar_rows(&self, enabled_spaces: &[String], space: Option<&str>,
+        id: Option<&str>) -> rusqlite::Result<Vec<CalendarEventView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT space_id, event_id, invite_uid, title, start_ms, end_ms, timezone, rrule, reminder_minutes, location, description, organizer_id
-             FROM calendar_events WHERE deleted = 0 ORDER BY start_ms ASC",
+             FROM calendar_events WHERE deleted = 0 AND (?1 IS NULL OR space_id=?1)
+             AND (?2 IS NULL OR event_id=?2) ORDER BY start_ms ASC",
         )?;
         let rows: Vec<_> = stmt
-            .query_map([], |r| {
+            .query_map(params![space,id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -2050,16 +2078,21 @@ impl LocalDb {
     }
 
     pub fn list_files(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<FileEntryView>> {
+        self.file_rows(space_id, None, None)
+    }
+
+    pub(crate) fn file_rows(&self, space_id: &SpaceId, path: Option<&str>,
+        version: Option<&str>) -> rusqlite::Result<Vec<FileEntryView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT path, version_id, mime_type,
                     COALESCE(length(CAST(live_text AS BLOB)), total_size),
                     (is_live_doc OR live_text IS NOT NULL),
                     MAX(updated_at_ms, COALESCE(edited_at_ms, updated_at_ms)), author_id
-             FROM current_files WHERE space_id = ?1 ORDER BY path ASC",
+             FROM current_files WHERE space_id = ?1 AND (?2 IS NULL OR path=?2 OR version_id=?3) ORDER BY path ASC",
         )?;
         let rows = stmt
-            .query_map(params![space_id.as_str_id()], |r| {
+            .query_map(params![space_id.as_str_id(),path,version], |r| {
                 Ok(FileEntryView {
                     space_id: space_id.as_str_id(),
                     path: r.get(0)?,

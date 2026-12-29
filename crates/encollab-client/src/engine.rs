@@ -9,6 +9,7 @@ use rand_core::{OsRng, RngCore};
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
 
+mod projection;
 use crate::managed_ui::open_browser;
 use encollab_crypto::{
     aead_decrypt, aead_encrypt, client_blind_invite, from_cbor, open_box, seal_box, to_cbor,
@@ -99,6 +100,15 @@ impl UiPushEvent {
     }
 }
 
+type GitRows = Vec<(SignedGitRefHead, GitRefPlaintextState)>;
+
+#[derive(Default)]
+struct LiveSpace {
+    // A dropped/aborted websocket task automatically expires its snapshots.
+    connection: std::sync::Weak<()>,
+    refs: Option<(Hash32, GitRows)>,
+}
+
 #[derive(Clone)]
 pub struct ClientEngine {
     pub data_dir: PathBuf,
@@ -136,6 +146,8 @@ pub struct ClientEngine {
     // All engine clones share one writer per space. The UI's sync_inflight
     // debounce alone cannot coordinate startup, realtime and local sends.
     event_writers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    live_spaces: Arc<Mutex<HashMap<String, LiveSpace>>>,
+    git_readers: Arc<Mutex<HashMap<TeamId, Arc<tokio::sync::Mutex<()>>>>>,
     /// Last completed background sync time per space, in unix ms.
     last_sync_ms: Arc<Mutex<HashMap<String, i64>>>,
     teams_refresh_inflight: Arc<AtomicBool>,
@@ -479,6 +491,8 @@ impl ClientEngine {
             ui_pending: Arc::new(Mutex::new(VecDeque::new())),
             ui_browser: Arc::new(Mutex::new(Some(url))),
             ui_browser_last_launch: Arc::new(Mutex::new(None)),
+            live_spaces: Default::default(),
+            git_readers: Default::default(),
             event_writers: Arc::new(Mutex::new(HashMap::new())),
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
             last_sync_ms: Arc::new(Mutex::new(HashMap::new())),
@@ -548,7 +562,7 @@ impl ClientEngine {
             }
         }
 
-        if matches!(kind, "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed") {
+        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed") {
             // Invalidation hints must never launch the browser or evict queued alerts.
             let _ = self.ui_tx.send(event);
             return;
@@ -1539,6 +1553,7 @@ impl ClientEngine {
 
     /// Sync `space_id` in the background and notify the local UI when new events apply.
     pub fn spawn_sync_notify(&self, space_id: SpaceId) {
+        if self.is_live(space_id) { return; }
         let key = space_id.as_str_id();
         {
             let now = Utc::now().timestamp_millis();
@@ -2057,7 +2072,13 @@ impl ClientEngine {
         };
         let seq = *seq;
         anyhow::ensure!(seq > 0, "invalid assigned event sequence");
-        // Apply locally right away so UI reflects immediately
+        // Never skip a concurrent append when projecting our own write.
+        let cursor = self.db.get_sync_cursor(&space_id)?;
+        if seq > cursor.saturating_add(1) {
+            self.replay_locked(space_id, cursor, Some(seq - 1)).await?;
+        }
+        anyhow::ensure!(seq == self.db.get_sync_cursor(&space_id)?.saturating_add(1)
+            && seq <= resp.head_seq, "invalid append position");
         self.db.apply_event(
             &space_id,
             seq,
@@ -2069,11 +2090,9 @@ impl ClientEngine {
             &self.device_id().encode(),
             author_seq,
             true,
+            true,
         )?;
-        let kind = if matches!(&payload, EventPayload::ContactsAccepted { .. }) {
-            "contacts_changed"
-        } else { "event" };
-        self.notify_ui(kind, &space_id.as_str_id());
+        self.push_projection(space_id, &payload, self.user_id(), hlc.wall_ms);
         Ok(seq)
     }
 
@@ -2247,7 +2266,7 @@ impl ClientEngine {
                         && ev.seq <= through.unwrap_or(resp.head_seq),
                     "noncontiguous event page after {cursor}"
                 );
-                match self.apply_verified_locked(&ev).await {
+                match self.apply_verified_locked(&ev, false).await {
                     Ok((true, _)) => applied += 1,
                     Ok((false, _)) => {}
                     // Storage failures are retryable. Never skip an event whose
@@ -2306,6 +2325,87 @@ impl ClientEngine {
         Ok(())
     }
 
+    pub(crate) fn is_live(&self, space: SpaceId) -> bool {
+        self.live_spaces.lock().unwrap().get(&space.as_str_id())
+            .is_some_and(|s| s.connection.strong_count() > 0)
+    }
+
+    pub(crate) fn forget_live(&self, space: SpaceId) {
+        self.live_spaces.lock().unwrap().remove(&space.as_str_id());
+    }
+
+    fn matches_team(&self, team: TeamId, seq: u64, hash: &str) -> bool {
+        self.team_cache.read().unwrap().get(&team).is_some_and(|(st, _)|
+            st.head_seq == seq && st.head_hash.to_hex() == hash)
+    }
+
+    pub(crate) async fn space_ready(&self, space: SpaceId, seq: u64, hash: String,
+        team_head: Option<(u64, String)>, connection: &Arc<()>) -> anyhow::Result<()> {
+        let _writer = self.event_writer(space).await;
+        let cursor = self.db.get_sync_cursor(&space)?;
+        if let SpaceId::Team(id) = space {
+            let (n, h) = team_head.ok_or_else(|| anyhow::anyhow!("missing team checkpoint"))?;
+            if !self.matches_team(id, n, &h) {
+                self.refresh_team(&id).await?;
+                anyhow::ensure!(self.matches_team(id, n, &h)
+                    || self.current_team_link_seq(space) > n, "team checkpoint mismatch");
+            }
+        }
+        let pinned = self.db.get_event_log_head(&space)?;
+        // The checkpoint can race a local HTTP commit. Confirm apparent
+        // rollbacks and gaps against the ordered log before trusting the stream.
+        if seq != cursor || (cursor > 0 && pinned != Some((seq, hash))) {
+            let (count, _) = self.replay_locked(space, cursor, None).await?;
+            if count > 0 { self.notify_ui("event", &space.as_str_id()); }
+        }
+        let mut spaces = self.live_spaces.lock().unwrap();
+        let slot = spaces.entry(space.as_str_id()).or_default();
+        let weak = Arc::downgrade(connection);
+        if !slot.connection.ptr_eq(&weak) {
+            *slot = LiveSpace { connection:weak, refs:None };
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn receive_committed(&self, ev: &SignedEncryptedEvent,
+        previous: &str, team_hash: Option<&str>) -> anyhow::Result<(bool, Option<EventPayload>)> {
+        let space = ev.header.space_id;
+        let _writer = self.event_writer(space).await;
+        let cursor = self.db.get_sync_cursor(&space)?;
+        if ev.seq <= cursor {
+            anyhow::ensure!(self.db.applied_at(space, ev.seq, &ev.event_hash)?,
+                "conflicting event at sequence {}", ev.seq);
+            return Ok((false, None));
+        }
+        let prior = self.db.get_event_log_head(&space)?;
+        let continuous = cursor.checked_add(1) == Some(ev.seq) && if cursor == 0 {
+            previous == Hash32::ZERO.to_hex() && prior.is_none()
+        } else {
+            prior.as_ref().is_some_and(|(n,h)| *n == cursor && h == previous)
+        };
+        if !continuous {
+            // Never advance from the server-assigned sequence alone. Recover
+            // through the normal log, including verified state for missed rows.
+            if let SpaceId::Team(id) = space { self.refresh_team(&id).await?; }
+            let (count, _) = self.replay_locked(space, cursor, None).await?;
+            if count > 0 { self.notify_ui("event", &space.as_str_id()); }
+            anyhow::ensure!(self.db.applied_at(space, ev.seq, &ev.event_hash)?,
+                "live event disagrees with ordered log");
+            return Ok((false, None));
+        }
+        if let SpaceId::Team(id) = space {
+            let hash = team_hash.ok_or_else(|| anyhow::anyhow!("missing team head"))?;
+            let n = ev.header.team_link_seq;
+            if !self.matches_team(id, n, hash) {
+                self.refresh_team(&id).await?;
+                anyhow::ensure!(self.matches_team(id, n, hash), "team head mismatch");
+            }
+        }
+        self.check_event_log_head(&space, ev.seq, &ev.event_hash, false)?;
+        anyhow::ensure!(!self.db.has_applied_event(&ev.event_hash)?, "event replay at new sequence");
+        self.apply_verified_locked(ev, true).await
+    }
+
     /// Core client-side security gate: verifies author's User SigChain device key AND
     /// author's Team SigChain `write`/`admin` role at `ev.header.epoch` BEFORE decrypting!
     pub async fn verify_and_apply_event(&self, ev: &SignedEncryptedEvent) -> anyhow::Result<bool> {
@@ -2325,12 +2425,13 @@ impl ClientEngine {
         if ev.seq > cursor.saturating_add(1) {
             self.replay_locked(space_id, cursor, Some(ev.seq - 1)).await?;
         }
-        self.apply_verified_locked(ev).await
+        self.apply_verified_locked(ev, false).await
     }
 
     async fn apply_verified_locked(
         &self,
         ev: &SignedEncryptedEvent,
+        live: bool,
     ) -> anyhow::Result<(bool, Option<EventPayload>)> {
         let space_id = ev.header.space_id;
         let author_uid = ev.header.author_user_id;
@@ -2339,8 +2440,12 @@ impl ClientEngine {
         if hlc_too_far_ahead(&ev.header.hlc, chrono::Utc::now().timestamp_millis()) {
             anyhow::bail!("event HLC is too far in the future");
         }
+        if self.db.has_applied_event(&ev.event_hash)? {
+            anyhow::ensure!(self.db.applied_at(space_id, ev.seq, &ev.event_hash)?, "event moved in log");
+            return Ok((false, None));
+        }
         if let SpaceId::Team(tid) = space_id {
-            self.refresh_team(&tid).await?;
+            if !live { self.refresh_team(&tid).await?; }
         }
 
         // 1. Resolve and verify author's User SigChain (re-fetch if device not yet cached)
@@ -2362,12 +2467,6 @@ impl ClientEngine {
         let author_sign_pk = author_sign_pk.ok_or_else(|| {
             anyhow::anyhow!("author device {} not active in user sigchain", author_did)
         })?;
-
-        // Live delivery can apply an event before sync_space re-fetches it.
-        // Replaying the same hash is a duplicate, not an author-counter regression.
-        if self.db.has_applied_event(&ev.event_hash)? {
-            return Ok((false, None));
-        }
 
         // 2. Verify write authorization for space at epoch
         match space_id {
@@ -2446,8 +2545,9 @@ impl ClientEngine {
             &author_did.encode(),
             ev.header.author_seq,
             false,
+            live,
         )?;
-        if applied && matches!(&payload, EventPayload::ContactsAccepted { .. }) {
+        if applied && !live && matches!(&payload, EventPayload::ContactsAccepted { .. }) {
             self.notify_ui("contacts_changed", &space_id.as_str_id());
         }
         Ok((applied, Some(payload)))
@@ -4054,6 +4154,8 @@ impl ClientEngine {
             )
             .await?;
 
+        // The HTTP reply may win the race with our own stream echo.
+        self.invalidate_refs(team_id);
         if resp.accepted {
             let space = SpaceId::Team(team_id);
             // Index any issue references per-commit inside the encrypted event log
@@ -4124,10 +4226,71 @@ impl ClientEngine {
         Ok(resp)
     }
 
+    async fn git_reader(&self, team: TeamId) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self.git_readers.lock().unwrap().entry(team).or_default().clone();
+        lock.lock_owned().await
+    }
+
+    pub(crate) fn invalidate_refs(&self, team: TeamId) {
+        if let Some(slot) = self.live_spaces.lock().unwrap().get_mut(&team.encode()) {
+            slot.refs = None;
+        }
+    }
+
+    pub(crate) async fn receive_git_head(&self, h: SignedGitRefHead, hash: &str)
+        -> anyhow::Result<()> {
+        let id = h.team_id;
+        let _reader = self.git_reader(id).await;
+        if !self.matches_team(id, h.team_link_seq, hash) {
+            self.refresh_team(&id).await?;
+        }
+        let (verified, ring) = self.team_cache.read().unwrap().get(&id).cloned()
+            .ok_or_else(|| anyhow::anyhow!("unverified team"))?;
+        anyhow::ensure!(verified.head_hash.to_hex() == hash && verified.head_seq == h.team_link_seq
+            && verified.current_ptk_gen == h.epoch, "Git team checkpoint mismatch");
+        let mut rows = self.verify_git_rows(id, vec![h], &verified, &ring).await?;
+        let (head, state) = rows.pop().ok_or_else(|| anyhow::anyhow!("unverified Git ref"))?;
+        let data = serde_json::json!({"type":"git_ref","repo":state.repo_name,
+            "ref_name":state.ref_name,"oid":state.target_oid,"version":head.version});
+        // A single delta cannot stand in for an initial list of all branches.
+        // Only update a complete, live snapshot for the same verified team.
+        if let Some(slot) = self.live_spaces.lock().unwrap().get_mut(&id.encode()) {
+            if let Some((checkpoint, refs)) = &mut slot.refs {
+                if *checkpoint == verified.head_hash {
+                    let index = refs.iter().position(|(old, _)| old.repo_id_hash == head.repo_id_hash
+                        && old.ref_name_hash == head.ref_name_hash);
+                    if let Some(i) = index {
+                        let old = &refs[i].0;
+                        if old.version > head.version { return Ok(()); }
+                        if old.version == head.version {
+                            anyhow::ensure!(old == &head, "conflicting Git ref version");
+                            return Ok(());
+                        }
+                        refs[i] = (head, state);
+                    } else {
+                        refs.push((head, state));
+                    }
+                }
+            }
+        }
+        self.notify_ui_payload("space_change", &id.encode(), Some(data.to_string()));
+        Ok(())
+    }
+
     pub async fn fetch_decrypted_git_refs(
         &self,
         team_id: TeamId,
     ) -> anyhow::Result<Vec<(SignedGitRefHead, GitRefPlaintextState)>> {
+        let _reader = self.git_reader(team_id).await;
+        let cached_head = self.team_cache.read().unwrap().get(&team_id).map(|(t, _)| t.head_hash);
+        let connection = {
+            let spaces = self.live_spaces.lock().unwrap();
+            let slot = spaces.get(&team_id.encode()).filter(|s| s.connection.strong_count() > 0);
+            if let Some((hash, rows)) = slot.and_then(|s| s.refs.as_ref()) {
+                if Some(*hash) == cached_head { return Ok(rows.clone()); }
+            }
+            slot.map(|s| s.connection.clone())
+        };
         // A live membership notification can race the HTTP reply. Only reuse
         // independently verified state matching the exact head read with the refs.
         let url = format!("/v1/git/{}/refs", team_id.encode());
@@ -4152,6 +4315,19 @@ impl ClientEngine {
             break (reply.refs, team, ring);
         };
 
+        let rows = self.verify_git_rows(team_id, heads, &verified, &ring).await?;
+        if let Some(conn) = connection {
+            if let Some(slot) = self.live_spaces.lock().unwrap().get_mut(&team_id.encode()) {
+                if slot.connection.ptr_eq(&conn) && conn.strong_count() > 0 {
+                    slot.refs = Some((verified.head_hash, rows.clone()));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
+    async fn verify_git_rows(&self, team_id: TeamId, heads: Vec<SignedGitRefHead>,
+        verified: &VerifiedTeamState, ring: &BTreeMap<u32, SymKey>) -> anyhow::Result<GitRows> {
         let mut out = Vec::new();
         for h in heads {
             // Verify author's User SigChain + Team SigChain write role at h.epoch!
@@ -4159,7 +4335,8 @@ impl ClientEngine {
                 .user_cache
                 .read()
                 .unwrap()
-                .contains_key(&h.author_user_id)
+                .get(&h.author_user_id)
+                .is_some_and(|u| u.device_sign_key(&h.author_device_id).is_some())
             {
                 self.fetch_and_verify_user(&h.author_user_id).await?;
             }

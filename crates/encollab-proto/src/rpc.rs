@@ -296,7 +296,19 @@ pub enum RealtimeClientFrame {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RealtimeServerFrame {
+    SpaceReady {
+        space_id: SpaceId,
+        seq: u64,
+        hash: String,
+        team_head: Option<(u64, String)>,
+    },
+    GitRefChanged {
+        head: Box<SignedGitRefHead>,
+        team_hash: String,
+    },
     NewEvent {
+        previous_hash: String,
+        team_hash: Option<String>,
         event: SignedEncryptedEvent,
     },
     TeamMembershipChanged {

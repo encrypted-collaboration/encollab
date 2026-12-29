@@ -518,12 +518,16 @@ async fn sync_append(
 ) -> Result<Response, ApiError> {
     let (uid, did, _) = require_auth(&state, &peer)?;
     let req: AppendEventsRequest = decode_cbor(&body)?;
-    let (committed, head_seq) = state
+    let (committed, head_seq, mut previous_hash, team_hash) = state
         .store
-        .append_events(&uid, &did, &req.space_id, req.events)?;
+        .append_for_delivery(&uid, &did, &req.space_id, req.events)?;
     let assigned_seqs: Vec<u64> = committed.iter().map(|e| e.seq).collect();
     for ev in committed {
-        state.hub.broadcast_event(ev);
+        let next = ev.event_hash.to_hex();
+        state.hub.broadcast_space(req.space_id, RealtimeServerFrame::NewEvent {
+            event: ev, previous_hash, team_hash: team_hash.clone(),
+        });
+        previous_hash = next;
     }
     cbor_resp(&AppendEventsResponse {
         assigned_seqs,
@@ -651,7 +655,12 @@ async fn git_cas_ref(
 ) -> Result<Response, ApiError> {
     let (uid, did, _) = require_auth(&state, &peer)?;
     let req: GitCasRefRequest = decode_cbor(&body)?;
-    let resp = state.store.git_cas_update_ref(&uid, &did, req)?;
+    let head = Box::new(req.new_head.clone());
+    let (resp, team_hash) = state.store.git_cas_update_ref(&uid, &did, req)?;
+    if resp.accepted {
+        state.hub.broadcast_space(SpaceId::Team(head.team_id),
+            RealtimeServerFrame::GitRefChanged { head, team_hash });
+    }
     cbor_resp(&resp)
 }
 
@@ -745,8 +754,7 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
     let send_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             // Long-lived sockets may outlast device authorization.
-            if matches!(&frame, RealtimeServerFrame::DirectDelivery { .. })
-                && store.verify_active_device(&user_id, &device_id).is_err() {
+            if store.verify_active_device(&user_id, &device_id).is_err() {
                 break;
             }
             if let Ok(bytes) = to_cbor(&frame) {
@@ -768,6 +776,11 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
                             .is_ok()
                         {
                             state.hub.subscribe_space(conn_id, space_id);
+                            if let Ok(frame) = state.store.space_checkpoint(&user_id, space_id) {
+                                state.hub.send_checkpoint(conn_id, frame);
+                            } else {
+                                state.hub.unsubscribe_space(conn_id, space_id);
+                            }
                         }
                     }
                     RealtimeClientFrame::UnsubscribeSpace { space_id } => {

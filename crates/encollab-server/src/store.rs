@@ -944,13 +944,45 @@ impl ServerStore {
     // Event Log, Issue Sequence Allocator & Snapshots
     // ========================================================================
 
+    fn team_checkpoint(conn: &Connection, id: TeamId) -> StoreResult<(u64, String)> {
+        Ok(conn.query_row(
+            "SELECT sigchain_head_seq, sigchain_head_hash FROM teams WHERE team_id=?1 AND deleted=0",
+            params![id.encode()], |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    // Sample after registering the subscription. Concurrent appends may also
+    // arrive as frames, but there is no gap between the snapshot and the stream.
+    pub fn space_checkpoint(&self, caller: &UserId, space: SpaceId)
+        -> StoreResult<encollab_proto::RealtimeServerFrame> {
+        let conn = self.conn.lock().unwrap();
+        check_space_access_locked(&conn, caller, &space, false)?;
+        let (seq, hash) = conn.query_row(
+            "SELECT seq, event_hash FROM space_events WHERE space_id=?1 ORDER BY seq DESC LIMIT 1",
+            params![space.as_str_id()], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()?.unwrap_or((0, Hash32::ZERO.to_hex()));
+        let team_head = match space {
+            SpaceId::Team(id) => Some(Self::team_checkpoint(&conn, id)?),
+            SpaceId::Personal(_) => None,
+        };
+        Ok(encollab_proto::RealtimeServerFrame::SpaceReady { space_id:space, seq, hash, team_head })
+    }
+
     pub fn append_events(
+        &self, caller: &UserId, caller_device: &DeviceId, space_id: &SpaceId,
+        events: Vec<SignedEncryptedEvent>,
+    ) -> StoreResult<(Vec<SignedEncryptedEvent>, u64)> {
+        let (events, seq, ..) = self.append_for_delivery(caller, caller_device, space_id, events)?;
+        Ok((events, seq))
+    }
+
+    pub fn append_for_delivery(
         &self,
         caller: &UserId,
         caller_device: &DeviceId,
         space_id: &SpaceId,
         mut events: Vec<SignedEncryptedEvent>,
-    ) -> StoreResult<(Vec<SignedEncryptedEvent>, u64)> {
+    ) -> StoreResult<(Vec<SignedEncryptedEvent>, u64, String, Option<String>)> {
         let mut db = self.conn.lock().unwrap();
         let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_space_access_locked(&conn, caller, space_id, true)?;
@@ -966,6 +998,15 @@ impl ServerStore {
 
         let now = Utc::now().timestamp_millis();
         let mut total_bytes: i64 = 0;
+
+        let previous = if head_seq == 0 { Hash32::ZERO.to_hex() } else {
+            conn.query_row("SELECT event_hash FROM space_events WHERE space_id=?1 AND seq=?2",
+                params![space_key, head_seq], |r| r.get(0))?
+        };
+        let team_hash = match space_id {
+            SpaceId::Team(id) => Some(Self::team_checkpoint(&conn, *id)?.1),
+            SpaceId::Personal(_) => None,
+        };
 
         // This also covers databases created before counter enforcement. Use
         // the per-author index, not a scan of the entire encrypted log.
@@ -1013,7 +1054,7 @@ impl ServerStore {
 
         add_space_bytes_locked(&conn, space_id, total_bytes)?;
         conn.commit()?;
-        Ok((events, head_seq))
+        Ok((events, head_seq, previous, team_hash))
     }
 
     pub fn fetch_events(
@@ -1215,7 +1256,7 @@ impl ServerStore {
         caller: &UserId,
         caller_device: &DeviceId,
         req: GitCasRefRequest,
-    ) -> StoreResult<GitCasRefResponse> {
+    ) -> StoreResult<(GitCasRefResponse, String)> {
         let conn = self.conn.lock().unwrap();
         let team_id = req.new_head.team_id;
         check_space_access_locked(&conn, caller, &SpaceId::Team(team_id), true)?;
@@ -1241,10 +1282,10 @@ impl ServerStore {
             .unwrap_or(0) as u64;
 
         if current_ver != req.expected_version {
-            return Ok(GitCasRefResponse {
+            return Ok((GitCasRefResponse {
                 accepted: false,
                 current_version: current_ver,
-            });
+            }, String::new()));
         }
         if req.new_head.version != current_ver + 1 {
             return Err(StoreError::BadRequest(
@@ -1252,6 +1293,7 @@ impl ServerStore {
             ));
         }
         self.verify_git_ref_locked(&conn, &req.new_head)?;
+        let team_hash = Self::team_checkpoint(&conn, team_id)?.1;
 
         let raw = to_cbor(&req.new_head)?;
         conn.execute(
@@ -1268,10 +1310,10 @@ impl ServerStore {
                 Utc::now().timestamp_millis()
             ],
         )?;
-        Ok(GitCasRefResponse {
+        Ok((GitCasRefResponse {
             accepted: true,
             current_version: req.new_head.version,
-        })
+        }, team_hash))
     }
 
     pub fn git_list_refs(

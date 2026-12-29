@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use tokio::sync::mpsc;
 
 use encollab_crypto::{DeviceId, Hash32, TeamId, UserId};
-use encollab_proto::{RealtimeServerFrame, SignedEncryptedEvent, SpaceId};
+use encollab_proto::{RealtimeServerFrame, SpaceId};
 
 type ConnId = u64;
 
@@ -96,14 +96,16 @@ impl RealtimeHub {
         broadcast_presence_locked(&inner, team_id, room_hash);
     }
 
-    pub fn broadcast_event(&self, event: SignedEncryptedEvent) {
-        let inner = self.inner.lock().unwrap();
-        let space = event.header.space_id;
-        for c in inner.conns.values() {
+    pub fn send_checkpoint(&self, id: ConnId, frame: RealtimeServerFrame) {
+        if let Some(c) = self.inner.lock().unwrap().conns.get(&id) {
+            let _ = c.tx.send(frame);
+        }
+    }
+
+    pub fn broadcast_space(&self, space: SpaceId, frame: RealtimeServerFrame) {
+        for c in self.inner.lock().unwrap().conns.values() {
             if c.spaces.contains(&space) {
-                let _ = c.tx.send(RealtimeServerFrame::NewEvent {
-                    event: event.clone(),
-                });
+                let _ = c.tx.send(frame.clone());
             }
         }
     }

@@ -60,6 +60,7 @@ impl RealtimeHandle {
         let tx_sub = tx.clone();
 
         let join_handle = tokio::spawn(async move {
+            let connection = Arc::new(());
             let writer = tokio::spawn(async move {
                 loop {
                     let frame = match tokio::time::timeout(std::time::Duration::from_secs(90), rx.recv()).await {
@@ -96,20 +97,28 @@ impl RealtimeHandle {
                     continue;
                 };
                 let Ok(frame) = from_cbor::<RealtimeServerFrame>(&data) else {
-                    continue;
+                    break;
                 };
                 debug!("received realtime frame {:?}", std::mem::discriminant(&frame));
                 match frame {
-                    RealtimeServerFrame::NewEvent { event } => {
+                    RealtimeServerFrame::SpaceReady { space_id, seq, hash, team_head } => {
+                        if let Err(e) = engine_rx.space_ready(space_id, seq, hash, team_head, &connection).await {
+                            engine_rx.forget_live(space_id);
+                            warn!("subscription recovery failed: {e}");
+                            break;
+                        }
+                    }
+                    RealtimeServerFrame::GitRefChanged { head, team_hash } => {
+                        let team = head.team_id;
+                        if let Err(e) = engine_rx.receive_git_head(*head, &team_hash).await {
+                            engine_rx.invalidate_refs(team);
+                            warn!("invalid Git update: {e}");
+                        }
+                    }
+                    RealtimeServerFrame::NewEvent { event, previous_hash, team_hash } => {
                         let space_str = event.header.space_id.as_str_id();
                         let author_uid = event.header.author_user_id;
-                        if let SpaceId::Team(team_id) = event.header.space_id {
-                            if let Err(e) = engine_rx.refresh_team(&team_id).await {
-                                warn!("realtime team refresh failed: {}", e);
-                                continue;
-                            }
-                        }
-                        match engine_rx.verify_and_apply_event_with_payload(&event).await {
+                        match engine_rx.receive_committed(&event, &previous_hash, team_hash.as_deref()).await {
                             Ok((applied, payload_opt)) => {
                                 if applied {
                                     if let Some(encollab_proto::EventPayload::ChannelCreate {
@@ -125,57 +134,13 @@ impl RealtimeHandle {
                                         }
                                     }
                                 }
-                                if applied && author_uid != engine_rx.user_id() {
-                                    if let Some(payload) = payload_opt {
-                                        let notif = match payload {
-                                            encollab_proto::EventPayload::ChatMessage {
-                                                channel_id,
-                                                message_id,
-                                                body_md,
-                                                reply_to,
-                                                ..
-                                            } => Some(serde_json::json!({
-                                                "channel_id": channel_id,
-                                                "message_id": message_id,
-                                                "parent_message_id": reply_to,
-                                                "author_id": author_uid.encode(),
-                                                "snippet": body_md.chars().take(140).collect::<String>(),
-                                                "is_ephemeral": false,
-                                                "timestamp_ms": event.header.hlc.wall_ms,
-                                            })),
-                                            encollab_proto::EventPayload::ChatThreadReply {
-                                                channel_id,
-                                                message_id,
-                                                parent_message_id,
-                                                body_md,
-                                                ..
-                                            } => Some(serde_json::json!({
-                                                "channel_id": channel_id,
-                                                "message_id": message_id,
-                                                "parent_message_id": parent_message_id,
-                                                "author_id": author_uid.encode(),
-                                                "snippet": body_md.chars().take(140).collect::<String>(),
-                                                "is_ephemeral": false,
-                                                "timestamp_ms": event.header.hlc.wall_ms,
-                                            })),
-                                            _ => None,
-                                        };
-                                        if let Some(val) = notif {
-                                            engine_rx.notify_ui_payload(
-                                                "chat_message",
-                                                &space_str,
-                                                Some(val.to_string()),
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                }
-                                engine_rx.notify_ui("event", &space_str);
-                                if applied {
-                                    let _ = engine_rx.sync_space(event.header.space_id).await;
+                                if let (true, Some(payload)) = (applied, payload_opt) {
+                                    engine_rx.push_projection(event.header.space_id, &payload, author_uid,
+                                        event.header.hlc.wall_ms);
                                 }
                             }
                             Err(e) => {
+                                engine_rx.forget_live(event.header.space_id);
                                 warn!("realtime rejected invalid event: {}", e);
                                 let _ = engine_rx.db.record_security_alert(
                                     &space_str,
@@ -187,6 +152,7 @@ impl RealtimeHandle {
                     }
                     RealtimeServerFrame::TeamMembershipChanged { team_id, .. } => {
                         let space = SpaceId::Team(team_id);
+                        engine_rx.forget_live(space);
                         let _ =
                             tx_sub.send(RealtimeClientFrame::SubscribeSpace { space_id: space });
                         if let Err(e) = engine_rx.sync_space(space).await {
@@ -201,6 +167,7 @@ impl RealtimeHandle {
                     }
                     RealtimeServerFrame::TeamAccessRevoked { team_id } => {
                         info!("live notification: access revoked for team {}", team_id);
+                        engine_rx.forget_live(SpaceId::Team(team_id));
                         engine_rx.invalidate_file_cache(SpaceId::Team(team_id)).await;
                         revoked_rx.lock().unwrap().push(team_id);
                         // Wipe any RAM-only ephemeral chat buffers for this team
