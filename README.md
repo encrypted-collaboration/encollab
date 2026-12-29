@@ -7,7 +7,24 @@
 
 ---
 
-## Quick Deploy (Prebuilt Releases)
+## Running with Docker
+
+Use the official images, server:
+
+```bash
+# 1. Prepare server by generating an owner invite code
+docker run -v encollab_server:/data encollab/server admin invite-create --role owner
+# 2. Run server
+docker run -p 8443:8443 -v encollab_server:/data encollab/server
+```
+
+And client:
+
+```bash
+docker run -p 8080:8080 -v encollab_client:/data encollab/client
+```
+
+## Binary Release Deployment
 
 Download only the **client** or **server** archive for your platform from the **GitHub Releases** page, or from the matching `encollab-client` / `encollab-server` workflow artifact. Verify downloads with `SHA256SUMS.txt`, `SHA256SUMS-client.txt`, or `SHA256SUMS-server.txt` if desired.
 
@@ -294,14 +311,12 @@ Existing passphrase-protected clients can also enable/disable **Endpoint Auto-Un
 
 ---
 
-## Running with Docker (Unprivileged)
-
-Both images run as non-root users and require no `FUSE`, `CAP_SYS_ADMIN`, or privileged flags.
+## Building Docker images
 
 ```bash
 # Build images
-docker build -f docker/Dockerfile.server -t encollab-server:latest .
-docker build -f docker/Dockerfile.client -t encollab-client:latest .
+docker build -f docker/Dockerfile.server -t encollab/server:latest .
+docker build -f docker/Dockerfile.client -t encollab/client:latest .
 
 # 1. Start the server
 docker run -d --name encollab-server \

@@ -1,0 +1,6 @@
+FROM scratch
+COPY musl-encollab-client /encollab-client
+EXPOSE 8080
+VOLUME ["/data"]
+ENTRYPOINT ["/encollab-client"]
+CMD ["serve"]
