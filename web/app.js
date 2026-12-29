@@ -1018,6 +1018,26 @@ function connectLocalWs() {
         await syncDirectHeads();
         if (state.tab !== 'chat' || !state.dm) return;
       }
+      if (msg.kind === 'profile_changed' && msg.payload) {
+        const row = JSON.parse(msg.payload);
+        const uid = msg.space_id;
+        if ((profileCache.get(uid)?.id || 0) >= row.id) return;
+        profileCache.set(uid, {id:row.id, at:Date.now(), value:Promise.resolve(row)});
+        for (const avatar of document.querySelectorAll('[data-profile], #myAvatar')) {
+          if ((avatar.dataset.profile || state.me.user_id) === uid) paintProfile(avatar,row).catch(()=>{});
+        }
+        const status = document.getElementById('dmStatus');
+        if (status && state.dm === uid) status.textContent = row.text;
+        return;
+      }
+      if ((msg.kind === 'direct_changed' || msg.kind === 'chat_message') && msg.payload) {
+        const data = JSON.parse(msg.payload);
+        if (data.direct_peer && data.row) {
+          if (msg.kind === 'chat_message') handleIncomingChatNotification(msg.space_id, data);
+          await acceptDirect(data.direct_peer, data);
+          return;
+        }
+      }
       if (msg.kind === 'profile_changed') {
         profileCache.delete(msg.space_id);
         hydrateProfiles(document);
@@ -1089,7 +1109,10 @@ function handleIncomingChatNotification(spaceId, data) {
     : !state.dm && viewingSameSpace && state.channel === data.channel_id;
   const viewingSameThread = !data.parent_message_id || (viewingSameChan && state.activeThreadId === data.parent_message_id);
   const activelyReading = !document.hidden && viewingSameChan && (data.is_ephemeral || viewingSameThread);
-  if (activelyReading) return;
+  if (activelyReading) {
+    if (data.row?.action?.kind === 'react') toast(resolveName(data.author_id)+' · '+data.snippet);
+    return;
+  }
 
   const notif = {
     id: data.message_id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1691,6 +1714,16 @@ function getRootThreadId(m, byId) {
   return cur.message_id;
 }
 
+function reactionButtons(m) {
+  const reactionsHtml = (m.reactions || []).map(([emoji, users]) => {
+    const mine = users.includes(state.me.user_id);
+    const who = users.map(u => resolveName(u)).join(', ');
+    return `<button type="button" class="react-pill ${mine ? 'mine' : ''}" title="${esc(who)}" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(emoji)}" data-added="${!mine}">${esc(emoji)} ${users.length}</button>`;
+  }).join('');
+  return `${reactionsHtml}
+        ${reactionsHtml ? `<button type="button" class="react-pill" title="Add any emoji" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">+</button>` : ''}`;
+}
+
 function renderChatMsgCard(m, opts) {
   const { grouped, q, threadRepliesMap, isInThreadPanel } = opts;
   const authorName = resolveName(m.author_id);
@@ -1701,11 +1734,6 @@ function renderChatMsgCard(m, opts) {
   const parent = m.reply_to ? byId.get(m.reply_to) : null;
   const threadReplies = !isInThreadPanel ? (threadRepliesMap.get(m.message_id) || []) : [];
 
-  const reactionsHtml = (m.reactions || []).map(([emoji, users]) => {
-    const mine = users.includes(state.me.user_id);
-    const who = users.map(u => resolveName(u)).join(', ');
-    return `<button type="button" class="react-pill ${mine ? 'mine' : ''}" title="${esc(who)}" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(emoji)}" data-added="${!mine}">${esc(emoji)} ${users.length}</button>`;
-  }).join('');
 
   return `
   <div class="msg-item ${grouped ? 'msg-grouped' : ''} ${m.pinned ? 'msg-pinned' : ''}" id="${isInThreadPanel ? 'tmsg-' : 'msg-'}${esc(m.message_id)}">
@@ -1753,11 +1781,7 @@ function renderChatMsgCard(m, opts) {
           <button type="button" class="sm danger" data-chat-action="rsvp" data-msg="${esc(m.message_id)}" data-status="declined">Decline</button>
         </div>
       </div>` : ''}
-    ${(reactionsHtml || !isInThreadPanel) ? `
-      <div class="react-row">
-        ${reactionsHtml}
-        ${reactionsHtml ? `<button type="button" class="react-pill" title="Add any emoji" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">+</button>` : ''}
-      </div>` : ''}
+    <div class="react-row">${reactionButtons(m)}</div>
     ${(!isInThreadPanel && threadReplies.length) ? `
       <div>
         <button type="button" class="sm thread-pill" data-chat-action="open-thread" data-msg="${esc(m.message_id)}">
@@ -1767,17 +1791,19 @@ function renderChatMsgCard(m, opts) {
   </div>`;
 }
 
-async function renderChat(el) {
+let visibleDirectChannels = [];
+async function renderChat(el, fromMemory = false) {
   const version = ++chatVersion;
   const peer = state.dm;
-  const channels = await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`).catch(e => { if (peer) return []; throw e; });
+  const channels = fromMemory ? visibleDirectChannels : await api(`/api/spaces/${encodeURIComponent(state.space)}/channels`).catch(e => { if (peer) return []; throw e; });
   if (version !== chatVersion || state.tab !== 'chat') return;
   if (!channels.some(c => c.channel_id === state.channel)) channels.unshift({ channel_id: 'general', name: 'general', topic: '' });
   const curChan = peer ? {name:resolveName(peer),topic:'Direct message · Encrypted attachments up to 8 MiB'} : channels.find(c => c.channel_id === state.channel) || { channel_id: state.channel, name: state.channel, topic: '' };
   window._curChan = curChan;
   if (!peer) markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
   const q = state.chatQuery.trim();
-  const msgs = peer ? (await loadDirect(peer)).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : q
+  if (peer) visibleDirectChannels = channels;
+  const msgs = peer ? (fromMemory ? [...directHistory.get(peer).messages.values()] : await loadDirect(peer)).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : q
     ? await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/search?q=${encodeURIComponent(q)}`)
     : await api(`/api/spaces/${encodeURIComponent(state.space)}/messages?channel=${encodeURIComponent(state.channel)}`);
   const isTeam = !peer && state.space.startsWith('t1');
@@ -5270,11 +5296,11 @@ async function paintProfile(node, profile) {
   if (revision===node.profileRevision) node.replaceChildren(canvas);
 }
 
-async function hydrateProfiles(el) {
+async function hydrateProfiles(el, cachedOnly = false) {
   if (!state.me) return;
   const allowed = new Set([state.me.user_id, ...acceptedPeers(), ...directHeads.keys()]);
   const status = document.getElementById('dmStatus');
-  if (state.dm && status) {
+  if (state.dm && status && !cachedOnly) {
     const peer = state.dm;
     profileFor(peer).then(p=>{ if (status.isConnected && state.dm===peer) status.textContent=p.text; }).catch(()=>{});
   }
@@ -5282,7 +5308,8 @@ async function hydrateProfiles(el) {
   for (const avatar of avatars) {
     const uid = avatar.dataset.profile || state.me.user_id;
     if (!allowed.has(uid) || !avatar.isConnected) continue;
-    try { await paintProfile(avatar, await profileFor(uid)); } catch { /* keep initials */ }
+    if (cachedOnly && !profileCache.has(uid)) continue;
+    try { await paintProfile(avatar, await (cachedOnly ? profileCache.get(uid).value : profileFor(uid))); } catch { /* keep initials */ }
   }
 }
 
@@ -5381,9 +5408,9 @@ function directList() {
   }).join('') || '<p class="muted">Accept a contact to start a conversation.</p>';
 }
 
-function refreshDirectList() {
+function refreshDirectList(cachedOnly = false) {
   const list = document.getElementById('directList');
-  if (list) { list.innerHTML = directList(); hydrateProfiles(list); }
+  if (list) { list.innerHTML = directList(); hydrateProfiles(list, cachedOnly); }
 }
 
 async function syncDirectHeads() {
@@ -5403,19 +5430,19 @@ function readDirectThrough(peer,id) {
 }
 
 // Fold only verified envelopes. A peer may never edit or delete another author's message.
-function foldDirect(rows,peer) {
-  const messages = new Map();
-  for (const row of rows) {
+function applyDirectRow(history, peer, row) {
+    const messages = history.messages;
+    history.after = row.id;
     const a = row.action;
     if (!a || a.kind === 'reply') {
       messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,
         channel_id:directChannel(peer),timestamp_ms:row.timestamp,reactions:[],
         reply_to:a ? 'dm-'+a.target : null,also_in_channel:!!a?.also,
         attachment:row.name ? {name:row.name,url:directUrl(peer)+'&attachment='+row.id} : null});
-      continue;
+      return;
     }
     const m = messages.get(a.target);
-    if (!m) continue;
+    if (!m) return;
     if (a.kind === 'react') {
       const users = new Set(m.reactions.find(([emoji])=>emoji===a.emoji)?.[1] || []);
       if (a.added) users.add(row.sender); else users.delete(row.sender);
@@ -5426,37 +5453,103 @@ function foldDirect(rows,peer) {
       if (a.kind === 'edit') { m.body_md = row.text; m.edited = true; }
       if (a.kind === 'delete') messages.delete(a.target);
     }
-  }
-  return [...messages.values()];
 }
 
+// A page and a live delivery can overlap. Only a page or a matching
+// per-conversation predecessor may advance the local cursor.
 async function loadDirect(peer) {
   let h = directHistory.get(peer);
   if (!h) {
-    h = {rows:[],after:0};
+    h = {messages:new Map(), after:0, wanted:0};
     directHistory.set(peer,h);
   }
-  if (h.loading) { await h.loading; return loadDirect(peer); }
-  h.loading = (async()=>{
-    for (;;) {
-      const rows = await api(directUrl(peer)+'&after='+h.after);
-      for (const row of rows) {
-        if (row.id <= h.after) throw Error('Invalid direct message order');
-        h.rows.push(row);
-        h.after = row.id;
+  if (!h.loading) {
+    h.loading = (async()=>{
+      for (;;) {
+        const before = h.after;
+        const rows = await api(directUrl(peer)+'&after='+before);
+        for (const row of rows) {
+          if (row.id <= h.after) throw Error('Invalid direct message order');
+          applyDirectRow(h,peer,row);
+        }
+        if (rows.length < 32 && h.after >= h.wanted) break;
+        if (h.after === before) throw Error('Incomplete direct history');
       }
-      if (rows.length < 32) break;
+    })().finally(()=>{ h.loading = null; });
+  }
+  await h.loading;
+  return [...h.messages.values()];
+}
+
+async function refreshDirectView(peer) {
+  if (state.tab !== 'chat' || state.dm !== peer) return;
+  const el = document.getElementById('content');
+  const active = document.activeElement;
+  const focused = active && el.contains(active) && active.tagName.match(/^(INPUT|TEXTAREA)$/);
+  const cursor = focused && [active.id, active.value, active.selectionStart, active.selectionEnd];
+  const list = document.getElementById('chatMsgList');
+  const keepScroll = list && list.scrollHeight-list.scrollTop-list.clientHeight > 60;
+  await renderChat(el,true);
+  if (state.dm !== peer || state.tab !== 'chat') return;
+  if (cursor) {
+    const input = document.getElementById(cursor[0]);
+    if (input) {
+      input.value = cursor[1];
+      input.focus({preventScroll:true});
+      input.setSelectionRange(cursor[2],cursor[3]);
     }
-  })();
-  try { await h.loading; } finally { h.loading = null; }
-  return foldDirect(h.rows,peer);
+  }
+  if (keepScroll) document.getElementById('chatMsgList').scrollTop = list.scrollTop;
+  hydrateProfiles(el,true);
+}
+
+async function acceptDirect(peer, {previous,row}) {
+  const head = directHeads.get(peer);
+  const incoming = row.sender !== state.me.user_id;
+  directHeads.set(peer, {
+    last:Math.max(row.id,head?.last || 0),
+    incoming:Math.max(incoming ? row.id : 0,head?.incoming || 0),
+  });
+  const h = directHistory.get(peer);
+  const visible = state.tab === 'chat' && state.dm === peer;
+  if (!h || !visible) {
+    // Unopened conversations load history on demand, never on notification.
+    if (h && !h.loading && previous === h.after) applyDirectRow(h,peer,row);
+    refreshDirectList(true);
+    return;
+  }
+  if (row.id <= h.after) return; // HTTP receipt and push can arrive in either order.
+  if (h.loading || previous !== h.after) {
+    h.wanted = Math.max(h.wanted,row.id);
+    await loadDirect(peer);
+    await refreshDirectView(peer);
+    return;
+  }
+  applyDirectRow(h,peer,row);
+  if (row.action?.kind === 'react') {
+    const m = h.messages.get(row.action.target);
+    if (m) {
+      for (const prefix of ['msg-','tmsg-']) {
+        const strip = document.getElementById(prefix+m.message_id)?.querySelector('.react-row');
+        if (strip) strip.innerHTML = reactionButtons(m);
+      }
+    }
+    readDirectThrough(peer,h.after);
+    if (document.hidden) refreshDirectList(true);
+    return;
+  }
+  await refreshDirectView(peer);
 }
 
 async function directAction(msgId, action, text='') {
   const peer = state.dm;
   if (!peer || !window._chatMsgsMap?.has(msgId)) return;
-  await directPost({peer,profile:false,text,name:'',action:{...action,target:Number(msgId.slice(3))}});
-  if (peer === state.dm) { state.editingMsgId = null; await render(); }
+  const result = await directPost({peer,profile:false,text,name:'',receipt:true,
+    action:{...action,target:Number(msgId.slice(3))}});
+  const editing = state.dm === peer && state.editingMsgId === msgId;
+  if (editing) state.editingMsgId = null;
+  await acceptDirect(peer,result);
+  if (editing) await refreshDirectView(peer);
 }
 
 async function sendDirectChat(thread) {
@@ -5474,12 +5567,17 @@ async function sendDirectChat(thread) {
       r.onerror = ()=>reject(r.error);
       r.readAsDataURL(file);
     }) : null;
-    await directPost({peer,profile:false,text,name:file?.name || '',file:data,action});
-    if (state.dm !== peer) return;
+    const result = await directPost({peer,profile:false,text,name:file?.name || '',file:data,action,receipt:true});
+    if (state.dm !== peer) return acceptDirect(peer,result);
     if (thread) { state.threadAttachments=[]; state.threadDraft=''; state.threadAlsoChannel=false; }
     else { state.chatAttachments=[]; state.chatDraft=''; }
-    await render();
-    document.getElementById(thread?'threadIn':'chatIn')?.focus();
+    const box = document.getElementById(thread?'threadIn':'chatIn');
+    if (box) {
+      box.value = '';
+      box.closest('.chat-composer')?.querySelector('.attach-chips')?.remove();
+    }
+    await acceptDirect(peer,result);
+    if (state.dm === peer) document.getElementById(thread?'threadIn':'chatIn')?.focus();
   } catch(e) { toast(e.message,true); }
   finally { input.disabled = false; }
 }

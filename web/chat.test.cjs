@@ -36,10 +36,12 @@ const assert = require('node:assert/strict');
       };
     let camera = false,
       mode = false;
+    const requests = [];
     await page.route('**/*', async r => {
       const req = r.request(),
         u = new URL(req.url()),
         p = u.pathname;
+      if (p.startsWith('/api/')) requests.push(req.method() + ' ' + p);
       if (p === '/') return r.fulfill({
         path: 'web/' + (mode ? 'onboarding' : 'index') + '.html'
       });
@@ -80,6 +82,7 @@ const assert = require('node:assert/strict');
             timestamp: 12345,
             id: json
           });
+          if (x.receipt) json = { previous:json-1, row:rows.at(-1) };
         } else json = u.searchParams.has('profile') ? [profile] : rows.filter(m => m.id > Number(u.searchParams.get('after')));
       }
       if (p === '/setup/status') json = {};
@@ -104,12 +107,41 @@ const assert = require('node:assert/strict');
     await page.waitForSelector('#msg-dm-1');
     assert.equal(await page.locator('.dm-unread').count(), 0);
     assert.equal(await page.inputValue('#chatIn'), '');
+    requests.length = 0;
     await page.fill('#chatIn', 'Hi Bob');
     await page.press('#chatIn', 'Enter');
     await page.waitForSelector('#msg-dm-2');
     await page.hover('#msg-dm-1');
     await page.click('#msg-dm-1 [data-chat-action=react]');
     await page.waitForSelector('.react-pill.mine');
+    assert.deepEqual(requests, ['POST /api/direct','POST /api/direct']);
+    requests.length = 0;
+    const push = (kind, row, previous) => page.evaluate(({kind,row,previous}) => sock.onmessage({
+      data:JSON.stringify({kind, space_id:'u1me', payload:JSON.stringify({
+        row, previous, direct_peer:'u1bob', channel_id:'dm-u1bob', message_id:'dm-'+row.id,
+        author_id:row.sender, snippet:'Reacted 👍', timestamp_ms:row.timestamp
+      })})
+    }), {kind,row,previous});
+    await push('direct_changed',rows[2],2);
+    assert.equal(await page.locator('#msg-dm-1 .react-pill.mine').count(),1);
+    await page.fill('#chatIn','unfinished');
+    const composer = await page.locator('#chatIn').elementHandle();
+    // Unrelated DMs can consume IDs 4..6. The conversation cursor is still 3.
+    const reaction = {id:7,sender:'u1bob',name:'',text:'',timestamp:12346,
+      action:{kind:'react',target:2,emoji:'👍',added:true}};
+    rows.push(reaction);
+    await push('chat_message',reaction,3);
+    await page.waitForSelector('#msg-dm-2 .react-pill');
+    assert.equal(await composer.evaluate(el=>el.isConnected && el.value),'unfinished');
+    assert.deepEqual(requests,[]);
+    // Only an actual missed record requires a delta read.
+    rows.push({id:8,sender:'u1bob',name:'',text:'missed',timestamp:12347});
+    rows.push({...reaction,id:9,action:{...reaction.action,added:false}});
+    await push('direct_changed',rows.at(-1),8);
+    await page.waitForSelector('#msg-dm-8');
+    assert.equal(await page.locator('#msg-dm-2 .react-pill').count(),0);
+    assert.deepEqual(requests,['GET /api/direct']);
+    console.log('Verified one write per send, no reads on live delivery, one read for a cursor gap');
     profile.text = "Online";
     profile.name = await page.evaluate(() => document.createElement('canvas').toDataURL('image/jpeg'));
     await page.evaluate(() => sock.onmessage({
@@ -132,19 +164,11 @@ const assert = require('node:assert/strict');
     await page.click('button:has-text("# general")');
     await page.waitForSelector('#chatIn');
     assert((await page.inputValue('#chatIn')).includes('user:u1bob'));
-    await page.evaluate(() => sock.onmessage({
-      data: JSON.stringify({
-        kind: 'chat_message',
-        space_id: 'u1me',
-        payload: JSON.stringify({
-          direct_peer: 'u1bob',
-          channel_id: 'dm-u1bob',
-          message_id: 'dm-4',
-          author_id: 'u1bob',
-          snippet: 'new'
-        })
-      })
-    }));
+    requests.length = 0;
+    rows.push({...reaction,id:10});
+    await push('chat_message',rows.at(-1),9);
+    await page.waitForSelector('#chatNotifPopup:has-text("Reacted")');
+    assert.deepEqual(requests,[]);
     await page.waitForSelector('.dm-unread');
     await page.click('#chatNotifPopup');
     await page.waitForSelector('#msg-dm-1');
