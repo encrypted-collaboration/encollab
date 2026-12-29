@@ -50,6 +50,13 @@ impl ClientEngine {
     }
 
     pub(crate) fn push_projection(&self, space: SpaceId, payload: &EventPayload, author: UserId, ms: i64) {
+        self.push_projection_with_origin(space, payload, author, ms, None);
+    }
+
+    pub(super) fn push_projection_with_origin(
+        &self, space: SpaceId, payload: &EventPayload, author: UserId, ms: i64,
+        origin: Option<&(String, Option<String>)>,
+    ) {
         if let EventPayload::ChannelNotifications { target_space, channel_id, .. } = payload {
             // Use the winning value even when concurrent offline edits replay.
             if let Ok(mode) = self.db.notification_mode(*target_space, channel_id) {
@@ -71,6 +78,15 @@ impl ClientEngine {
                 return;
             }
         };
+        if let Some((id, expected)) = origin {
+            // A concurrent CRDT merge can produce a different document. Let
+            // the editor handle that as a genuine update, even on local save.
+            if data["type"] == "files" && !id.is_empty()
+                && data.get("content").and_then(Value::as_str) == expected.as_deref()
+            {
+                data["editor_origin"] = json!(id);
+            }
+        }
         let mut kind = "space_change";
         if author != self.user_id() {
             let snippet = match payload {

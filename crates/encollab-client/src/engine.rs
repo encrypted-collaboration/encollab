@@ -10,6 +10,11 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
 
 mod projection;
+
+// Scoped to one local HTTP write. Never included in the signed event or replay.
+tokio::task_local! {
+    pub(crate) static EDITOR_SAVE: (String, Option<String>);
+}
 use crate::managed_ui::open_browser;
 use encollab_crypto::{
     aead_decrypt, aead_encrypt, client_blind_invite, from_cbor, open_box, seal_box, to_cbor,
@@ -2110,7 +2115,11 @@ impl ClientEngine {
             true,
             true,
         )?;
-        self.push_projection(space_id, &payload, self.user_id(), hlc.wall_ms);
+        if EDITOR_SAVE.try_with(|save| {
+            self.push_projection_with_origin(space_id, &payload, self.user_id(), hlc.wall_ms, Some(save));
+        }).is_err() {
+            self.push_projection(space_id, &payload, self.user_id(), hlc.wall_ms);
+        }
         Ok(seq)
     }
 

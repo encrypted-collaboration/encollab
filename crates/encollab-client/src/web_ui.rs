@@ -2067,6 +2067,13 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
+fn editor_origin(headers: &HeaderMap) -> String {
+    header_str(headers, "x-encollab-editor")
+        .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default()
+        .to_owned()
+}
+
 async fn api_upload_file(
     State(st): State<WebUiState>,
     Path(space_str): Path<String>,
@@ -2098,15 +2105,14 @@ async fn api_upload_file(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let ver = st
-        .engine
-        .upload_file_from_stream(
+    let upload = st.engine.upload_file_from_stream(
             space,
             &path,
             &mime_type,
             body.into_data_stream(),
             parent_version_id,
-        )
+        );
+    let ver = crate::engine::EDITOR_SAVE.scope((editor_origin(&headers), None), upload)
         .await
         .map_err(internal_err)?;
     Ok(Json(serde_json::json!({ "version_id": ver })))
@@ -2186,11 +2192,12 @@ async fn api_create_live_doc(
 async fn api_save_live_doc(
     State(st): State<WebUiState>,
     Path(space_str): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<LiveDocBody>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    st.engine
-        .replace_live_doc_crdt(space, &body.path, &body.content)
+    let save = st.engine.replace_live_doc_crdt(space, &body.path, &body.content);
+    crate::engine::EDITOR_SAVE.scope((editor_origin(&headers), Some(body.content.clone())), save)
         .await
         .map_err(internal_err)?;
     Ok(StatusCode::NO_CONTENT)
