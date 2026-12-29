@@ -35,7 +35,7 @@ fn assert_no_plaintext_on_server(server_dir: &Path, sentinels: &[&str]) {
 }
 
 #[tokio::test]
-async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Result<()> {
+async fn direct_delivery_billing_and_retries() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
     let store = ServerStore::open(
@@ -165,6 +165,58 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert!(removal.payload.unwrap().contains("\"added\":false"));
     alice_live.close();
     bob_live.close();
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+
+    // Generate OPRF invites (plaintext never stored on server!)
+    let (_inv_owner_id, inv_owner_code) =
+        store.admin_create_invite(ServerRole::Owner, 1, Some(1))?;
+    let (_inv_ord_id, inv_ord_code) =
+        store.admin_create_invite(ServerRole::Ordinary, 2, Some(1))?;
+
+    // Verify invite plaintexts are NOT present in server DB immediately after creation!
+    assert_no_plaintext_on_server(&server_dir, &[&inv_owner_code, &inv_ord_code]);
+
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    // Register Alice (Owner) and Bob (Ordinary) via OPRF over PQ-hybrid TLS 1.3
+    let (alice, alice_paper) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner_code,
+        "AliceDisplayNameSentinel",
+        "alice-pass",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    assert_eq!(alice_paper.split_whitespace().count(), 24);
+    assert_eq!(alice.server_role(), ServerRole::Owner);
+
+    let (bob, _bob_paper) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_ord_code,
+        "BobDisplayNameSentinel",
+        "bob-pass",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    assert_eq!(bob.server_role(), ServerRole::Ordinary);
 
     let token = "a".repeat(64);
     let relay = |who, op: &str, data: &str| store.pairing_relay(who,op,token.clone(),data.into());
