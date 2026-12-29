@@ -55,11 +55,13 @@ const assert = require('node:assert/strict');
           teams:[{team_id:'t1team',name:base?'Work team':'Home team'}],recent:[]
         }))});
       }
-      if (multiple && p === '/api/calendar/merged')
-        return r.fulfill({json:[{space_id:'t1team',event_id:'e1',title:other?'Work event':'Home event',
-          start_ms:Date.now()+60000,end_ms:Date.now()+120000}]});
-      if (multiple && p.endsWith('/messages/search'))
-        return r.fulfill({json:[{body_md:other?'Work result':'Home result',channel_id:'general'}]});
+      if (multiple && p === '/_accounts/query') {
+        const query = req.postDataJSON();
+        const results = label => query.view==='agenda'
+          ? [{space_id:'t1team',event_id:'e1',title:label+' event',start_ms:Date.now()+60000,end_ms:Date.now()+120000}]
+          : [{title:label+' result',kind:'chat',key:'general',space:'t1team'}];
+        return r.fulfill({json:{'':results('Home'),[second]:results('Work')}});
+      }
       if (p.startsWith('/api/')) requests.push(req.method() + ' ' + p);
       if (p === '/') return r.fulfill({
         path: 'web/' + (mode ? 'onboarding' : 'index') + '.html'

@@ -5931,6 +5931,8 @@ const activityLabels = {chat_message:'Message',calendar_reminder:'Calendar remin
   alert:'Security alert',inbox:'Inbox',team_revoked:'Team access revoked'};
 
 async function visitAccount(base, route='/') {
+  if ((state.chatDraft || state.threadDraft || state.editingMsgId || state.threadAttachments.length ||
+      document.getElementById('chatIn')?.value) && !confirm('Leave this view and discard the unsent message?')) return;
   if (state.call.active && !confirm('Leave this call to switch views?')) return;
   closeModal();
   if (!(await flushPendingDocSave())) return;
@@ -6097,11 +6099,11 @@ function manageRow(panel, a) {
   panel.append(row);
 }
 
-async function accountRead(a,path) {
-  const res = await fetch(a.base+'/api/'+path,{cache:'no-store'});
-  if (!res.ok || !res.headers.get('content-type')?.includes('application/json'))
-    throw Error('Account unavailable');
-  return res.json();
+async function accountQuery(view,text) {
+  const response = await fetch('/_accounts/query',{method:'POST',headers:accountHeaders,
+    body:JSON.stringify({view,text})});
+  if (!response.ok) throw Error('Could not load account data');
+  return response.json();
 }
 
 async function showAccountView(view) {
@@ -6132,13 +6134,14 @@ async function showAccountView(view) {
     const now = Date.now(), end = now+30*86400000;
     body.textContent = 'Loading calendars…';
     const missing = [];
-    const results = await Promise.all(online.map(async a=>{
-      try {
-        const events = await accountRead(a,'calendar/merged');
-        return expandRecurringEvents(events,now,end).filter(e=>e.end_ms>=now && e.start_ms<=end)
-          .map(e=>({a,e}));
-      } catch { missing.push(a.name); return []; }
-    }));
+    let rows;
+    try { rows = await accountQuery('agenda'); }
+    catch(e) { body.textContent = e.message; return; }
+    const results = online.map(a=>{
+      if (!rows[a.base]) { missing.push(a.name); return []; }
+      return expandRecurringEvents(rows[a.base],now,end).filter(e=>e.end_ms>=now && e.start_ms<=end)
+        .map(e=>({a,e}));
+    });
     body.textContent = 'Next 30 days · unlocked accounts'+(missing.length?' · Unavailable: '+missing.join(', '):'');
     const agenda = results.flat().sort((x,y)=>x.e.start_ms-y.e.start_ms);
     for (const {a,e} of agenda) accountResult(body,a,e.title,
@@ -6147,7 +6150,7 @@ async function showAccountView(view) {
     if (!agenda.length) body.append(document.createElement('p'),'No upcoming events.');
     return;
   }
-  body.innerHTML = `<form class="row"><input aria-label="Search accounts" placeholder="Channels, issues and pull requests" required>
+  body.innerHTML = `<form class="row"><input data-enter-custom="1" aria-label="Search accounts" placeholder="Channel messages, files, issues and PRs" required>
     <button>Search</button></form><p>Search local data from unlocked accounts.</p><div></div>`;
   const input = body.querySelector('input');
   input.focus();
@@ -6159,28 +6162,18 @@ async function showAccountView(view) {
     body.lastElementChild.replaceWith(results);
     const status = body.querySelector('p');
     status.textContent = 'Searching…';
-    const jobs = [];
-    for (const a of online) {
-      jobs.push(async ()=>{
-        for (const ref of await accountRead(a,'refs/all')) {
-          if (!(ref.key+' '+ref.title).toLowerCase().includes(q.toLowerCase())) continue;
-          accountResult(results,a,ref.key+' · '+ref.title,accountSpaceLabel(a,ref.space_id),
-            '/#/'+encodeURIComponent(ref.space_id)+'/'+ref.kind+'/'+encodeURIComponent(ref.key));
-        }
-      });
-      for (const t of accountSpaces(a)) jobs.push(async ()=>{
-        const space = encodeURIComponent(t.team_id);
-        const messages = await accountRead(a,'spaces/'+space+'/messages/search?q='+encodeURIComponent(q));
-        for (const msg of messages) accountResult(results,a,(msg.body_md||'').slice(0,160),
-          (t.name||t.team_id)+' · #'+msg.channel_id,'/#/'+space+'/chat/'+encodeURIComponent(msg.channel_id));
-      });
-    }
+    let rows;
+    try { rows = await accountQuery('search',q); }
+    catch(e) { if (results.isConnected) status.textContent = e.message; return; }
+    if (!results.isConnected) return;
     let failed = 0;
-    await Promise.all(Array.from({length:4}, async ()=>{
-      while (jobs.length && results.isConnected) {
-        try { await jobs.shift()(); } catch { failed++; }
+    for (const a of online) {
+      if (!rows[a.base]) { failed++; continue; }
+      for (const hit of rows[a.base]) {
+        accountResult(results,a,hit.title,accountSpaceLabel(a,hit.space),
+          '/#/'+encodeURIComponent(hit.space)+'/'+hit.kind+'/'+encodeURIComponent(hit.key));
       }
-    }));
+    }
     if (results.isConnected) status.textContent = results.childElementCount+' matches'+(failed?' · Some sources unavailable':'');
   };
 }
