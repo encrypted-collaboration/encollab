@@ -3396,6 +3396,10 @@ async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -
     rt_bob.subscribe_space(SpaceId::Team(team_id));
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
+    let space = SpaceId::Team(team_id);
+    let mut updates = bob.subscribe_ui_events();
+    let start = bob.db.get_sync_cursor(&space)?;
+    let requests = bob.transport.request_count();
     alice
         .upsert_calendar_event(
             SpaceId::Team(team_id),
@@ -3430,9 +3434,32 @@ async fn test_live_calendar_event_then_sync_is_not_author_counter_regression() -
         "Bob should receive the team calendar event live via mTLS WebSocket"
     );
 
-    // Live apply is followed by sync_space for non-chat events. Replaying those
-    // already-applied hashes must not be treated as author-counter regression.
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    // A real mTLS session, warm verified keys, no HTTP reads for any delta.
+    assert_eq!(bob.db.get_sync_cursor(&space)?, start + 1);
+    assert_eq!(bob.transport.request_count(), requests);
+    assert!(bob.fetch_decrypted_git_refs(team_id).await?.is_empty());
+    let warm = bob.transport.request_count();
+    alice.upload_file(space, "a.bin", "application/octet-stream", b"abc", None, false).await?;
+    alice.replace_live_doc_crdt(space, "notes.md", "hello").await?;
+    let id = alice.send_chat_message(space, "general", "push", None, None).await?;
+    alice.react_chat_message(space, "general", &id, "👍", true).await?;
+    alice.create_issue(team_id, "push", "Backlog", "medium", None, "", vec![], vec![]).await?;
+    alice.create_git_repo(team_id, "demo", "").await?;
+    alice.create_pull_request(team_id, "demo", "update", "", "test", "main").await?;
+    let oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert!(alice.push_encrypted_git_pack(team_id, "demo", "refs/heads/main",
+        oid, b"opaque", &[], 0).await?.accepted);
+    for expected in ["calendar", "files", "files", "message", "message", "issue", "repo", "pr", "git_ref"] {
+        let update = tokio::time::timeout(std::time::Duration::from_secs(5), updates.recv()).await??;
+        assert!(matches!(update.kind.as_str(), "space_change" | "chat_message"), "{update:?}");
+        let data = update.payload.unwrap();
+        assert!(!data.contains("wrapped_fek") && !data.contains("pack_blobs"));
+        assert!(data.contains(&format!(r#""type":"{expected}""#)), "{data}");
+    }
+    assert_eq!(bob.db.get_sync_cursor(&space)?, start + 8);
+    assert_eq!(bob.fetch_decrypted_git_refs(team_id).await?[0].1.target_oid, oid);
+    assert_eq!(bob.transport.request_count(), warm);
+    assert!(updates.try_recv().is_err());
     let (_applied, rejected) = bob.sync_space(SpaceId::Team(team_id)).await?;
     let alerts = bob.db.list_security_alerts()?;
     assert_eq!(

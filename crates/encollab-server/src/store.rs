@@ -999,7 +999,7 @@ impl ServerStore {
         let now = Utc::now().timestamp_millis();
         let mut total_bytes: i64 = 0;
 
-        let previous = if head_seq == 0 { Hash32::ZERO.to_hex() } else {
+        let previous_hash = if head_seq == 0 { Hash32::ZERO.to_hex() } else {
             conn.query_row("SELECT event_hash FROM space_events WHERE space_id=?1 AND seq=?2",
                 params![space_key, head_seq], |r| r.get(0))?
         };
@@ -1054,7 +1054,7 @@ impl ServerStore {
 
         add_space_bytes_locked(&conn, space_id, total_bytes)?;
         conn.commit()?;
-        Ok((events, head_seq, previous, team_hash))
+        Ok((events, head_seq, previous_hash, team_hash))
     }
 
     pub fn fetch_events(
