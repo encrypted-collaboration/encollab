@@ -29,3 +29,5 @@ button.primary:disabled { opacity:0.45; cursor:not-allowed; }
 .rem-label input { width:auto; }
 .rem-warn { display:none; font-family:inherit; font-size:12.5px; }
 .pair-step { display:none; }
+#accountChooser:not(:empty) { display:grid; gap:6px; margin-top:18px; padding-top:12px; border-top:1px solid #334155; }
+#accountChooser button { text-align:left; overflow-wrap:anywhere; }

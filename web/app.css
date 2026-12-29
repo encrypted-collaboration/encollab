@@ -1040,3 +1040,22 @@ a.ref-pill {
 @media (pointer: coarse) {
   .sheet-tabs button.sm, .sheet-tools button.sm, #sheetFile summary { min-height: 38px; }
 }
+
+/* The current identity stays visible above every workspace. */
+#accountMenu summary { cursor: pointer; padding: 6px 0; }
+#accountMenu summary::-webkit-details-marker { display: none; }
+#accountName { flex: 1; font-weight: 600; overflow-wrap: anywhere; }
+#accountList { display: grid; gap: 4px; margin-bottom: 8px; }
+.account-item {
+  display: block; text-align: left; width: 100%; margin: 4px 0;
+  overflow-wrap: anywhere; padding: 9px 10px;
+}
+.account-item small { display: block; color: var(--muted); margin-top: 4px; }
+#accountList button:disabled { color: var(--accent-hi); opacity: 1; }
+#accountPanel { padding-top: 12px; overflow-wrap: anywhere; }
+#accountViews { border-bottom: 1px solid var(--border); padding: 8px 0; }
+.account-manage { border-bottom: 1px solid var(--border); margin-bottom: 10px; padding: 5px 0 12px; }
+.account-manage strong { display: block; margin-bottom: 6px; }
+.account-manage button { margin: 2px 6px 2px 0; }
+#otherUnread { color: var(--accent-hi); }
+#spaceSelect { min-width: 0; }
