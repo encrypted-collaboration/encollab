@@ -35,7 +35,7 @@ fn assert_no_plaintext_on_server(server_dir: &Path, sentinels: &[&str]) {
 }
 
 #[tokio::test]
-async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Result<()> {
+async fn direct_delivery_billing_and_retries() -> anyhow::Result<()> {
     let tmp = TempDir::new()?;
     let server_dir = tmp.path().join("server");
     let store = ServerStore::open(
@@ -147,6 +147,17 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     let history = alice.read_direct(query(bob.user_id(),None)).await?;
     assert!(matches!(&history[1].2.action,Some(DirectAction::React {target,added:true,..}) if *target == id));
 
+    let (_, record, _) = store.direct_read(bob.user_id(), query(alice.user_id(),None))?.pop().unwrap();
+    let retry = encollab_proto::DirectSend {
+        record, attachment:None,
+        sender_head:bob.fetch_and_verify_user(&bob.user_id()).await?.head_hash,
+        recipient_head:bob.fetch_and_verify_user(&alice.user_id()).await?.head_hash,
+    };
+    let prior_usage = usage(alice.admin_list_users().await?,bob.user_id());
+    let receipt: encollab_proto::DirectReceipt = bob.transport.post_cbor("/v1/direct/send",&retry).await?;
+    assert_eq!((receipt.previous,receipt.id),(id,history[1].0));
+    assert_eq!(usage(alice.admin_list_users().await?,bob.user_id()),prior_usage);
+
     bob.send_direct_action(alice.user_id(),false,String::new(),String::new(),None,
         Some(DirectAction::React {target:id,emoji:"👍".into(),added:false})).await?;
     let removal = tokio::time::timeout(std::time::Duration::from_secs(5),alice_alerts.recv()).await??;
@@ -154,6 +165,58 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     assert!(removal.payload.unwrap().contains("\"added\":false"));
     alice_live.close();
     bob_live.close();
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+
+    // Generate OPRF invites (plaintext never stored on server!)
+    let (_inv_owner_id, inv_owner_code) =
+        store.admin_create_invite(ServerRole::Owner, 1, Some(1))?;
+    let (_inv_ord_id, inv_ord_code) =
+        store.admin_create_invite(ServerRole::Ordinary, 2, Some(1))?;
+
+    // Verify invite plaintexts are NOT present in server DB immediately after creation!
+    assert_no_plaintext_on_server(&server_dir, &[&inv_owner_code, &inv_ord_code]);
+
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    // Register Alice (Owner) and Bob (Ordinary) via OPRF over PQ-hybrid TLS 1.3
+    let (alice, alice_paper) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner_code,
+        "AliceDisplayNameSentinel",
+        "alice-pass",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    assert_eq!(alice_paper.split_whitespace().count(), 24);
+    assert_eq!(alice.server_role(), ServerRole::Owner);
+
+    let (bob, _bob_paper) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_ord_code,
+        "BobDisplayNameSentinel",
+        "bob-pass",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    assert_eq!(bob.server_role(), ServerRole::Ordinary);
 
     let token = "a".repeat(64);
     let relay = |who, op: &str, data: &str| store.pairing_relay(who,op,token.clone(),data.into());
@@ -704,10 +767,24 @@ async fn test_multi_device_provisioning_and_revocation() -> anyhow::Result<()> {
         .iter()
         .any(|m| m.body_md == "Hello from Device 2!"));
 
+    let invite = alice_dev1.admin_create_invite(ServerRole::Ordinary, 1, None).await?.invite_code;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"), &server_url, &ca_pem, &invite, "Bob", "pass",
+        "http://127.0.0.1:8080/".into()).await?;
+    bob.send_direct(alice_dev1.user_id(),false,"before".into(),String::new(),None).await?;
+
     // Revoke Device 2 -> PUK rotates 1 -> 2, server rejects Device 2 mTLS immediately!
     let new_puk_gen = alice_dev1.revoke_device(alice_dev2.device_id()).await?;
     assert_eq!(new_puk_gen, 2);
     assert!(alice_dev2.list_my_teams().await.is_err());
+    // A cached recipient head is now stale. Refresh and re-seal once; only
+    // the accepted attempt should appear in the conversation.
+    bob.send_direct(alice_dev1.user_id(),false,"after".into(),String::new(),None).await?;
+    let history = alice_dev1.read_direct(encollab_proto::DirectQuery {
+        peer:bob.user_id(),profile:false,after:0,attachment:None
+    }).await?;
+    assert_eq!(history.len(),2);
+    assert_eq!(history[1].2.text,"after");
 
     running.shutdown();
     Ok(())

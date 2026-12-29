@@ -142,16 +142,19 @@ const assert = require('node:assert/strict');
     assert.equal(await page.locator('#msg-dm-2 .react-pill').count(),0);
     assert.deepEqual(requests,['GET /api/direct']);
     console.log('Verified one write per send, no reads on live delivery, one read for a cursor gap');
+    requests.length = 0;
     profile.text = "Online";
     profile.name = await page.evaluate(() => document.createElement('canvas').toDataURL('image/jpeg'));
-    await page.evaluate(() => sock.onmessage({
+    await page.evaluate(profile => sock.onmessage({
       data: JSON.stringify({
         kind: 'profile_changed',
-        space_id: 'u1bob'
+        space_id: 'u1bob',
+        payload: JSON.stringify({...profile,id:11})
       })
-    }));
+    }), profile);
     await page.waitForFunction(() => document.querySelector('#dmStatus').textContent === 'Online');
     await page.waitForSelector('#directList [data-profile="u1bob"] canvas');
+    assert.deepEqual(requests,[]);
     profile.name = '';
     await page.evaluate(() => sock.onmessage({
       data: JSON.stringify({
