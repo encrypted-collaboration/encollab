@@ -1059,3 +1059,6 @@ a.ref-pill {
 .account-manage button { margin: 2px 6px 2px 0; }
 #otherUnread { color: var(--accent-hi); }
 #spaceSelect { min-width: 0; }
+.account-context { min-width: 0; }
+#accountIndicator { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--accent-hi); }
+#accountIndicator:empty { display: none; }

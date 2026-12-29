@@ -138,8 +138,6 @@ pub struct ClientEngine {
     /// Broadcast channel for live local Web UI updates over `/api/ws`
     ui_tx: tokio::sync::broadcast::Sender<UiPushEvent>,
     pub(crate) account_feed: Option<crate::managed_ui::AccountFeed>,
-    #[cfg(target_os = "android")]
-    pub(crate) android_session: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
     /// Notifications waiting for a WebSocket subscriber (maximum 5).
     ui_pending: Arc<Mutex<VecDeque<UiPushEvent>>>,
     /// Browser fallback configuration for notifications.
@@ -492,8 +490,6 @@ impl ClientEngine {
             ))),
             ui_tx,
             account_feed: None,
-            #[cfg(target_os = "android")]
-            android_session: None,
             ui_pending: Arc::new(Mutex::new(VecDeque::new())),
             ui_browser: Arc::new(Mutex::new(Some(url))),
             ui_browser_last_launch: Arc::new(Mutex::new(None)),
@@ -579,21 +575,12 @@ impl ClientEngine {
             payload,
         };
 
-        let mut delivered = false;
-        if let Some(feed) = &self.account_feed {
+        let delivered = if let Some(feed) = &self.account_feed {
             if !feed.current() { return; }
-            delivered = feed.publish(&event, self.ui_tx.receiver_count() > 0);
-        }
-        #[cfg(target_os = "android")]
-        if let Some((generation, current)) = &self.android_session {
-            if generation.load(Ordering::SeqCst) == *current {
-                if let Some(route) = event.native_route() {
-                    let base = self.account_feed.as_ref().map_or("", |f| f.base.as_str());
-                    let path = if route.is_empty() { "/" } else { &route };
-                    crate::managed_ui::android_event(&event.kind, &format!("{base}{path}"));
-                }
-            }
-        }
+            feed.publish(&event, self.ui_tx.receiver_count() > 0)
+        } else {
+            false
+        };
 
         if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed") {
             // Invalidation hints must never launch the browser or evict queued alerts.

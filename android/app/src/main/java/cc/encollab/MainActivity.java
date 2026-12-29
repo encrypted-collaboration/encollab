@@ -80,7 +80,11 @@ public final class MainActivity extends Activity implements ServiceConnection {
         String route = intent.getStringExtra("route");
         if (route == null || !route.matches("(?:/a/[a-f0-9]{32})?/(?:#/[A-Za-z0-9._~%+-]+/chat/[A-Za-z0-9._~%+-]+(?:/thread/[A-Za-z0-9._~%+-]+)?)?")) return;
         target = route.substring(1);
-        if (browser != null && browser.getUrl() != null) browser.loadUrl(root + target);
+        if (browser != null && browser.getUrl() != null) {
+            // A notification from another account must navigate to its full
+            // scoped URL, even if both pages currently have the same fragment.
+            browser.loadUrl(root + target);
+        }
     }
 
     boolean reading(String route) {

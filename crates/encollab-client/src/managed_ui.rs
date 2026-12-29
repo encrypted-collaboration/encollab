@@ -56,13 +56,7 @@ impl ManagedState {
         #[cfg(target_os = "android")]
         let mut changes = ANDROID_ACTIVE.subscribe();
         #[cfg(target_os = "android")]
-        let engine = {
-            let mut engine = engine;
-            engine.android_session = Some((self.session.clone(), session_gen));
-            android_event("unlocked", &self.base);
-            ANDROID_ACTIVE.send_modify(|_| {});
-            engine
-        };
+        android_event("unlocked", &self.base);
         let rt_slot: Arc<RwLock<Option<RealtimeHandle>>> = Arc::new(RwLock::new(None));
         let router = build_web_ui_router_with_state(WebUiState {
             engine: engine.clone(),
@@ -603,14 +597,13 @@ async fn dispatch_to_unlocked_or_onboarding(
     req: axum::extract::Request,
 ) -> Response {
     let paper_pending = st.pending_paper.read().unwrap().is_some();
-    if paper_pending {
-        return Html(st.assets.load("onboarding.html")).into_response();
-    }
+    let protected = req.uri().path().starts_with("/api/") || req.uri().path().starts_with("/git/");
     let maybe = st
         .inner
         .read()
         .unwrap()
         .as_ref()
+        .filter(|_| !paper_pending)
         .map(|(e, r, _)| (e.local_api_token(), r.clone()));
     if let Some((token, router)) = maybe {
         let is_root = req.uri().path() == "/";
@@ -623,6 +616,8 @@ async fn dispatch_to_unlocked_or_onboarding(
                 .append(header::SET_COOKIE, session_cookie_header(&token, &st.base));
         }
         resp
+    } else if protected {
+        StatusCode::UNAUTHORIZED.into_response()
     } else {
         Html(st.assets.load("onboarding.html")).into_response()
     }
@@ -654,17 +649,25 @@ pub(crate) struct AccountFeed {
 }
 
 impl AccountFeed {
+    pub(crate) fn refresh(&self) {
+        if self.current() {
+            let _ = self.events.send(json!({"refresh":true}).to_string());
+        }
+    }
+
     pub fn current(&self) -> bool {
         self.generation.load(Ordering::SeqCst) == self.session
     }
 
     // Never duplicate file projections, message bodies or keys on the shared feed.
     pub fn publish(&self, ev: &crate::engine::UiPushEvent, viewing: bool) -> bool {
-        if matches!(ev.kind.as_str(), "membership_changed" | "team_revoked") {
-            let _ = self.events.send(json!({"refresh":true}).to_string());
-        }
-        let Some(route) = ev.native_route() else { return false };
+        if !self.current() { return false; }
+        let refresh = matches!(ev.kind.as_str(), "membership_changed" | "team_revoked" | "event");
+        let refreshed = refresh && self.events.send(json!({"refresh":true}).to_string()).is_ok();
+        let Some(route) = ev.native_route() else { return refreshed };
         let route = if route.is_empty() { "/" } else { &route };
+        #[cfg(target_os = "android")]
+        android_event(&ev.kind, &format!("{}{route}",self.base));
         let item = json!({"id":uuid::Uuid::new_v4().to_string(), "base":self.base,
             "kind":ev.kind, "space":ev.space_id, "route":route,
             "time":chrono::Utc::now().timestamp_millis(), "viewing":viewing});
@@ -861,7 +864,12 @@ async fn dispatch_account(State(hub): State<Accounts>, mut req: axum::extract::R
         format!("/a/{id}")
     } else { String::new() };
     let entry = hub.entries.read().unwrap().get(&base).cloned();
-    let Some((st, app)) = entry else { return StatusCode::NOT_FOUND.into_response() };
+    let Some((st, app)) = entry else {
+        if !base.is_empty() && path == format!("{base}/") && req.method() == "GET" {
+            return axum::response::Redirect::to("/").into_response();
+        }
+        return StatusCode::NOT_FOUND.into_response();
+    };
     if !base.is_empty() {
         let target = &req.uri().path_and_query().unwrap().as_str()[base.len()..];
         if target.starts_with("//") { return StatusCode::BAD_REQUEST.into_response(); }
@@ -871,7 +879,7 @@ async fn dispatch_account(State(hub): State<Accounts>, mut req: axum::extract::R
     let path = req.uri().path().to_owned();
     let _guard = if path.starts_with("/setup/") && req.method() == "POST" {
         let guard = st.setup.lock().await;
-        if st.data_dir.join("removed").exists() { return StatusCode::NOT_FOUND.into_response(); }
+        if !base.is_empty() && st.data_dir.join("removed").exists() { return StatusCode::NOT_FOUND.into_response(); }
         if matches!(path.as_str(), "/setup/register"|"/setup/recover"|"/setup/pair/complete")
             && st.data_dir.join("keystore.enc").exists() {
             return StatusCode::CONFLICT.into_response();
@@ -1032,7 +1040,9 @@ mod android_tests {
                     .header(header::COOKIE, format!("other=1; encollab_android={token}"))
                     .body(axum::body::Body::empty())?;
                 let res = app.clone().oneshot(req).await.unwrap();
-                assert_eq!(res.status() == StatusCode::OK, permitted, "{path}");
+                let expected = if !permitted { StatusCode::FORBIDDEN }
+                    else if path == "/api/ws" { StatusCode::UNAUTHORIZED } else { StatusCode::OK };
+                assert_eq!(res.status(), expected, "{path}");
             }
         }
         std::fs::remove_dir_all(dir)?;
@@ -1260,7 +1270,9 @@ async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Resul
         assert_eq!(me["display_name"],name);
         tokens.push(token);
     }
-    let rows = value(call(&app,"/_accounts",&session,None).await).await;
+    let directory = call(&app,"/_accounts",&session,None).await;
+    assert_eq!(directory.headers().get_all("set-cookie").iter().count(), 2);
+    let rows = value(directory).await;
     assert_eq!(rows.as_array().unwrap().len(),2);
     assert_ne!(rows[0]["server"],rows[1]["server"]);
     for body in [json!({"view":"search","text":"notes"}), json!({"view":"agenda"})] {
@@ -1270,6 +1282,7 @@ async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Resul
     assert_eq!(call(&app,"/api/me",&tokens[1],None).await.status(),StatusCode::UNAUTHORIZED);
     assert_eq!(call(&app,&format!("{other}/api/me"),&tokens[0],None).await.status(),StatusCode::UNAUTHORIZED);
     call(&app,"/setup/lock",&tokens[0],Some(json!({}))).await;
+    assert_eq!(call(&app,"/api/me",&tokens[0],None).await.status(), StatusCode::UNAUTHORIZED);
     let remaining = value(call(&app,&format!("{other}/api/me"),&tokens[1],None).await).await;
     assert_eq!(remaining["display_name"],"Bob");
     let rows = value(call(&app,"/_accounts",&session,None).await).await;
@@ -1279,5 +1292,44 @@ async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Resul
     assert_eq!(rows[1]["unlocked"],true);
     assert!(call(&app,"/_accounts",&session,Some(json!({"action":"remove","base":other}))).await.status().is_success());
     assert_eq!(call(&app,&format!("{other}/api/me"),&tokens[1],None).await.status(),StatusCode::NOT_FOUND);
+    let folder = root.join("accounts").join(other.trim_start_matches("/a/"));
+    assert!(folder.join("keystore.enc").is_file());
+    drop(app);
+    let reopened = managed_router(root.clone(),addr,None,None,None,None).await?;
+    assert_eq!(call(&reopened,&format!("{other}/api/me"),&tokens[1],None).await.status(),StatusCode::NOT_FOUND);
+    assert!(call(&reopened,"/api/me",&tokens[0],None).await.status().is_success());
+    drop(reopened);
+    std::fs::remove_file(folder.join("removed"))?;
+    let restored = managed_router(root,addr,None,None,None,None).await?;
+    let me = value(call(&restored,&format!("{other}/api/me"),&tokens[1],None).await).await;
+    assert_eq!(me["display_name"],"Bob");
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn account_activity_is_bounded_scoped_and_excludes_message_contents() {
+    use crate::engine::UiPushEvent;
+    let (events, mut rx) = broadcast::channel(64);
+    let feed = AccountFeed {
+        base: "/a/second".into(), generation: Arc::new(AtomicU64::new(1)), session: 1,
+        events, recent: Default::default(),
+    };
+    let mut ev = UiPushEvent {
+        kind: "space_change".into(), space_id: "t1team".into(),
+        payload: Some(json!({"type":"message", "channel_id":"general",
+            "snippet":"private message","parent_message_id":"reply"}).to_string()),
+    };
+    assert!(!feed.publish(&ev, false));
+    assert!(rx.try_recv().is_err());
+    ev.kind = "chat_message".into();
+    for _ in 0..32 { assert!(feed.publish(&ev, false)); }
+    let packet = rx.try_recv().unwrap();
+    assert!(!packet.contains("private message"));
+    let item: Value = serde_json::from_str(&packet).unwrap();
+    assert_eq!(item["base"], feed.base);
+    assert_eq!(item["route"], "/#/t1team/chat/general/thread/reply");
+    assert_eq!(feed.recent.lock().unwrap().len(), 30);
+    feed.generation.fetch_add(1, Ordering::SeqCst);
+    assert!(!feed.publish(&ev, false));
 }
