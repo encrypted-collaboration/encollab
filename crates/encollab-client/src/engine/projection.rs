@@ -87,6 +87,9 @@ impl ClientEngine {
                 data["editor_origin"] = json!(id);
             }
         }
+        if matches!(payload, EventPayload::WorkspaceMetaUpdate { .. }) {
+            if let Some(feed) = &self.account_feed { feed.refresh(); }
+        }
         let mut kind = "space_change";
         if author != self.user_id() {
             let snippet = match payload {

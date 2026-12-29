@@ -11,6 +11,12 @@ This document describes the unlocked local API used by the Web UI: `/api/*`,
 `/api/ws`, and `/git/*`. It is generated from the route definitions so the
 index stays aligned with the code.
 
+Paths below are relative to an account. The original account uses the root.
+Additional accounts prefix every setup, API, WebSocket and Git path with
+`/a/<local-id>`, where the local ID is the 32 hex digits in that account's URL.
+Use that account's own token and prefix together. The browser's `/_accounts`
+directory, query and notification endpoints are for the trusted local UI.
+
 Space IDs are Bech32m strings: personal spaces use the `u1...` user id from
 `GET /api/me`; team spaces use `t1...`. The Web UI hash alias `me` is not an
 API space id.
@@ -31,7 +37,7 @@ return `WWW-Authenticate: Basic realm="encollab-git"`.
 
 Any one of these credentials is accepted:
 
-1. Cookie `encollab_session=<token>` (`HttpOnly; SameSite=Strict; Path=/`).
+1. Cookie `encollab_session=<token>` (`HttpOnly; SameSite=Strict; Path=<account-root>`).
    The Web UI uses this cookie with `fetch(..., { credentials: 'same-origin' })`.
 2. `Authorization: Bearer <token>` — preferred for local tools.
 3. HTTP Basic, password = token (username is ignored). Git CLI uses this form:
@@ -46,7 +52,8 @@ Cookie minting (current behavior, for the browser):
   `/setup/pair/complete` set `encollab_session`.
 - After unlock, `GET /` also sets `encollab_session` with no prior cookie
   (`dispatch_to_unlocked_or_onboarding` in `managed_ui.rs`).
-- `POST /setup/lock` clears the cookie.
+- The managed directory refreshes path-scoped session cookies for unlocked accounts.
+- `POST /setup/lock` clears the selected account's cookie and closes its local socket.
 
 Local tools should use `Authorization: Bearer` rather than scraping `GET /`.
 There is no CLI command that prints the token. `GET /api/me` returns it as

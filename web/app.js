@@ -1011,7 +1011,7 @@ function connectLocalWs() {
   ws.onmessage = async (ev) => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.kind === 'locked') { location.reload(); return; }
+      if (msg.kind === 'locked') { state.docDirty = false; location.reload(); return; }
       if (msg.kind === 'space_change' || msg.kind === 'chat_message') {
         const data = JSON.parse(msg.payload);
         if (msg.kind === 'space_change' || data.type === 'message' || data.type === 'ephemeral') {
@@ -5931,7 +5931,7 @@ const activityLabels = {chat_message:'Message',calendar_reminder:'Calendar remin
   alert:'Security alert',inbox:'Inbox',team_revoked:'Team access revoked'};
 
 async function visitAccount(base, route='/') {
-  if ((state.chatDraft || state.threadDraft || state.editingMsgId || state.threadAttachments.length ||
+  if ((state.chatDraft || state.threadDraft || state.editingMsgId || state.chatAttachments.length || state.threadAttachments.length ||
       document.getElementById('chatIn')?.value) && !confirm('Leave this view and discard the unsent message?')) return;
   if (state.call.active && !confirm('Leave this call to switch views?')) return;
   closeModal();
@@ -5990,7 +5990,11 @@ function drawAccounts() {
     button.textContent = (current?'✓ ':'')+accountLabel(a)+(count?' ('+count+')':'');
     button.onclick = () => visitAccount(a.base);
     list.append(button);
-    if (current) document.getElementById('accountName').textContent = accountLabel(a);
+    if (current) {
+      document.getElementById('accountName').textContent = accountLabel(a);
+      document.title = accountLabel(a)+' · Encollab';
+      document.getElementById('accountIndicator').textContent = accounts.length>1 ? accountLabel(a) : '';
+    }
   }
   document.getElementById('otherUnread').textContent = unread ? '('+unread+')' : '';
   document.getElementById('allAccounts').classList.toggle('hidden',accounts.length<2);

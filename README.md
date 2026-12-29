@@ -311,6 +311,18 @@ Existing passphrase-protected clients can also enable/disable **Endpoint Auto-Un
 
 ---
 
+## Multiple accounts and servers
+
+Open your identity at the top of the sidebar and choose **+ Add account**. Register with an invite, pair another device (including by QR), or recover an account. Each onboarding flow has its own server, credentials, passphrase and recovery key. You can also add another account on the same server.
+
+- Pick an account in the identity menu or jump directly to a team in the workspace selector. The account and server appear in the header when you have multiple accounts. Each browser tab keeps its own selection.
+- **All accounts** shows recent activity, a combined 30-day agenda and local search across unlocked accounts. Search covers channel messages, file paths, issues and pull requests. It returns up to 50 channel matches per space and 200 results per account. Direct messages remain inside each account.
+- Activity keeps up to 30 notification destinations per unlocked account in memory. The badge counts recent alerts since the account was opened. Opening the account clears that badge. Channel notification preferences still apply.
+- **Manage** lets you lock an account across windows. Save edits in other windows before locking. Each unlocked account stays connected independently, subject to Android's app-wide background policy. Each account's automatic unlock setting applies on restart.
+- **Remove from list** locks an additional account and disables its startup entry. It leaves the server account, device registration and local data intact. To restore it, stop the daemon, remove the marker file named `removed` in the corresponding account directory and restart. The original account can be locked and stays in the list.
+
+The original data directory and URLs are unchanged. Additional accounts live under `accounts/<local-id>/` with separate databases, caches, keys, trust pins and API tokens. The local UI and Git routes use `/a/<local-id>/` for those accounts. Copy each repository's Clone URL from its own account. Treat the local daemon and all its unlocked accounts as one trusted browser environment. Use separate OS users for different people on a shared machine.
+
 ## Building Docker images
 
 ```bash
