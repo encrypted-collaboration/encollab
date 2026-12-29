@@ -19,7 +19,9 @@ The first build compiles the crypto dependencies for both ABIs. Android Studio c
 
 ## GitHub releases
 
-The Release workflow builds a universal ARM64 and x86_64 APK for `v*` tags and manual runs. The tag or manual label becomes the version name. The Release run number plus one becomes the version code. The APK is in the `encollab-client-android` and combined client artifacts, and on tagged releases with the client and combined checksums.
+The Release workflow builds separate ARM64 and x86_64 APKs for `v*` tags and manual runs. The tag or manual label becomes the version name. The Release run number plus one becomes the version code. Both APKs are in the `encollab-client-android` and combined client artifacts, and on tagged releases with the client and combined checksums.
+
+Choose `-android-arm64-v8a.apk` for most phones or `-android-x86_64.apk` for x86_64 devices. Check with `adb shell getprop ro.product.cpu.abi`. Each APK installs independently. Android extracts the compressed native library on installation, which trades some installed storage for a smaller download. Build both locally with `gradle -p android :app:assembleRelease -PcompactApks`.
 
 For installable APKs, create one single-key PKCS12 keystore locally. For example, run this outside the repository and use the same password for the store and key.
 
@@ -30,7 +32,7 @@ base64 < encollab.p12 | tr -d '\n' | gh secret set ANDROID_KEYSTORE_BASE64 --rep
 gh secret set ANDROID_KEYSTORE_PASSWORD --repo encrypted-collaboration/encollab
 ```
 
-Back up the keystore and password securely. Android updates require the same signing key. Never commit either value. With both secrets absent, the workflow produces an `-android-unsigned.apk` that requires signing before installation. Partial or invalid credentials fail the release. Debug builds use a different key and cannot be upgraded directly to a release build. Preserve a recovery method before uninstalling.
+Back up the keystore and password securely. Android updates require the same signing key. Never commit either value. With both secrets absent, the workflow produces two `-unsigned.apk` files that require signing before installation. Partial or invalid credentials fail the release. Debug builds use a different key and cannot be upgraded directly to a release build. Preserve a recovery method before uninstalling.
 
 ## Smoke test
 

@@ -41,9 +41,9 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked
-      - name: Build debug APK and check release packaging
+      - name: Build universal debug APK
         if: ${{ !inputs.release_label }}
-        run: gradle -p android :app:assembleDebug :app:assembleRelease --stacktrace
+        run: gradle -p android :app:assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4
         if: ${{ !inputs.release_label }}
         with:
@@ -51,16 +51,36 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-      - name: Build versioned release APK
-        if: inputs.release_label
+      - name: Build compact release APKs
         env:
           LABEL: ${{ inputs.release_label }}
         run: |
+          LABEL=${LABEL:-ci}
           [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "Invalid release label"; exit 1; }
-          gradle -p android :app:assembleRelease --stacktrace \
+          gradle -p android :app:assembleRelease -PcompactApks --stacktrace \
             "-PencollabVersionName=$LABEL" "-PencollabVersionCode=$((GITHUB_RUN_NUMBER + 1))"
 
-      - name: Package APK and verify signing when configured
+      - name: Check release architectures, compression and download sizes
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, zipfile
+          root = pathlib.Path('android/app/build/outputs/apk/release')
+          for abi in ('arm64-v8a', 'x86_64'):
+              apk = root / f'app-{abi}-release-unsigned.apk'
+              with zipfile.ZipFile(apk) as z:
+                  libs = [p for p in z.namelist() if p.endswith('.so')]
+                  lib = z.getinfo(f'lib/{abi}/libencollab_android.so')
+                  if any(not p.startswith(f'lib/{abi}/') for p in libs):
+                      raise SystemExit(f'Unexpected ABI in {apk}: {libs}')
+                  if lib.compress_type != zipfile.ZIP_DEFLATED or z.testzip():
+                      raise SystemExit(f'Invalid or uncompressed native library in {apk}')
+                  line = f'{abi} APK: {apk.stat().st_size:,} bytes (native library: {lib.file_size:,} → {lib.compress_size:,} bytes)'
+                  print(line)
+                  with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as out:
+                      print('- ' + line, file=out)
+          PY
+
+      - name: Package APKs and verify signing when configured
         if: inputs.release_label
         env:
           LABEL: ${{ inputs.release_label }}
@@ -68,15 +88,10 @@ jobs:
           STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           set -euo pipefail
-          apk=android/app/build/outputs/apk/release/app-release-unsigned.apk
-          for abi in arm64-v8a x86_64; do
-            unzip -t "$apk" "lib/$abi/libencollab_android.so"
-          done
           mkdir -p dist-client
-          out="dist-client/encollab-client-$LABEL-android"
+          key=''
           if [[ -z "$KEYSTORE" && -z "$STORE_PASSWORD" ]]; then
-            echo "::warning::Android signing is unconfigured. Sign the unsigned APK before installation."
-            cp "$apk" "$out-unsigned.apk"
+            echo "::warning::Android signing is unconfigured. Sign the unsigned APKs before installation."
           else
             : "${KEYSTORE:?Missing ANDROID_KEYSTORE_BASE64}" "${STORE_PASSWORD:?Missing ANDROID_KEYSTORE_PASSWORD}"
             key=$(mktemp "$RUNNER_TEMP/encollab.XXXXXXXX")
@@ -84,10 +99,18 @@ jobs:
             printf '%s' "$KEYSTORE" | base64 --decode > "$key"
             unset KEYSTORE
             signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
-            "$signer" sign --ks "$key" --ks-type PKCS12 --ks-pass env:STORE_PASSWORD \
-              --key-pass env:STORE_PASSWORD --out "$out.apk" "$apk"
-            "$signer" verify --verbose "$out.apk"
           fi
+          for abi in arm64-v8a x86_64; do
+            apk="android/app/build/outputs/apk/release/app-$abi-release-unsigned.apk"
+            out="dist-client/encollab-client-$LABEL-android-$abi"
+            if [[ -z "$key" ]]; then
+              cp "$apk" "$out-unsigned.apk"
+            else
+              "$signer" sign --ks "$key" --ks-type PKCS12 --ks-pass env:STORE_PASSWORD \
+                --key-pass env:STORE_PASSWORD --out "$out.apk" "$apk"
+              "$signer" verify --verbose "$out.apk"
+            fi
+          done
 
       - uses: actions/upload-artifact@v4
         if: inputs.release_label

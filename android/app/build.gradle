@@ -12,6 +12,22 @@ android {
         versionCode = (project.findProperty('encollabVersionCode') ?: '1').toInteger()
         versionName = (project.findProperty('encollabVersionName') ?: '0.1.0-dev')
     }
+    // Keep local debug builds universal. Release automation opts into per-ABI APKs.
+    if (project.hasProperty('compactApks')) {
+        splits {
+            abi {
+                enable true
+                reset()
+                include 'arm64-v8a', 'x86_64'
+                universalApk false
+            }
+        }
+        packaging {
+            jniLibs {
+                useLegacyPackaging = true
+            }
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
