@@ -124,14 +124,73 @@ function loadSheetPayload(rawStr) {
   return empty();
 }
 
-function serializeSheetPayload() {
-  return JSON.stringify({
-    grid: state.sheetData,
-    colWidths: state.sheetMeta.colWidths || {},
-    styles: state.sheetMeta.styles || {},
-    charts: state.sheetMeta.charts || [],
-    freezeHeader: !!state.sheetMeta.freezeHeader,
-  });
+function readWorkbook(raw) {
+  let book;
+  try { book = JSON.parse(raw); } catch {}
+  if (!Array.isArray(book?.sheets) || !book.sheets.length)
+    return [{name:'Sheet1', ...loadSheetPayload(raw)}];
+  return book.sheets.map((tab,i) => ({
+    name:String(tab.name || 'Sheet'+(i+1)), ...loadSheetPayload(JSON.stringify(tab))
+  }));
+}
+
+function syncActiveTab() {
+  const m = state.sheetMeta;
+  m.index ??= 0;
+  m.sheets ??= [{name:'Sheet1'}];
+  Object.assign(m.sheets[m.index], {grid:state.sheetData, colWidths:m.colWidths,
+    styles:m.styles, charts:m.charts, freezeHeader:m.freezeHeader});
+  return m.sheets;
+}
+
+function activateTab(index) {
+  const m = state.sheetMeta, tab = m.sheets[index];
+  m.index = index;
+  state.sheetData = tab.grid;
+  Object.assign(m, {styles:tab.styles, charts:tab.charts, colWidths:tab.colWidths,
+    freezeHeader:tab.freezeHeader, active:{r:0,c:0}, dragMode:null,
+    selection:{r1:0,c1:0,r2:0,c2:0,mode:'cell'}});
+}
+
+function serializeSheetPayload(history = false) {
+  return JSON.stringify({sheets:syncActiveTab(), index:history ? state.sheetMeta.index : undefined});
+}
+
+function restoreWorkbook(raw) {
+  state.sheetMeta.sheets = readWorkbook(raw);
+  activateTab(JSON.parse(raw).index || 0);
+}
+
+function switchSheet(index) {
+  syncActiveTab();
+  activateTab(index);
+  const root = document.getElementById('sheetEditorRoot');
+  if (!root) return;
+  root.outerHTML = renderSheetEditorHtml(state.sheetMeta.loadedPath, '');
+  attachSheetHandlers();
+}
+
+function addSheet(name) {
+  const tabs = syncActiveTab();
+  let n = tabs.length+1;
+  const exists = v => tabs.some(t => t.name.toLowerCase() === v.toLowerCase());
+  while (exists('Sheet'+n)) n++;
+  if (name === undefined) name = prompt('New sheet name', 'Sheet'+n);
+  if (name == null) return;
+  name = name.trim();
+  if (!name || exists(name) || /[!:\[\]\\/?*\n\r]/.test(name)) return toast('Choose a unique, valid sheet name',true);
+  pushSheetUndo();
+  tabs.push({name, ...loadSheetPayload('')});
+  switchSheet(tabs.length-1);
+}
+
+function saveWorkbook() { return saveLiveDocText(serializeSheetPayload()); }
+
+function referenceGrid(name, local) {
+  if (!name) return local;
+  const m = state.sheetMeta;
+  const i = m?.sheets?.findIndex(t => t.name.toLowerCase() === name.toLowerCase());
+  return i === m?.index && i != null ? state.sheetData : m?.sheets?.[i]?.grid;
 }
 
 // ============================================================================
@@ -163,6 +222,12 @@ function tokenizeFormula(expr) {
     }
     if ('+-*/^%=<>&'.includes(ch)) { toks.push({ t: 'op', v: ch }); i++; continue; }
     if ('(),:'.includes(ch)) { toks.push({ t: ch, v: ch }); i++; continue; }
+    const qualified = expr.slice(i).match(/^(?:'((?:[^']|'')+)'|([A-Za-z_][\w.]*))!(\$?[A-Za-z]{1,3}\$?\d+)/);
+    if (qualified) {
+      toks.push({t:'id', sheet:qualified[1]?.replace(/''/g,"'") || qualified[2], v:qualified[3]});
+      i += qualified[0].length;
+      continue;
+    }
     const idm = expr.slice(i).match(/^(\$?[A-Za-z_][A-Za-z0-9_$.]*)/);
     if (idm) {
       const raw = idm[1];
@@ -194,7 +259,10 @@ function toStr(v) {
 }
 
 function evalCellRaw(r, c, grid, visited) {
-  const key = `${r},${c}`;
+  if (!grid || r < 0 || c < 0) return new SheetErr('#REF!');
+  const m = state.sheetMeta;
+  const sheet = grid === state.sheetData ? m?.index ?? 0 : m?.sheets?.findIndex(t => t.grid === grid);
+  const key = [sheet,r,c].join(',');
   if (visited.has(key)) return new SheetErr('#REF!');
   const raw = grid[r]?.[c];
   if (raw === undefined || raw === null) return '';
@@ -213,15 +281,17 @@ function evalCellRaw(r, c, grid, visited) {
     const peek = () => toks[pos];
     const next = () => toks[pos++];
 
-    function getRangeMatrix(aRef, bRef) {
+    function getRangeMatrix(aRef, bRef, source) {
+      if (!source) return new SheetErr('#REF!');
       const a = parseCellRef(aRef), b = parseCellRef(bRef);
       if (!a || !b) return new SheetErr('#REF!');
       const r1 = Math.min(a.r, b.r), r2 = Math.max(a.r, b.r);
       const c1 = Math.min(a.c, b.c), c2 = Math.max(a.c, b.c);
+      if (r1 < 0 || !Number.isSafeInteger(r2) || (r2-r1+1)*(c2-c1+1)>100000) return new SheetErr('#REF!');
       const mat = [];
       for (let rr = r1; rr <= r2; rr++) {
         const row = [];
-        for (let cc = c1; cc <= c2; cc++) row.push(evalCellRaw(rr, cc, grid, nextVisited));
+        for (let cc = c1; cc <= c2; cc++) row.push(evalCellRaw(rr, cc, source, nextVisited));
         mat.push(row);
       }
       return mat;
@@ -289,7 +359,7 @@ function evalCellRaw(r, c, grid, visited) {
       }
       if (fn === 'ISBLANK') {
         const a0 = argNodes[0];
-        if (a0 && a0.kind === 'ref') return (grid[a0.r]?.[a0.c] ?? '') === '';
+        if (a0 && a0.kind === 'ref') return (referenceGrid(a0.sheet,grid)?.[a0.r]?.[a0.c] ?? '') === '';
         const v = evalNode(a0); return v === '' || v === null || v === undefined;
       }
 
@@ -646,20 +716,21 @@ function evalCellRaw(r, c, grid, visited) {
           next();
           const endTk = next();
           if (!endTk || endTk.t !== 'id') throw new Error('#REF!');
-          return { kind: 'range', a: tk.v, b: endTk.v };
+          if (endTk.sheet && endTk.sheet.toLowerCase() !== tk.sheet?.toLowerCase()) throw new Error('#REF!');
+          return { kind: 'range', a: tk.v, b: endTk.v, sheet:tk.sheet };
         }
         const ref = parseCellRef(tk.v);
         if (!ref) throw new Error('#NAME?');
-        return { kind: 'ref', r: ref.r, c: ref.c };
+        return { kind: 'ref', sheet:tk.sheet, r: ref.r, c: ref.c };
       }
       throw new Error('#SYNTAX');
     }
 
     function evalNode(node) {
       if (node.kind === 'lit') return node.v;
-      if (node.kind === 'ref') return evalCellRaw(node.r, node.c, grid, nextVisited);
+      if (node.kind === 'ref') return evalCellRaw(node.r, node.c, referenceGrid(node.sheet,grid), nextVisited);
       if (node.kind === 'range') {
-        const mat = getRangeMatrix(node.a, node.b);
+        const mat = getRangeMatrix(node.a, node.b, referenceGrid(node.sheet,grid));
         return isErr(mat) ? mat : { __range: true, mat };
       }
       if (node.kind === 'call') return callFn(node.name, node.args);
@@ -726,20 +797,25 @@ function evalSheetCellDisplay(r, c, grid, styles) {
 
 // Shift cell references in formulas when rows or columns are inserted/deleted!
 function shiftFormulaRefs(grid, axis, atIdx, delta) {
-  const refRe = /(\$?)([A-Z]{1,3})(\$?)(\d+)/g;
-  return grid.map(row => row.map(cell => {
-    const s = String(cell ?? '');
-    if (!s.trim().startsWith('=')) return cell;
-    // Skip string literals while shifting references
-    return s.replace(/"(?:""|[^"])*"|(\$?)([A-Z]{1,3})(\$?)(\d+)/g, (full, d1, colS, d2, rowS) => {
-      if (!colS) return full;
-      let c = colLabelToIndex(colS);
-      let r = parseInt(rowS, 10) - 1;
-      if (axis === 'row' && !d2 && r >= atIdx) r = Math.max(0, r + delta);
-      if (axis === 'col' && !d1 && c >= atIdx) c = Math.max(0, c + delta);
-      return `${d1}${colIndexToLabel(c)}${d2}${r + 1}`;
-    });
-  }));
+  const tabs = syncActiveTab(), active = tabs[state.sheetMeta.index];
+  function shift(ref) {
+    const cell = parseCellRef(ref);
+    if (axis==='row' && cell.r>=atIdx) cell.r+=delta;
+    if (axis==='col' && cell.c>=atIdx) cell.c+=delta;
+    return formatPastedCellRef(cell.r,cell.c,ref.startsWith('$'),/\$\d+$/.test(ref));
+  }
+  for (const tab of tabs) {
+    tab.grid = tab.grid.map(row=>row.map(raw=>{
+      if (!String(raw).trim().startsWith('=')) return raw;
+      return raw.replace(sheetRefPattern,(full,name,a,b)=>{
+        if (!a) return full;
+        const target = name ? name.replace(/^'|'$/g,'').replace(/''/g,"'") : tab.name;
+        if (target.toLowerCase()!==active.name.toLowerCase()) return full;
+        return (name ? name+'!' : '')+shift(a)+(b ? ':'+shift(b) : '');
+      });
+    }));
+  }
+  return active.grid;
 }
 
 function shiftStylesMap(styles, axis, atIdx, delta) {
@@ -768,10 +844,11 @@ function ensureSheetState(filePath, contentStr) {
   if (state.sheetMeta && state.sheetMeta.loadedPath === filePath && Array.isArray(state.sheetData)) {
     return;
   }
-  const parsed = loadSheetPayload(contentStr);
+  const sheets = readWorkbook(contentStr);
+  const parsed = sheets[0];
   state.sheetData = parsed.grid;
   state.sheetMeta = {
-    loadedPath: filePath,
+    loadedPath: filePath, sheets, index:0,
     colWidths: parsed.colWidths || {},
     styles: parsed.styles || {},
     charts: parsed.charts || [],
@@ -806,7 +883,7 @@ function selectionLabel() {
 }
 
 function pushSheetUndo() {
-  const snap = serializeSheetPayload();
+  const snap = serializeSheetPayload(true);
   const st = state.sheetMeta;
   if (st.undoStack[st.undoStack.length - 1] !== snap) {
     st.undoStack.push(snap);
@@ -819,13 +896,8 @@ function pushSheetUndo() {
 function sheetUndo() {
   const st = state.sheetMeta;
   if (!st.undoStack.length) return toast('Nothing to undo');
-  st.redoStack.push(serializeSheetPayload());
-  const prev = loadSheetPayload(st.undoStack.pop());
-  state.sheetData = prev.grid;
-  st.colWidths = prev.colWidths;
-  st.styles = prev.styles;
-  st.charts = prev.charts || [];
-  st.freezeHeader = prev.freezeHeader;
+  st.redoStack.push(serializeSheetPayload(true));
+  restoreWorkbook(st.undoStack.pop());
   window.markDocDirty?.();
   render();
 }
@@ -833,13 +905,8 @@ function sheetUndo() {
 function sheetRedo() {
   const st = state.sheetMeta;
   if (!st.redoStack.length) return toast('Nothing to redo');
-  st.undoStack.push(serializeSheetPayload());
-  const next = loadSheetPayload(st.redoStack.pop());
-  state.sheetData = next.grid;
-  st.colWidths = next.colWidths;
-  st.styles = next.styles;
-  st.charts = next.charts || [];
-  st.freezeHeader = next.freezeHeader;
+  st.undoStack.push(serializeSheetPayload(true));
+  restoreWorkbook(st.redoStack.pop());
   window.markDocDirty?.();
   render();
 }
@@ -886,12 +953,19 @@ function renderSheetEditorHtml(filePath, rawContent) {
             <input type="file" accept=".csv,text/csv" data-ui-change="[&quot;importCsvIntoSheet&quot;,&quot;$el&quot;]" class="hidden" />
             <span class="btn-like-sm">Import CSV</span>
           </label>
+          <label class="u-pointer"><input type="file" accept=".ods" class="hidden" data-ui-change="[&quot;importOds&quot;,&quot;$el&quot;]" /><span class="btn-like-sm">Import ODS</span></label>
+          <button class="sm" data-ui-click="[&quot;exportOds&quot;]">Export ODS</button>
           <button class="sm" data-ui-click="[&quot;exportSheetCsv&quot;,true]">Export CSV</button>
           <button class="sm" data-ui-click="[&quot;exportSheetCsv&quot;,false]">Export Formulas</button>
-          <button class="sm primary" data-ui-click="[&quot;saveLiveDocText&quot;,serializeSheetPayload()]">Save</button>
+          <button class="sm primary" data-ui-click="[&quot;saveWorkbook&quot;]">Save</button>
         </div>
       </div>
 
+      <div class="row-wrap u-mb-8" aria-label="Workbook sheets">
+        ${state.sheetMeta.sheets.map((t,i) => `<button class="sm ${i===state.sheetMeta.index?'primary':''}" aria-pressed="${i===state.sheetMeta.index}" data-ui-click="[&quot;switchSheet&quot;,${i}]">${esc(t.name)}</button>`).join('')}
+        <button class="sm" data-ui-click="[&quot;addSheet&quot;]">+ Sheet</button>
+        <span class="muted">Reference a tab with =Sheet1!A1 or ='New York'!B2</span>
+      </div>
       <div class="formula-bar-wrap">
         <span id="sheetActiveAddr" class="formula-addr mono">${selectionLabel()}</span>
         <span class="formula-fx">fx</span>
@@ -1599,20 +1673,19 @@ function formatPastedCellRef(r, c, absC, absR) {
   return `${absC ? '$' : ''}${colIndexToLabel(c)}${absR ? '$' : ''}${r + 1}`;
 }
 
-// Transpose relative formula offsets when a copied cell moves from (srcR,srcC) to (dstR,dstC).
+function moveFormulaRefs(formula, srcR, srcC, dstR, dstC, transpose) {
+  if (!String(formula).trim().startsWith('=')) return formula;
+  function move(ref) {
+    const {r,c,absR,absC} = parseCellRef(ref);
+    return formatPastedCellRef(absR ? r : dstR + (transpose ? c-srcC : r-srcR),
+      absC ? c : dstC + (transpose ? r-srcR : c-srcC), absC, absR);
+  }
+  return formula.replace(sheetRefPattern,(full,name,a,b)=>a ?
+    (name ? name+'!' : '')+move(a)+(b ? ':'+move(b) : '') : full);
+}
+
 function adjustFormulaForTranspose(formula, srcR, srcC, dstR, dstC) {
-  const s = String(formula ?? '');
-  if (!s.trim().startsWith('=')) return formula;
-  return s.replace(/"(?:""|[^"])*"|(\$?)([A-Za-z]{1,3})(\$?)(\d+)/g, (full, d1, colS, d2, rowS) => {
-    if (!colS) return full;
-    const refC = colLabelToIndex(colS);
-    const refR = parseInt(rowS, 10) - 1;
-    const absC = d1 === '$';
-    const absR = d2 === '$';
-    const newR = absR ? refR : dstR + (refC - srcC);
-    const newC = absC ? refC : dstC + (refR - srcR);
-    return formatPastedCellRef(newR, newC, absC, absR);
-  });
+  return moveFormulaRefs(formula,srcR,srcC,dstR,dstC,true);
 }
 
 function snapshotSelectionClipboard() {
@@ -1758,40 +1831,14 @@ function clearSelectedCells() {
   render();
 }
 
-function letterIncrement(letter, amount){
-  if(amount == 0) return letter;
-  for(let j = letter.length - 1; j >= 0; j--){
-    if(letter[j] === 'Z'){
-      letter = letter.substr(0,j)+'A'+ letter.substr(j+1);
-    } else {
-      return letterIncrement(letter.substr(0,j)+ String.fromCharCode(letter.charCodeAt(j)+1) + letter.substr(j+1), amount-1);
-    }
-  }
-  return letterIncrement('A' + letter, amount - 1);
-}
-
 function sheetAutoFill() {
-  const { r1, c1, r2, c2, mode } = state.sheetMeta.selection;
-  const formula = state.sheetData[r1][c1];
-  if(formula.length == 0 || formula[0] != '=') return;
+  const {minR,minC,maxR,maxC} = getNormalizedSelection();
+  const formula = state.sheetData[minR][minC];
+  if (!String(formula).startsWith('=')) return;
   pushSheetUndo();
-  let subs = [];
-  let i = 0;
-  while(1){
-    let m = formula.substr(i).match(/\b[A-Z]+[0-9]+\b/);
-    if(!m) break;
-    subs.push([m[0].match(/[A-Za-z]+|\d+/g), i + m.index]);
-    i += m.index + m[0].length;
-  }
-  for(let y = r1; y <= r2; y++){
-    for(let x = c1; x <= c2; x++){
-      let newformula = '';
-      let i = 0;
-      for(let sub of subs){
-        newformula += formula.substring(i, sub[1]) + letterIncrement(sub[0][0], x - c1) +(parseInt(sub[0][1])+(y-r1));
-        i = sub[0][0].length + sub[0][1].length + sub[1];
-      }
-      state.sheetData[y][x] = newformula +  formula.substring(i);
+  for (let r=minR;r<=maxR;r++) {
+    for (let c=minC;c<=maxC;c++) {
+      state.sheetData[r][c] = moveFormulaRefs(formula,minR,minC,r,c,false);
     }
   }
   render();
@@ -1839,6 +1886,7 @@ function readRange1D(rangeStr) {
   if (!a || !b) return [];
   const r1 = Math.min(a.r, b.r), r2 = Math.max(a.r, b.r);
   const c1 = Math.min(a.c, b.c), c2 = Math.max(a.c, b.c);
+  if (r1<0 || !Number.isSafeInteger(r2) || (r2-r1+1)*(c2-c1+1)>50000) return [];
   const vals = [];
   for (let r = r1; r <= r2; r++) {
     for (let c = c1; c <= c2; c++) {
@@ -1858,6 +1906,9 @@ function openAddChartModal() {
       : defLabels;
     defY = `${cellCoord(sel.minR, sel.maxC)}:${cellCoord(sel.maxR, sel.maxC)}`;
   }
+  const ranges = sel.maxC>sel.minC && sel.maxR>sel.minR
+    ? Array.from({length:sel.maxC-sel.minC},(_,i)=>cellCoord(sel.minR,sel.minC+i+1)+':'+cellCoord(sel.maxR,sel.minC+i+1))
+    : [defY];
   openModal(`
     <h3>Add Spreadsheet Chart</h3>
     <label class="field-label">Chart Title</label>
@@ -1871,9 +1922,14 @@ function openAddChartModal() {
     </select>
     <div id="chRangeStd" class="split">
       <div><label class="field-label">Labels Range</label><input id="chLabels" value="${esc(defLabels)}" placeholder="A2:A5" /></div>
-      <div><label class="field-label" id="chValsLbl">Values Range(s)</label><input id="chVals" value="${esc(defY)}" placeholder="D2:D5 or B2:B5, D2:D5" /></div>
+      <div><label class="field-label" id="chValsLbl">Values Range(s)</label><input id="chVals" value="${esc(ranges.join(', '))}" placeholder="D2:D5 or B2:B5, D2:D5" /></div>
     </div>
-    <div id="chRangeXy" class="u-hidden-block">
+    <div id="lineOptions" hidden>
+      <label class="field-label">Series names, separated by commas (optional)</label>
+      <input id="lineNames" placeholder="Revenue, Costs" />
+      <button class="sm" data-ui-click="[&quot;addLineSeries&quot;]">+ Add series</button>
+    </div>
+    <div id="chRangeXy"  class="u-hidden-block">
       <div class="split">
         <div><label class="field-label">Labels Range (optional)</label><input id="chXyLabels" value="${esc(defLabels)}" placeholder="A2:A5" /></div>
         <div><label class="field-label">X Range</label><input id="chXyX" value="${esc(defX)}" placeholder="B2:B5" /></div>
@@ -1887,6 +1943,16 @@ function openAddChartModal() {
     </div>`);
 }
 
+function addLineSeries() {
+  const field = document.getElementById('chVals');
+  const last = field.value.split(',').pop().trim().split(':').map(parseCellRef);
+  if (last.some(r=>!r)) return toast('Enter a range first',true);
+  const start = field.value.length+2;
+  field.value += ', '+last.map(ref=>cellCoord(ref.r,ref.c+1)).join(':');
+  field.focus();
+  field.setSelectionRange(start,field.value.length);
+}
+
 function updateChartModalFields() {
   const t = document.getElementById('chType')?.value;
   const std = document.getElementById('chRangeStd');
@@ -1894,6 +1960,7 @@ function updateChartModalFields() {
   const vLbl = document.getElementById('chValsLbl');
   const vInp = document.getElementById('chVals');
   if (!std || !xy) return;
+  document.getElementById('lineOptions').hidden = t!=='line';
   if (t === 'xy') {
     std.style.display = 'none';
     xy.style.display = 'block';
@@ -1919,10 +1986,17 @@ function submitAddChart() {
   } else {
     const xRange = document.getElementById('chLabels').value.trim();
     const yRanges = document.getElementById('chVals').value.split(',').map(s => s.trim()).filter(Boolean);
+    if (type==='pie') yRanges.splice(1);
+    if (type==='line') {
+      const n = readRange1D(xRange).length;
+      if (!n || yRanges.some(yr=>readRange1D(yr).length!==n))
+        return toast('Each line needs one value per label',true);
+    }
     if (!xRange || !yRanges.length) return toast('Enter Labels and Values ranges', true);
     pushSheetUndo();
     state.sheetMeta.charts = state.sheetMeta.charts || [];
-    state.sheetMeta.charts.push({ id: String(Date.now()), title, type, xRange, yRanges });
+    state.sheetMeta.charts.push({ id: String(Date.now()), title, type, xRange, yRanges,
+      names:type==='line' ? document.getElementById('lineNames').value.split(',').map(s=>s.trim()) : [] });
   }
   closeModal();
   render();
@@ -1944,7 +2018,7 @@ function renderSheetChartsHtml() {
 function renderSingleChartCard(ch, idx) {
   const xRaw = readRange1D(ch.xRange);
   const series = (ch.yRanges || []).map((yr, sIdx) => ({
-    label: yr,
+    label: ch.names?.[sIdx] || yr,
     color: CHART_PALETTE[sIdx % CHART_PALETTE.length],
     vals: readRange1D(yr).map(v => (typeof v === 'number' && Number.isFinite(v)) ? v : (Number.isFinite(Number(v)) && v !== '' ? Number(v) : 0)),
   }));
@@ -2063,7 +2137,7 @@ function renderSingleChartCard(ch, idx) {
           const val = s.vals[i] ?? 0;
           const px = PAD_L + (i + 0.5) * slotW;
           const py = PAD_T + ph - ((val - minY) / spanY) * ph;
-          svgInner += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="${s.color}"><title>${esc(String(xRaw[i] ?? i + 1))}: ${val}</title></circle>`;
+          svgInner += `<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="${s.color}"><title>${esc(s.label)} · ${esc(String(xRaw[i] ?? i + 1))}: ${val}</title></circle>`;
         }
       });
     }
@@ -2078,6 +2152,235 @@ function renderSingleChartCard(ch, idx) {
           <button class="sm danger" data-ui-click="[&quot;deleteSheetChart&quot;,${idx}]">×</button>
         </div>
       </div>
+      ${ch.type==='line' ? `<div class="row-wrap">${series.map(s=>`<span><svg width="18" height="10"><rect y="3" width="16" height="4" fill="${s.color}"/></svg> ${esc(s.label)}</span>`).join('')}</div>` : ''}
       <svg viewBox="0 0 ${W} ${H}" class="u-sheet-svg">${svgInner}</svg>
     </div>`;
+}
+
+// Basic ODS interchange. Store ZIP members uncompressed so mimetype comes
+// first and can be read directly. Accept both stored and deflated content.
+const odsMime = 'application/vnd.oasis.opendocument.spreadsheet';
+const odsNS = part => part==='of' ? 'urn:oasis:names:tc:opendocument:xmlns:of:1.2' : 'urn:oasis:names:tc:opendocument:xmlns:'+part+':1.0';
+function odsCRC(bytes) {
+  let c = -1;
+  for (const b of bytes) {
+    c ^= b;
+    for (let i=0;i<8;i++) c = (c>>>1) ^ (c&1 ? 0xedb88320 : 0);
+  }
+  return ~c >>> 0;
+}
+
+function odsZip(entries) {
+  const parts = [], directory = [], encoder = new TextEncoder();
+  let offset = 0, size = 0;
+  for (const [path,source] of entries) {
+    const name = encoder.encode(path), data = encoder.encode(source);
+    const local = new DataView(new ArrayBuffer(30)), central = new DataView(new ArrayBuffer(46));
+    local.setUint32(0,0x04034b50,true);
+    local.setUint16(4,20,true);
+    local.setUint16(12,33,true);
+    local.setUint32(14,odsCRC(data),true);
+    local.setUint32(18,data.length,true);
+    local.setUint32(22,data.length,true);
+    local.setUint16(26,name.length,true);
+    central.setUint32(0,0x02014b50,true);
+    central.setUint16(4,20,true);
+    new Uint8Array(central.buffer,6,26).set(new Uint8Array(local.buffer,4));
+    central.setUint32(42,offset,true);
+    parts.push(local,name,data);
+    directory.push(central,name);
+    offset += 30+name.length+data.length;
+    size += 46+name.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true);
+  end.setUint16(8,entries.length,true);
+  end.setUint16(10,entries.length,true);
+  end.setUint32(12,size,true);
+  end.setUint32(16,offset,true);
+  return new Blob([...parts,...directory,end],{type:odsMime});
+}
+
+async function odsContent(file) {
+  if (file.size > 32*1024*1024) throw Error('ODS exceeds 32 MiB');
+  const bytes = await file.arrayBuffer(), dv = new DataView(bytes);
+  const u16 = i=>dv.getUint16(i,true), u32 = i=>dv.getUint32(i,true);
+  let e = bytes.byteLength-22;
+  while (e>=0 && u32(e)!==0x06054b50) e--;
+  if (e<0) throw Error('Invalid ODS archive');
+  const decoder = new TextDecoder('utf-8',{fatal:true});
+  let p = u32(e+16);
+  for (let i=0;i<u16(e+10);i++) {
+    if (u32(p)!==0x02014b50) break;
+    const name = decoder.decode(new Uint8Array(bytes,p+46,u16(p+28)));
+    if (name === 'content.xml') {
+      const at = u32(p+42), method = u16(p+10), len = u32(p+24);
+      if (u32(at)!==0x04034b50 || u16(p+8)&1 || ![0,8].includes(method))
+        throw Error('Unsupported or encrypted ODS');
+      if (len>8*1024*1024) throw Error('Sheet XML exceeds 8 MiB');
+      const data = new Uint8Array(bytes,at+30+u16(at+26)+u16(at+28),u32(p+20));
+      let result = data;
+      if (method===8) {
+        const reader = new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+        result = new Uint8Array(len);
+        let pos = 0;
+        for (;;) {
+          const {done,value} = await reader.read();
+          if (done) break;
+          if (pos+value.length>len) { await reader.cancel(); throw Error('Invalid ODS size'); }
+          result.set(value,pos);
+          pos += value.length;
+        }
+        if (pos!==len) throw Error('Incomplete ODS');
+      }
+      if (result.length!==len || odsCRC(result)!==u32(p+16)) throw Error('Damaged ODS');
+      return decoder.decode(result);
+    }
+    p += 46+u16(p+28)+u16(p+30)+u16(p+32);
+  }
+  throw Error('Missing content.xml');
+}
+
+// Keep quoted strings intact when translating A1 references and separators.
+const sheetRefPattern = /"(?:""|[^"])*"|(?<![\w.])(?:('(?:[^']|'')+'|[a-z_][\w.]*)!)?(\$?[a-z]{1,3}\$?\d+)(?:\s*:\s*(\$?[a-z]{1,3}\$?\d+))?(?![\w(])|,/gi;
+function toOpenFormula(raw) {
+  return 'of:'+raw.replace(sheetRefPattern,(full,name,a,b)=>{
+    if (!a) return full===',' ? ';' : full;
+    const prefix = name || '';
+    return '['+prefix+'.'+a+(b ? ':'+prefix+'.'+b : '')+']';
+  });
+}
+
+function fromOpenFormula(raw) {
+  return raw.replace(/^\w+:/,'').replace(/"(?:""|[^"])*"|\[([^\]]+)\]|;/g,(full,ref)=>{
+    if (!ref) return full===';' ? ',' : full;
+    const ends = ref.split(':').map(s=>s.match(/^\$?(.*?)\.(\$?[a-z]{1,3}\$?\d+)$/i));
+    if (ends.some(x=>!x) || ends.length>2 || (ends[1]?.[1] && ends[1][1]!==ends[0][1])) return full;
+    return (ends[0][1] ? ends[0][1]+'!' : '')+ends.map(x=>x[2]).join(':');
+  });
+}
+
+function makeOds() {
+  const xml = s=>String(s).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replaceAll('&','&amp;')
+    .replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+  const tables = syncActiveTab().map(({name,grid})=>{
+    const rows = grid.map((row,r)=>'<table:table-row>'+row.map((raw,c)=>{
+      if (raw==='' || raw==null) return '<table:table-cell/>';
+      const formula = String(raw).trim().startsWith('=');
+      const val = evalCellRaw(r,c,grid,new Set());
+      const numeric = Number.isFinite(val);
+      const text = numeric ? String(val) : formula ? formatSheetValue(val) : String(raw);
+      const attrs = numeric ? 'office:value-type="float" office:value="'+val+'"' : 'office:value-type="string"';
+      const f = formula ? ' table:formula="'+xml(toOpenFormula(String(raw).trim()))+'"' : '';
+      return '<table:table-cell '+attrs+f+'><text:p>'+xml(text)
+        .replace(/ +/g,m=>'<text:s text:c="'+m.length+'"/>').replace(/\n/g,'<text:line-break/>').replace(/\t/g,'<text:tab/>')+'</text:p></table:table-cell>';
+    }).join('')+'</table:table-row>').join('');
+    return '<table:table table:name="'+xml(name)+'"><table:table-column table:number-columns-repeated="'+grid[0].length+'"/>'+rows+'</table:table>';
+  }).join('');
+  const ns = ['office','table','text','of'].map(n=>'xmlns:'+n+'="'+odsNS(n)+'"').join(' ');
+  const content = '<office:document-content '+ns+' office:version="1.2"><office:body><office:spreadsheet>'+tables+'</office:spreadsheet></office:body></office:document-content>';
+  const manifest = '<manifest:manifest xmlns:manifest="'+odsNS('manifest')+'" manifest:version="1.2">'+
+    '<manifest:file-entry manifest:full-path="/" manifest:media-type="'+odsMime+'"/>'+
+    '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/></manifest:manifest>';
+  return odsZip([['mimetype',odsMime],['content.xml',content],['META-INF/manifest.xml',manifest]]);
+}
+
+function exportOds() {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(makeOds());
+  a.download = state.sheetMeta.loadedPath.split('/').pop().replace(/\.sheet$/i,'')+'.ods';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+
+async function parseOds(file) {
+  const source = await odsContent(file);
+  if (/<!DOCTYPE/i.test(source)) throw Error('Unsupported XML declaration');
+  const doc = new DOMParser().parseFromString(source,'application/xml');
+  if (doc.querySelector('parsererror')) throw Error('Invalid spreadsheet XML');
+  const table = odsNS('table'), office = odsNS('office'), text = odsNS('text');
+  const book = doc.getElementsByTagNameNS(office,'spreadsheet')[0];
+  if (!book) throw Error('Missing spreadsheet');
+  const sheets = [];
+  let remaining = 50000, chars = 2000000;
+  function count(node,key,ns=table) {
+    const n = Number(node.getAttributeNS(ns,key) || 1);
+    if (!Number.isSafeInteger(n) || n<1) throw Error('Invalid repeat count');
+    return n;
+  }
+  function value(cell) {
+    const formula = cell.getAttributeNS(table,'formula');
+    if (formula) return fromOpenFormula(formula);
+    for (const key of ['value','date-value','time-value','boolean-value']) {
+      if (cell.hasAttributeNS(office,key)) return cell.getAttributeNS(office,key);
+    }
+    if (cell.hasAttributeNS(office,'string-value')) {
+      const str = cell.getAttributeNS(office,'string-value');
+      return str.trimStart().startsWith('=') ? "'"+str : str;
+    }
+    const lines = [...cell.getElementsByTagNameNS(text,'p')];
+    for (const line of lines) {
+      for (const el of [...line.getElementsByTagNameNS(text,'*')]) {
+        if (el.localName==='s') {
+          const n = count(el,'c',text);
+          if (n>chars) throw Error('Too much text');
+          chars-=n;
+          el.replaceWith(' '.repeat(n));
+        } else if (el.localName==='line-break') el.replaceWith('\n');
+        else if (el.localName==='tab') el.replaceWith('\t');
+      }
+    }
+    const str = lines.map(l=>l.textContent).join('\n');
+    // A string beginning with "=" is data, not an executable formula.
+    return str.trimStart().startsWith('=') ? "'"+str : str;
+  }
+  for (const tab of book.children) {
+    if (tab.namespaceURI!==table || tab.localName!=='table') continue;
+    const name = tab.getAttributeNS(table,'name') || 'Sheet'+(sheets.length+1);
+    if (sheets.some(t=>t.name.toLowerCase()===name.toLowerCase())) throw Error('Duplicate sheet name');
+    const rows = [];
+    let y = 0, width = 1;
+    for (const row of tab.getElementsByTagNameNS(table,'table-row')) {
+      const copies = count(row,'number-rows-repeated');
+      let x = 0;
+      const cells = [];
+      for (const cell of row.children) {
+        if (cell.namespaceURI!==table || !['table-cell','covered-table-cell'].includes(cell.localName)) continue;
+        const n = count(cell,'number-columns-repeated');
+        const v = value(cell);
+        if (v!=='') {
+          width = Math.max(width,x+n);
+          chars -= v.length*n*copies;
+          if ((y+copies)*width>remaining || chars<0) throw Error('Workbook too large for this editor');
+          for (let i=0;i<n;i++) cells[x+i]=v;
+        }
+        x+=n;
+      }
+      // LibreOffice can repeat empty rows/columns to the edge of the sheet.
+      if (cells.length) for (let i=0;i<copies;i++) rows[y+i]=cells;
+      y+=copies;
+    }
+    const height = Math.max(1,rows.length);
+    if ((remaining-=height*width)<0 || sheets.length>=100) throw Error('Too many cells or tabs');
+    const grid = Array.from({length:height},(_,r)=>Array.from({length:width},(_,c)=>rows[r]?.[c] ?? ''));
+    sheets.push({...loadSheetPayload(''),name,grid});
+  }
+  if (!sheets.length) throw Error('No worksheets found');
+  return sheets;
+}
+
+async function importOds(input) {
+  const file = input.files[0], m = state.sheetMeta;
+  if (!file) return;
+  input.value = '';
+  try {
+    const sheets = await parseOds(file);
+    if (m!==state.sheetMeta || !input.isConnected) return;
+    if (!confirm('Replace all tabs with '+sheets.length+' imported sheet(s)? Basic import keeps values and supported formulas. Formatting and charts are omitted.')) return;
+    pushSheetUndo();
+    m.sheets = sheets;
+    activateTab(0);
+    switchSheet(0);
+    toast('Imported '+file.name);
+  } catch (e) { toast('Could not import ODS. '+e.message,true); }
 }

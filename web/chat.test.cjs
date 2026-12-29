@@ -247,6 +247,19 @@ const assert = require('node:assert/strict');
     assert.equal(await page.textContent('#prTab'),'Pull Requests (1)');
     assert.deepEqual(requests,[]);
     console.log('Verified chat, calendar, files, issues, repo, branch and PR pushes without HTTP');
+    const workbook = await page.evaluate(async () => {
+      document.getElementById('content').innerHTML =
+        renderSheetEditorHtml('roundtrip.sheet',JSON.stringify([['5','a  & b\nx'],['7','Ω']]));
+      attachSheetHandlers();
+      addSheet('New York');
+      commitCellValue(0,0,'=SUM(Sheet1!A1:A2)');
+      const sheets = await parseOds(makeOds());
+      const total = evalSheetCellDisplay(0,0,state.sheetData);
+      clearDocDirty();
+      return [sheets.map(t=>t.name),sheets[0].grid[0][1],sheets[1].grid[0][0],total];
+    });
+    assert.deepEqual(workbook,[['Sheet1','New York'],'a  & b\nx','=SUM(Sheet1!A1:A2)','12']);
+    console.log('Multi-sheet ODS round trip passed');
     mode = true;
     await page.goto('http://localhost:8050/');
     await page.click('[data-mode=pair]');
