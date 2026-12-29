@@ -1749,6 +1749,10 @@ async function applySpaceChange(space, d) {
     return renderCalendar(el,rows.sort((a,b) => a.start_ms-b.start_ms));
   }
   if (space !== state.space) return;
+  if (d.type === 'channel_notifications') {
+    updateChannelMode(space,d.channel_id,d.mode);
+    return;
+  }
   if (state.tab === 'chat' && v.messages && !state.dm) {
     if (d.type === 'channels') visibleDirectChannels = d.rows;
     else if (d.type === 'ephemeral' && d.channel_id === state.channel) {
@@ -1967,6 +1971,42 @@ function renderChatMsgCard(m, opts) {
   </div>`;
 }
 
+const channelModes = [
+  ['all', 'All messages and threads'],
+  ['messages', 'Messages and replies to me'],
+  ['mentions', 'Only @mentions'],
+  ['never', 'Never notify'],
+];
+const savingChannelModes = new Set();
+function updateChannelMode(space, channel, mode) {
+  if (state.space !== space) return;
+  const row = visibleDirectChannels.find(c => c.channel_id === channel);
+  if (row) row.notification_mode = mode;
+  const select = document.getElementById('channelNotifications');
+  if (select && !state.dm && state.channel === channel) {
+    select.value = mode;
+    select.disabled = savingChannelModes.has(space + ':' + channel);
+  }
+}
+
+async function saveChannelMode(space, channel, select) {
+  const key = space + ':' + channel;
+  savingChannelModes.add(key);
+  select.disabled = true;
+  try {
+    const mode = await api('/api/spaces/' + encodeURIComponent(space) + '/channel_notifications', {
+      method:'POST', body:JSON.stringify({channel_id:channel, mode:select.value})
+    });
+    updateChannelMode(space,channel,mode);
+  } catch (e) {
+    toast('Could not save channel notifications. ' + e.message, true);
+  } finally {
+    savingChannelModes.delete(key);
+    const row = visibleDirectChannels.find(c => c.channel_id === channel);
+    updateChannelMode(space,channel,row?.notification_mode || 'all');
+  }
+}
+
 let visibleDirectChannels = [];
 async function renderChat(el, fromMemory = false) {
   const version = ++chatVersion;
@@ -2037,6 +2077,14 @@ async function renderChat(el, fromMemory = false) {
                 ${pinnedCount ? `<button class="sm" data-ui-click="[&quot;openPinnedMessagesModal&quot;]">📌 Pinned (${pinnedCount})</button>` : ''}
                 ${peer?'':`<button class="sm" data-ui-click="[&quot;openEditTopicModal&quot;]" title="Edit channel topic">✎ Topic</button>`}
               </div>
+              ${peer ? '' : `<label class="row-wrap u-mt-6">
+                <span class="muted">Notifications</span>
+                <select id="channelNotifications" aria-label="Channel notifications">
+                  ${channelModes.map(([value,label]) =>
+                    `<option value="${value}" ${value === (curChan.notification_mode || 'all') ? 'selected' : ''}>${label}</option>`
+                  ).join('')}
+                </select>
+              </label>`}
               ${curChan.topic ? `<div class="muted u-33ad0287">${esc(curChan.topic)}</div>` : ''}
             </div>
             <div class="row u-22bf5aea">
@@ -2151,6 +2199,12 @@ async function renderChat(el, fromMemory = false) {
         </div>` : ''}
     </div>`;
 
+  const modeSelect = document.getElementById('channelNotifications');
+  if (modeSelect) {
+    const space = state.space, channel = state.channel;
+    modeSelect.disabled = savingChannelModes.has(space + ':' + channel);
+    modeSelect.addEventListener('change', () => saveChannelMode(space, channel, modeSelect));
+  }
   const chatIn = document.getElementById('chatIn');
   chatIn?.addEventListener('input', () => { state.chatDraft = chatIn.value; });
   chatIn?.addEventListener('keydown', e => {
