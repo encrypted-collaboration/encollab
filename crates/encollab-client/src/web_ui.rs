@@ -553,7 +553,7 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
     let send_task = tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
             if let Ok(txt) = serde_json::to_string(&ev) {
-                debug!("websocket send {}", txt);
+                debug!("websocket send {}", ev.kind);
                 if ws_tx.send(Message::Text(txt.into())).await.is_err() {
                     break;
                 }
@@ -2901,8 +2901,7 @@ async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectPara
             return Ok(([(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store"),
                 (header::CONTENT_DISPOSITION, "attachment"), (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response());
         }
-        messages.push(serde_json::json!({"id":id, "sender":sender.encode(), "text":body.text,
-            "name":body.name, "timestamp":body.timestamp, "action":body.action}));
+        messages.push(body.ui_row(id, sender));
     }
     if q.attachment.is_some() { return Err((StatusCode::NOT_FOUND, "file unavailable".into())); }
     Ok(Json(messages).into_response())
@@ -2910,6 +2909,8 @@ async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectPara
 
 #[derive(Deserialize)]
 struct DirectPost {
+    #[serde(default)]
+    receipt: bool,
     peer: String,
     profile: bool,
     text: String,
@@ -2919,7 +2920,7 @@ struct DirectPost {
 }
 
 async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
-    -> Result<Json<u64>, (StatusCode, String)> {
+    -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     use base64::Engine as _;
     let peer = UserId::decode(&p.peer).map_err(internal_err)?;
     if peer != st.engine.user_id() && !st.engine.db.list_contacts().map_err(internal_err)?.iter()
@@ -2931,7 +2932,10 @@ async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
         (!p.profile && (p.text.len()>16000 || p.name.len()>512 || data.as_ref().is_some_and(|b| b.len()>8*1024*1024))) {
         return Err((StatusCode::BAD_REQUEST, "message or file too large".into()));
     }
-    Ok(Json(st.engine.send_direct_action(peer, p.profile, p.text, p.name, data, p.action).await.map_err(internal_err)?))
+    let (receipt, body) = st.engine.send_direct_receipt(peer, p.profile, p.text, p.name, data, p.action)
+        .await.map_err(internal_err)?;
+    if !p.receipt { return Ok(Json(serde_json::json!(receipt.id))); }
+    Ok(Json(serde_json::json!({"previous":receipt.previous, "row":body.ui_row(receipt.id, st.engine.user_id())})))
 }
 
 #[derive(Deserialize)]

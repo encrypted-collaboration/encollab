@@ -1301,9 +1301,11 @@ impl ServerStore {
     // Sealed Inbox (Contact Requests / Direct Calendar Invites)
     // ========================================================================
 
-    pub fn direct_send(&self, uid: UserId, did: DeviceId, msg: encollab_proto::DirectRecord,
-        attachment: Option<encollab_crypto::EncryptedEnvelope>) -> StoreResult<u64> {
-        let raw = to_cbor(&msg)?;
+    pub fn direct_send(&self, uid: UserId, did: DeviceId, req: &encollab_proto::DirectSend)
+        -> StoreResult<encollab_proto::DirectReceipt> {
+        let msg = &req.record;
+        let attachment = &req.attachment;
+        let raw = to_cbor(msg)?;
         if msg.sender != uid || msg.device != did || raw.len() > 128 * 1024 ||
             (msg.profile && attachment.is_some()) {
             return Err(StoreError::BadRequest("invalid direct message".into()));
@@ -1313,10 +1315,27 @@ impl ServerStore {
         let tx = conn.transaction()?;
         let sender = uid.encode();
         let recipient = msg.recipient.encode();
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM users WHERE user_id=? AND deleted=0)",
-            [&recipient], |r| r.get::<_,bool>(0))? {
-            return Err(StoreError::NotFound("unknown recipient".into()));
+        // Validate the two verified key versions atomically with the append.
+        // A rotation racing a send must never commit under a stale recipient key.
+        for (user, expected) in [(&sender, req.sender_head), (&recipient, req.recipient_head)] {
+            let actual: String = tx.query_row(
+                "SELECT sigchain_head_hash FROM users WHERE user_id=? AND deleted=0",
+                [user], |r| r.get(0)).optional()?
+                .ok_or_else(|| StoreError::NotFound("unknown participant".into()))?;
+            if actual != expected.to_hex() {
+                return Err(StoreError::Conflict("direct key version changed".into()));
+            }
         }
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM devices WHERE user_id=? AND device_id=? AND revoked=0)",
+            params![sender,did.encode()], |r| r.get::<_,bool>(0))? {
+            return Err(StoreError::Unauthorized("device revoked".into()));
+        }
+        let previous: u64 = if msg.profile { 0 } else {
+            tx.query_row("SELECT max(
+                coalesce((SELECT max(id) FROM direct WHERE sender=?1 AND recipient=?2 AND profile=0),0),
+                coalesce((SELECT max(id) FROM direct WHERE sender=?2 AND recipient=?1 AND profile=0),0))",
+                params![sender,recipient], |r| r.get(0))?
+        };
         let mut delta = (raw.len() + data.len()) as i64;
         if msg.profile {
             delta -= tx.query_row("SELECT length(record) FROM direct WHERE sender=? AND recipient=? AND profile=1",
@@ -1328,7 +1347,7 @@ impl ServerStore {
         let id = tx.last_insert_rowid();
         add_space_bytes_locked(&tx, &SpaceId::Personal(uid), delta)?;
         tx.commit()?;
-        Ok(id as u64)
+        Ok(encollab_proto::DirectReceipt { id: id as u64, previous })
     }
 
     // Return only this user's conversations, without loading message bodies.

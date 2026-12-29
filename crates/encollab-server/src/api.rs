@@ -741,8 +741,14 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
     let (conn_id, mut rx) = state.hub.register(user_id, device_id);
     let (mut ws_tx, mut ws_rx) = socket.split();
 
+    let store = state.store.clone();
     let send_task = tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
+            // Long-lived sockets may outlast device authorization.
+            if matches!(&frame, RealtimeServerFrame::DirectDelivery { .. })
+                && store.verify_active_device(&user_id, &device_id).is_err() {
+                break;
+            }
             if let Ok(bytes) = to_cbor(&frame) {
                 if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
                     break;
@@ -824,11 +830,10 @@ async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_i
 async fn direct_send(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
     -> Result<Response, ApiError> {
     let (uid, did, _) = require_auth(&state, &peer)?;
-    let (record, attachment): (encollab_proto::DirectRecord, _) = decode_cbor(&body)?;
-    let (recipient, profile) = (record.recipient, record.profile);
-    let id = state.store.direct_send(uid, did, record, attachment)?;
-    state.hub.notify_direct(uid, recipient, profile, id);
-    cbor_resp(&id)
+    let req: encollab_proto::DirectSend = decode_cbor(&body)?;
+    let receipt = state.store.direct_send(uid, did, &req)?;
+    state.hub.notify_direct(&req.record, req.sender_head, receipt);
+    cbor_resp(&receipt)
 }
 
 async fn direct_peers(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>)

@@ -112,6 +112,8 @@ pub struct ClientEngine {
     hlc_last: Arc<Mutex<Option<HlcTimestamp>>>,
     /// Cached verified User SigChains
     user_cache: Arc<RwLock<HashMap<UserId, VerifiedUserState>>>,
+    // Only locally verified chains are eligible for the direct fast path.
+    direct_verified: Arc<Mutex<HashMap<UserId, (Hash32, Instant)>>>,
     /// Cached verified Team SigChains & recovered PTK rings
     team_cache: Arc<RwLock<HashMap<TeamId, (VerifiedTeamState, BTreeMap<u32, SymKey>)>>>,
     team_refresh: Arc<Mutex<HashMap<TeamId, Arc<tokio::sync::Mutex<()>>>>>,
@@ -463,6 +465,7 @@ impl ClientEngine {
             db,
             hlc_last: Arc::new(Mutex::new(None)),
             user_cache: Arc::new(RwLock::new(HashMap::new())),
+            direct_verified: Arc::new(Mutex::new(HashMap::new())),
             team_refresh: Arc::new(Mutex::new(HashMap::new())),
             team_cache: Arc::new(RwLock::new(HashMap::new())),
             ephemeral_buf: Arc::new(Mutex::new(HashMap::new())),
@@ -1431,6 +1434,7 @@ impl ClientEngine {
             .write()
             .unwrap()
             .insert(*user_id, verified.clone());
+        self.direct_verified.lock().unwrap().insert(*user_id, (verified.head_hash, Instant::now()));
         Ok(verified)
     }
 
@@ -4438,14 +4442,37 @@ impl ClientEngine {
 
     pub async fn send_direct_action(&self, peer: UserId, profile: bool, text: String, name: String,
         file: Option<Vec<u8>>, action: Option<DirectAction>) -> anyhow::Result<u64> {
+        Ok(self.send_direct_receipt(peer, profile, text, name, file, action).await?.0.id)
+    }
+
+    async fn direct_user(&self, uid: UserId, expected: Option<Hash32>, force: bool)
+        -> anyhow::Result<VerifiedUserState> {
+        if !force {
+            let version = self.direct_verified.lock().unwrap().get(&uid).copied();
+            if let Some((hash, at)) = version {
+                if at.elapsed() < Duration::from_secs(300) && expected.is_none_or(|h| h == hash) {
+                    let cache = self.user_cache.read().unwrap();
+                    if let Some(user) = cache.get(&uid).filter(|u| u.head_hash == hash) {
+                        if self.db.get_sigchain_head("user", &uid.encode())? ==
+                            Some((user.head_seq, hash.to_hex())) {
+                            return Ok(user.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.fetch_and_verify_user(&uid).await
+    }
+
+    pub(crate) async fn send_direct_receipt(&self, peer: UserId, profile: bool, text: String,
+        name: String, file: Option<Vec<u8>>, action: Option<DirectAction>)
+        -> anyhow::Result<(encollab_proto::DirectReceipt, DirectBody)> {
         if let Some(DirectAction::React { emoji, .. }) = &action {
             anyhow::ensure!(!emoji.is_empty() && emoji.len() <= 128, "invalid reaction");
         }
         anyhow::ensure!(action.is_none() || !profile, "invalid profile action");
         let me = self.user_id();
         let device = self.device_id();
-        let mine = self.fetch_and_verify_user(&me).await?;
-        let other = self.fetch_and_verify_user(&peer).await?;
         let key = file.as_ref().map(|_| SymKey::random());
         let attachment = match (key.as_ref(), file) {
             (Some(k), Some(data)) => Some(aead_encrypt(k, DIRECT_DOMAIN.as_bytes(), &data)?),
@@ -4454,13 +4481,48 @@ impl ClientEngine {
         let body = DirectBody { text, name, action, timestamp: Utc::now().timestamp_millis(), key: key.map(|k| *k.as_bytes()) };
         let aad = to_cbor(&(DIRECT_DOMAIN, me, device, peer, profile))?;
         let signature = self.device.sign.sign(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?)?;
-        let raw = to_cbor(&(body, signature))?;
-        let msg = encollab_proto::DirectRecord {
-            sender: me, device, recipient: peer, profile,
-            outgoing: seal_box(mine.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing sender key"))?, &aad, &raw)?,
-            incoming: seal_box(other.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing recipient key"))?, &aad, &raw)?,
-        };
-        Ok(self.transport.post_cbor("/v1/direct/send", &(msg, attachment)).await?)
+        let raw = to_cbor(&(&body, signature))?;
+        for retry in [false, true] {
+            let mine = self.direct_user(me, None, retry).await?;
+            let other = if peer == me { mine.clone() } else { self.direct_user(peer, None, retry).await? };
+            let record = encollab_proto::DirectRecord {
+                sender: me, device, recipient: peer, profile,
+                outgoing: seal_box(mine.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing sender key"))?, &aad, &raw)?,
+                incoming: seal_box(other.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing recipient key"))?, &aad, &raw)?,
+            };
+            let req = encollab_proto::DirectSend {
+                record, attachment: attachment.clone(),
+                sender_head: mine.head_hash, recipient_head: other.head_hash,
+            };
+            match self.transport.post_cbor("/v1/direct/send", &req).await {
+                Ok(receipt) => return Ok((receipt, body)),
+                Err(crate::transport::TransportError::ServerStatus(409, _)) if !retry => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        unreachable!()
+    }
+
+    // Both live and historical records must authenticate exactly the same fields.
+    fn open_direct(&self, author: &VerifiedUserState, device: DeviceId, recipient: UserId,
+                   profile: bool, sealed: &SealedBox) -> anyhow::Result<DirectBody> {
+        let aad = to_cbor(&(DIRECT_DOMAIN, author.user_id, device, recipient, profile))?;
+        let pk = author.device_sign_key(&device).ok_or_else(|| anyhow::anyhow!("unknown sender device"))?;
+        let raw = self.ks.read().unwrap().puks.values().rev()
+            .find_map(|puk| open_box(&puk.kem_keypair().ok()?, &aad, sealed).ok())
+            .ok_or_else(|| anyhow::anyhow!("cannot open direct message"))?;
+        let (body, sig): (DirectBody, HybridSignature) = from_cbor(&raw)?;
+        pk.verify(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?, &sig)?;
+        Ok(body)
+    }
+
+    pub(crate) async fn verify_direct_delivery(&self, d: &encollab_proto::DirectDelivery)
+        -> anyhow::Result<DirectBody> {
+        let me = self.user_id();
+        anyhow::ensure!(d.recipient == me || (!d.profile && d.sender == me), "wrong direct participants");
+        anyhow::ensure!(d.receipt.id > d.receipt.previous, "invalid direct cursor");
+        let author = self.direct_user(d.sender, Some(d.sender_head), false).await?;
+        self.open_direct(&author, d.device, d.recipient, d.profile, &d.sealed)
     }
 
     pub async fn read_direct(&self, q: encollab_proto::DirectQuery)
@@ -4470,7 +4532,6 @@ impl ClientEngine {
         let me = self.user_id();
         let mut authors = HashMap::new();
         let mut messages = Vec::new();
-        let puks = self.ks.read().unwrap().puks.clone();
         for (id, m, file) in rows {
             anyhow::ensure!(m.profile == q.profile && id > q.after && q.attachment.is_none_or(|a| a == id), "unexpected record");
             let sealed = if m.sender == q.peer && m.recipient == me {
@@ -4479,20 +4540,11 @@ impl ClientEngine {
                 anyhow::ensure!(!q.profile && m.sender == me && m.recipient == q.peer, "wrong participants");
                 &m.outgoing
             };
-            let aad = to_cbor(&(DIRECT_DOMAIN, m.sender, m.device, m.recipient, m.profile))?;
             if !authors.contains_key(&m.sender) {
                 authors.insert(m.sender, self.fetch_and_verify_user(&m.sender).await?);
             }
             // An unreadable or revoked-device entry must not block later messages.
-            let verified = (|| -> anyhow::Result<DirectBody> {
-                let pk = authors[&m.sender].device_sign_key(&m.device)
-                    .ok_or_else(|| anyhow::anyhow!("unknown sender device"))?;
-                let raw = puks.values().rev().find_map(|puk| open_box(&puk.kem_keypair().ok()?, &aad, sealed).ok())
-                    .ok_or_else(|| anyhow::anyhow!("cannot open direct message"))?;
-                let (body, sig): (DirectBody, HybridSignature) = from_cbor(&raw)?;
-                pk.verify(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?, &sig)?;
-                Ok(body)
-            })();
+            let verified = self.open_direct(&authors[&m.sender], m.device, m.recipient, m.profile, sealed);
             let body = match verified {
                 Ok(body) => body,
                 Err(e) if q.profile || q.attachment.is_some() => return Err(e),
@@ -4506,5 +4558,13 @@ impl ClientEngine {
             messages.push((id, m.sender, body, bytes));
         }
         Ok(messages)
+    }
+}
+
+// Never serialize the attachment decryption key into a UI response or push.
+impl DirectBody {
+    pub(crate) fn ui_row(&self, id: u64, sender: UserId) -> serde_json::Value {
+        serde_json::json!({"id":id,"sender":sender.encode(),"text":self.text,"name":self.name,
+            "timestamp":self.timestamp,"action":self.action})
     }
 }

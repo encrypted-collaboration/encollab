@@ -123,12 +123,37 @@ async fn test_full_e2e_collaboration_and_zero_plaintext_server() -> anyhow::Resu
     let update = tokio::time::timeout(std::time::Duration::from_secs(5),alerts.recv()).await??;
     assert_eq!(update.kind,"profile_changed");
     assert_eq!(update.space_id,alice.user_id().encode());
-    bob_live.close();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5),alerts.recv()).await??;
+    assert!(second.payload.unwrap().contains("NewProfileSentinel"));
+    let alice_live = encollab_client::RealtimeHandle::connect(alice.clone()).await?;
+    let mut alice_alerts = alice.subscribe_ui_events();
+    // Both participants have verified the other user's chain. A reaction must
+    // cost a single POST, even with the live echo going to the sender too.
+    bob.fetch_and_verify_user(&bob.user_id()).await?;
+    let a_count = alice.transport.request_count();
+    let b_count = bob.transport.request_count();
     use encollab_client::engine::DirectAction;
     bob.send_direct_action(alice.user_id(),false,String::new(),String::new(),None,
         Some(DirectAction::React {target:id,emoji:"👍".into(),added:true})).await?;
+    let reaction = tokio::time::timeout(std::time::Duration::from_secs(5),alice_alerts.recv()).await??;
+    let echo = tokio::time::timeout(std::time::Duration::from_secs(5),alerts.recv()).await??;
+    assert_eq!(reaction.kind, "chat_message");
+    assert_eq!(echo.kind, "direct_changed");
+    let data = reaction.payload.unwrap();
+    assert!(data.contains("Reacted 👍") && data.contains("\"row\""));
+    assert!(!data.contains("\"key\""));
+    assert_eq!(alice.transport.request_count(), a_count);
+    assert_eq!(bob.transport.request_count(), b_count + 1);
     let history = alice.read_direct(query(bob.user_id(),None)).await?;
     assert!(matches!(&history[1].2.action,Some(DirectAction::React {target,added:true,..}) if *target == id));
+
+    bob.send_direct_action(alice.user_id(),false,String::new(),String::new(),None,
+        Some(DirectAction::React {target:id,emoji:"👍".into(),added:false})).await?;
+    let removal = tokio::time::timeout(std::time::Duration::from_secs(5),alice_alerts.recv()).await??;
+    assert_eq!(removal.kind, "direct_changed");
+    assert!(removal.payload.unwrap().contains("\"added\":false"));
+    alice_live.close();
+    bob_live.close();
 
     let token = "a".repeat(64);
     let relay = |who, op: &str, data: &str| store.pairing_relay(who,op,token.clone(),data.into());
