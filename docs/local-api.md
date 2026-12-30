@@ -140,6 +140,8 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/spaces/{space_id}/live_doc` |
 | `POST` | `/api/spaces/{space_id}/live_doc` |
 | `POST` | `/api/spaces/{space_id}/live_doc/save` |
+| `POST` | `/api/spaces/{space_id}/live_doc/presence` |
+| `DELETE` | `/api/spaces/{space_id}/live_doc/presence` |
 | `GET` | `/api/spaces/{space_id}/file_download` |
 | `GET` | `/api/spaces/{space_id}/file_raw` |
 | `GET` | `/api/git/pre-commit-hook` |
@@ -200,6 +202,7 @@ text frames:
 | `inbox` | Inbox activity |
 | `alert` | Security alert recorded |
 | `webrtc_signal` | Call signaling; `payload` is JSON |
+| `doc_presence` | Live-doc cursor presence; `payload` is JSON with `from` and `cursor` |
 
 After `kind=event`, callers must re-fetch. Incoming client frames are ignored.
 
@@ -493,6 +496,14 @@ Live docs are `.md`, `.rdoc`, `.sheet`, and `.deck`.
 #### `POST` `/api/spaces/{space_id}/live_doc/save`
 
 Body `{ path, content }`. `204`.
+
+#### `POST`, `DELETE` `/api/spaces/{space_id}/live_doc/presence`
+
+RAM-only cursor presence for a team live doc. Personal spaces ignore the call.
+
+`POST` body `{ path, cursor? }` joins the encrypted ephemeral presence room for that path and, when `cursor` is present, relays a never-stored cursor update. `cursor.kind` is `md`, `rdoc`, `sheet`, or `deck`. `204`.
+
+`DELETE ?path=` leaves that presence room. `204`.
 
 #### `GET` `/api/spaces/{space_id}/file_download`
 

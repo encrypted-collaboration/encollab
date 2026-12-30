@@ -291,6 +291,22 @@ impl RealtimeHandle {
                                         &team_id.encode(),
                                         Some(wrapped.to_string()),
                                     );
+                                } else if let Some(cursor_json) = body.strip_prefix("::cursor::") {
+                                    // Live-doc cursor presence stays in RAM and is never stored as chat.
+                                    if room_name.starts_with("doc-presence:") {
+                                        if let Ok(cursor) = serde_json::from_str::<serde_json::Value>(cursor_json) {
+                                            let wrapped = serde_json::json!({
+                                                "room": room_name,
+                                                "from": sender_user_id.encode(),
+                                                "cursor": cursor,
+                                            });
+                                            engine_rx.notify_ui_payload(
+                                                "doc_presence",
+                                                &team_id.encode(),
+                                                Some(wrapped.to_string()),
+                                            );
+                                        }
+                                    }
                                 } else {
                                     let ts_ms = chrono::Utc::now().timestamp_millis();
                                     engine_rx.record_ephemeral_in_ram(EphemeralMessageView {
@@ -335,6 +351,21 @@ impl RealtimeHandle {
         room_name: &str,
     ) -> anyhow::Result<Hash32> {
         join_one_channel(&self.tx, &self.joined_rooms, engine, team_id, room_name).await
+    }
+
+    pub async fn leave_ephemeral_room(
+        &self,
+        engine: &ClientEngine,
+        team_id: TeamId,
+        room_name: &str,
+    ) -> anyhow::Result<()> {
+        let (_epoch, ptk) = engine.get_space_current_key(SpaceId::Team(team_id)).await?;
+        let room_key = ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
+        let room_hash = Hash32::hash_domain("encollab-v1-room-hash", room_key.as_bytes());
+        if self.joined_rooms.lock().unwrap().remove(&(team_id, room_hash)).is_some() {
+            let _ = self.tx.send(RealtimeClientFrame::LeaveEphemeralRoom { team_id, room_hash });
+        }
+        Ok(())
     }
 
     pub async fn send_ephemeral_message(
