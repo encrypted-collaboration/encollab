@@ -796,11 +796,8 @@ fn account_rows(engine: &ClientEngine, query: &AccountQuery) -> anyhow::Result<V
                 rows.push(json!({"space":id, "kind":kind, "key":key, "title":title}));
             }
         };
-        for issue in engine.db.list_issues(&space)? {
-            add("issue", &issue.issue_key, format!("{} · {}", issue.issue_key, issue.title));
-        }
-        for pr in engine.db.list_pull_requests(&space, None)? {
-            add("pr", &pr.pr_key, format!("{} · {}", pr.pr_key, pr.title));
+        for (key,title,_,repo) in engine.db.reference_summaries(&space)? {
+            add(if repo.is_some() { "pr" } else { "issue" }, &key, format!("{key} · {title}"));
         }
         for file in engine.db.list_files(&space)? {
             add("folder", &file.path, file.path.clone());

@@ -2643,29 +2643,11 @@ async fn api_refs_all(
     let mut out = Vec::new();
     for sp in spaces {
         let sp_str = sp.as_str_id();
-        if let Ok(issues) = st.engine.db.list_issues(&sp) {
-            for i in issues {
-                out.push(RefItem {
-                    kind: "issue".into(),
-                    space_id: sp_str.clone(),
-                    key: i.issue_key,
-                    title: i.title,
-                    status: i.status,
-                    repo_name: None,
-                });
-            }
-        }
-        if let Ok(prs) = st.engine.db.list_pull_requests(&sp, None) {
-            for p in prs {
-                out.push(RefItem {
-                    kind: "pr".into(),
-                    space_id: sp_str.clone(),
-                    key: p.pr_key,
-                    title: p.title,
-                    status: format!("{:?}", p.state).to_lowercase(),
-                    repo_name: Some(p.repo_name),
-                });
-            }
+        for (key, title, status, repo_name) in st.engine.db.reference_summaries(&sp).map_err(internal_err)? {
+            out.push(RefItem {
+                kind: if repo_name.is_some() { "pr" } else { "issue" }.to_string(),
+                space_id: sp_str.clone(), key, title, status, repo_name,
+            });
         }
     }
     Ok(Json(out))
