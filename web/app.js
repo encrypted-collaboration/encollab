@@ -5901,13 +5901,15 @@ async function sendDirectChat(thread) {
   const action = thread ? {kind:'reply',target:Number(state.activeThreadId.slice(3)),also:state.threadAlsoChannel} : null;
   input.disabled = true;
   try {
-    const data = file ? await new Promise((resolve,reject)=>{
-      const r = new FileReader();
-      r.onload = ()=>resolve(r.result.split(',')[1]);
-      r.onerror = ()=>reject(r.error);
-      r.readAsDataURL(file);
-    }) : null;
-    const result = await directPost({peer,profile:false,text,name:file?.name || '',file:data,action,receipt:true});
+    const metadata = {peer,profile:false,text,name:file?.name || '',action,receipt:true};
+    let result;
+    if (file) {
+      const header = new TextEncoder().encode(JSON.stringify(metadata));
+      const size = new DataView(new ArrayBuffer(4));
+      size.setUint32(0,header.byteLength);
+      result = await api('/api/direct',{method:'POST',headers:{'Content-Type':'application/octet-stream'},
+        body:new Blob([size,header,file])});
+    } else result = await directPost(metadata);
     if (state.dm !== peer) return acceptDirect(peer,result);
     if (thread) { state.threadAttachments=[]; state.threadDraft=''; state.threadAlsoChannel=false; }
     else { state.chatAttachments=[]; state.chatDraft=''; }

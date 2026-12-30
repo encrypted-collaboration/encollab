@@ -191,13 +191,13 @@ impl MtlsClient {
         Ok(())
     }
 
-    pub async fn put_bytes(&self, path: &str, data: Vec<u8>) -> TransportResult<()> {
+    pub async fn put_bytes(&self, path: &str, data: impl Into<Bytes>) -> TransportResult<()> {
         let _ = self
             .send_raw(
                 Method::PUT,
                 path,
                 "application/octet-stream",
-                Bytes::from(data),
+                data.into(),
             )
             .await?;
         Ok(())
