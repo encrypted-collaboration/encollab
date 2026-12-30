@@ -304,6 +304,8 @@ const assert = require('node:assert/strict');
     assert.equal(await page.textContent('#prTab'),'Pull Requests (1)');
     assert.deepEqual(requests,[]);
     console.log('Verified chat, calendar, files, issues, repo, branch and PR pushes without HTTP');
+    assert.equal(await page.evaluate(()=>typeof renderSheetEditorHtml),'undefined');
+    await page.evaluate(()=>loadSheetEditor());
     const workbook = await page.evaluate(async () => {
       document.getElementById('content').innerHTML =
         renderSheetEditorHtml('roundtrip.sheet',JSON.stringify([['5','a  & b\nx'],['7','Ω']]));

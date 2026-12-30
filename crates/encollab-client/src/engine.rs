@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use rand_core::{OsRng, RngCore};
 use yrs::updates::decoder::Decode;
-use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Update};
+use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
 mod projection;
 
@@ -156,6 +156,24 @@ pub struct ClientEngine {
     teams_refresh_inflight: Arc<AtomicBool>,
     /// Teams whose member list is currently being refreshed in the background.
     team_members_refresh_inflight: Arc<Mutex<HashSet<TeamId>>>,
+}
+
+// Doc::new() uses UTF-8 byte offsets. Keep common runs on character
+// boundaries so a small edit leaves unchanged Yrs item identities intact.
+fn changed_span(old: &str, new: &str) -> (usize, usize, usize) {
+    let prefix: usize = old.chars().zip(new.chars()).take_while(|(a,b)| a == b)
+        .map(|(c,_)| c.len_utf8()).sum();
+    let suffix: usize = old[prefix..].chars().rev().zip(new[prefix..].chars().rev())
+        .take_while(|(a,b)| a == b).map(|(c,_)| c.len_utf8()).sum();
+    (prefix, old.len()-suffix, new.len()-suffix)
+}
+
+#[test]
+fn incremental_utf8_boundaries() {
+    for (old,new) in [("🌱hé!", "🌱hê!"), ("aa","aaa"), ("xy",""), ("", "Ω"), ("same","same")] {
+        let (start,end,until) = changed_span(old,new);
+        assert_eq!(format!("{}{}{}", &old[..start], &new[start..until], &old[end..]), new);
+    }
 }
 
 fn team_role_str(role: TeamRole) -> &'static str {
@@ -3240,12 +3258,15 @@ impl ClientEngine {
         let sv_before = doc.transact().state_vector();
         {
             let mut txn = doc.transact_mut();
-            let len = text.len(&txn);
-            if len > 0 {
-                text.remove_range(&mut txn, 0, len);
+            let old = text.get_string(&txn);
+            if !cur_state.is_empty() && old == new_content { return Ok(()); }
+            let (start, end, until) = changed_span(&old, new_content);
+            let pos = u32::try_from(start)?;
+            if end > start {
+                text.remove_range(&mut txn, pos, u32::try_from(end - start)?);
             }
-            if !new_content.is_empty() {
-                text.insert(&mut txn, 0, new_content);
+            if until > start {
+                text.insert(&mut txn, pos, &new_content[start..until]);
             }
         }
         let delta = doc.transact().encode_state_as_update_v1(&sv_before);
@@ -3309,12 +3330,15 @@ impl ClientEngine {
         let sv_before = doc.transact().state_vector();
         {
             let mut txn = doc.transact_mut();
-            let len = text.len(&txn);
-            if len > 0 {
-                text.remove_range(&mut txn, 0, len);
+            let old = text.get_string(&txn);
+            if !cur_state.is_empty() && old == new_content { return Ok(()); }
+            let (start, end, until) = changed_span(&old, new_content);
+            let pos = u32::try_from(start)?;
+            if end > start {
+                text.remove_range(&mut txn, pos, u32::try_from(end - start)?);
             }
-            if !new_content.is_empty() {
-                text.insert(&mut txn, 0, new_content);
+            if until > start {
+                text.insert(&mut txn, pos, &new_content[start..until]);
             }
         }
         let delta = doc.transact().encode_state_as_update_v1(&sv_before);

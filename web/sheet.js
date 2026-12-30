@@ -313,7 +313,27 @@ function toStr(v) {
   return String(v);
 }
 
+// Cache only during one synchronous render/evaluation. Different tabs may
+// use the same coordinates, so each grid gets its own value map.
+let calculation;
+function calculateSheet(fn) {
+  if (calculation) return fn();
+  calculation = new WeakMap();
+  try { return fn(); } finally { calculation = null; }
+}
 function evalCellRaw(r, c, grid, visited) {
+  if (!grid) return new SheetErr('#REF!');
+  if (!calculation) return calculateSheet(()=>evalCellRaw(r,c,grid,visited));
+  let values = calculation.get(grid);
+  if (!values) calculation.set(grid,values=new Map());
+  const id = r+','+c;
+  if (values.has(id)) return values.get(id);
+  const value = computeCell(r,c,grid,visited);
+  if (!isErr(value)) values.set(id,value);
+  return value;
+}
+
+function computeCell(r, c, grid, visited) {
   if (!grid || r < 0 || c < 0) return new SheetErr('#REF!');
   const m = state.sheetMeta;
   const sheet = grid === state.sheetData ? m?.index ?? 0 : m?.sheets?.findIndex(t => t.grid === grid);
@@ -971,6 +991,9 @@ function sheetRedo() {
 }
 
 function renderSheetEditorHtml(filePath, rawContent, pushed = false) {
+  return calculateSheet(()=>sheetEditorMarkup(filePath,rawContent,pushed));
+}
+function sheetEditorMarkup(filePath,rawContent,pushed) {
   ensureSheetState(filePath, rawContent, pushed);
   const grid = state.sheetData;
   const cols = grid[0]?.length || 8;
@@ -1344,6 +1367,9 @@ function commitCellValue(r, c, val) {
 }
 
 function recalcSheetDisplay() {
+  return calculateSheet(refreshSheetCells);
+}
+function refreshSheetCells() {
   if (!state.sheetData) return;
   document.querySelectorAll('#sheetEditorRoot .sheet-cell-input').forEach(inp => {
     if (document.activeElement === inp) return;
