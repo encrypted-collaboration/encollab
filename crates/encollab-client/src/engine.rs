@@ -4798,21 +4798,34 @@ impl ClientEngine {
 
     pub async fn read_direct(&self, q: encollab_proto::DirectQuery)
         -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
-        let rows: Vec<(u64, encollab_proto::DirectRecord, Option<EncryptedEnvelope>)> =
-            self.transport.post_cbor("/v1/direct/read", &q).await?;
+        type Page = Vec<(u64, encollab_proto::DirectHistoryRecord, Option<EncryptedEnvelope>)>;
         let me = self.user_id();
+        let cacheable = !q.profile && q.attachment.is_none();
+        let cached = if cacheable {
+            self.db.history_page(&me.encode(), &q.peer.encode(), q.after)?
+                .and_then(|raw| from_cbor::<Page>(&raw).ok()).filter(|rows| rows.len()==32)
+        } else { None };
+        let miss = cached.is_none();
+        let rows: Page = match cached {
+            Some(page) => page,
+            None => self.transport.post_cbor("/v1/direct/read", &q).await?,
+        };
+        // Partial pages may grow. Never persist their tail as a complete page.
+        let fill = if cacheable && miss && rows.len()==32 && rows.iter().all(|r| r.2.is_none()) {
+            Some(to_cbor(&rows)?)
+        } else { None };
+        let mut cursor = q.after;
         let mut authors = HashMap::new();
         let mut messages = Vec::new();
         for (id, m, file) in rows {
             anyhow::ensure!(m.profile == q.profile && id > q.after && q.attachment.is_none_or(|a| a == id), "unexpected record");
-            let sealed = if m.sender == q.peer && m.recipient == me {
-                &m.incoming
-            } else {
-                anyhow::ensure!(!q.profile && m.sender == me && m.recipient == q.peer, "wrong participants");
-                &m.outgoing
-            };
+            anyhow::ensure!(id > cursor, "unordered direct history");
+            cursor = id;
+            anyhow::ensure!((m.sender == q.peer && m.recipient == me)
+                || (!q.profile && m.sender == me && m.recipient == q.peer), "wrong participants");
+            let sealed = &m.sealed;
             if !authors.contains_key(&m.sender) {
-                authors.insert(m.sender, self.fetch_and_verify_user(&m.sender).await?);
+                authors.insert(m.sender, self.direct_user(m.sender, None, false).await?);
             }
             // An unreadable or revoked-device entry must not block later messages.
             let verified = self.open_direct(&authors[&m.sender], m.device, m.recipient, m.profile, sealed);
@@ -4827,6 +4840,9 @@ impl ClientEngine {
                 _ => None,
             };
             messages.push((id, m.sender, body, bytes));
+        }
+        if let Some(raw) = fill {
+            let _ = self.db.cache_history_page(&me.encode(), &q.peer.encode(), q.after, &raw);
         }
         Ok(messages)
     }

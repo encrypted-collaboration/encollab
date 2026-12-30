@@ -222,6 +222,19 @@ impl LocalDb {
         })
     }
 
+    pub(crate) fn history_page(&self, owner: &str, peer: &str, cursor: u64) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.conn.lock().unwrap().query_row(
+            "SELECT page FROM sealed_history WHERE owner=? AND peer=? AND cursor=?",
+            params![owner,peer,cursor], |r| r.get(0)).optional()
+    }
+
+    pub(crate) fn cache_history_page(&self, owner: &str, peer: &str, cursor: u64, data: &[u8]) -> rusqlite::Result<()> {
+        let db = self.conn.lock().unwrap();
+        db.execute("INSERT OR REPLACE INTO sealed_history VALUES(?,?,?,?)", params![owner,peer,cursor,data])?;
+        db.execute("DELETE FROM sealed_history WHERE rowid <= (SELECT max(rowid)-512 FROM sealed_history)", [])?;
+        Ok(())
+    }
+
     pub fn get_sync_cursor(&self, space_id: &SpaceId) -> rusqlite::Result<u64> {
         let conn = self.conn.lock().unwrap();
         let seq: Option<i64> = conn
@@ -3380,6 +3393,10 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             name TEXT NOT NULL,
             topic TEXT NOT NULL,
             PRIMARY KEY (space_id, channel_id)
+        );
+        CREATE TABLE IF NOT EXISTS sealed_history (
+            owner TEXT NOT NULL, peer TEXT NOT NULL, cursor INTEGER NOT NULL, page BLOB NOT NULL,
+            PRIMARY KEY(owner,peer,cursor)
         );
         CREATE TABLE IF NOT EXISTS chat_messages (
             space_id TEXT NOT NULL,
