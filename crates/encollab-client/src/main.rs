@@ -10,6 +10,7 @@ use encollab_client::{serve_managed_web_ui, ClientEngine};
 #[derive(Parser)]
 #[command(
     name = "encollab-client",
+    version = env!("CARGO_PKG_VERSION"),
     about = "Local E2EE collaboration daemon, Web UI, and Git Smart HTTP bridge"
 )]
 struct Cli {
