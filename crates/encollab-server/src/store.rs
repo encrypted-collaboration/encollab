@@ -61,6 +61,7 @@ pub struct ServerStore {
     conn: Mutex<Connection>,
     blobs_dir: PathBuf,
     merkle: Mutex<MerkleLog>,
+    signing_keys: Mutex<HashMap<(UserId, DeviceId), (String, encollab_crypto::HybridSignPublicKey)>>,
     oprf_key: InviteOprfServerKey,
     ca: ClusterCa,
     server_cert_pem: String,
@@ -109,6 +110,7 @@ impl ServerStore {
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
             blobs_dir,
+            signing_keys: Mutex::new(HashMap::new()),
             merkle: Mutex::new(MerkleLog::from_leaf_hashes(leaf_hashes)),
             oprf_key,
             ca,
@@ -1103,13 +1105,10 @@ impl ServerStore {
         let head_event_hash = if head_seq == 0 {
             Hash32::ZERO
         } else {
-            let raw: Vec<u8> = conn.query_row(
-                "SELECT raw_event FROM space_events WHERE space_id = ?1 AND seq = ?2",
-                params![space_key, head_seq as i64],
-                |r| r.get(0),
-            )?;
-            let head_ev: SignedEncryptedEvent = from_cbor(&raw)?;
-            head_ev.event_hash
+            let hash: String = conn.query_row(
+                "SELECT event_hash FROM space_events WHERE space_id=?1 AND seq=?2",
+                params![space_key, head_seq], |r| r.get(0))?;
+            Hash32::from_hex(&hash)?
         };
 
         let capped = limit.clamp(1, 500) as i64;
@@ -1119,6 +1118,8 @@ impl ServerStore {
         let raws: Vec<Vec<u8>> = stmt
             .query_map(params![space_key, after_seq as i64, capped], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
         let mut events = Vec::with_capacity(raws.len());
         for raw in raws {
             events.push(from_cbor(&raw)?);
@@ -1212,16 +1213,25 @@ impl ServerStore {
             return Err(StoreError::BadRequest("blob content hash mismatch".into()));
         }
 
-        let conn = self.conn.lock().unwrap();
-        check_space_access_locked(&conn, caller, space_id, true)?;
-
+        self.check_space_access(caller, space_id, true)?;
         let hex_hash = expected_hash.to_hex();
         let path = self.blob_path(&hex_hash);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        // Stage outside the SQLite lock. Never expose an incomplete blob.
+        struct Staged(PathBuf);
+        impl Drop for Staged {
+            fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
         }
-        if !path.exists() {
-            fs::write(&path, data)?;
+        let staged = if path.exists() { None } else {
+            let tmp = Staged(path.with_extension(uuid::Uuid::new_v4().to_string()));
+            fs::write(&tmp.0, data)?;
+            Some(tmp)
+        };
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        check_space_access_locked(&conn, caller, space_id, true)?;
+        if let Some(tmp) = staged.as_ref().filter(|_| !path.exists()) {
+            fs::rename(&tmp.0, &path)?;
         }
 
         let inserted = conn.execute(
@@ -1237,6 +1247,7 @@ impl ServerStore {
         if inserted > 0 {
             add_space_bytes_locked(&conn, space_id, data.len() as i64)?;
         }
+        conn.commit()?;
         Ok(())
     }
 
@@ -1559,16 +1570,30 @@ impl ServerStore {
     }
 
     fn author_sign_key_locked(
+        &self,
         conn: &Connection,
         user_id: &UserId,
         device_id: &DeviceId,
     ) -> StoreResult<encollab_crypto::HybridSignPublicKey> {
-        let links = load_user_links_locked(conn, user_id)?;
+        let head: String = conn.query_row(
+            "SELECT u.sigchain_head_hash FROM users u JOIN devices d ON d.user_id=u.user_id
+             WHERE u.user_id=?1 AND d.device_id=?2 AND d.revoked=0 AND u.deleted=0",
+            params![user_id.encode(), device_id.encode()], |r| r.get(0))
+            .optional()?.ok_or_else(|| StoreError::Forbidden("author device is not active".into()))?;
+        let id = (*user_id, *device_id);
+        if let Some((_,pk)) = self.signing_keys.lock().unwrap().get(&id).filter(|(h,_)| h==&head) {
+            return Ok(pk.clone());
+        }
+        let links = load_user_links_locked(conn,user_id)?;
         let state = VerifiedUserState::verify_chain(Some(user_id), &links)?;
-        state
-            .device_sign_key(device_id)
-            .cloned()
-            .ok_or_else(|| StoreError::Forbidden("author device is not active".into()))
+        let pk = state.device_sign_key(device_id).cloned()
+            .ok_or_else(|| StoreError::Forbidden("author device is not active".into()))?;
+        if state.head_hash.to_hex() == head {
+            let mut cache = self.signing_keys.lock().unwrap();
+            if cache.len() >= 2048 { cache.clear(); }
+            cache.insert(id,(head,pk.clone()));
+        }
+        Ok(pk)
     }
 
     fn current_team_head_locked(conn: &Connection, team_id: &TeamId) -> StoreResult<(u64, u32)> {
@@ -1592,7 +1617,7 @@ impl ServerStore {
                 "event HLC is too far in the future".into(),
             ));
         }
-        let pk = Self::author_sign_key_locked(
+        let pk = self.author_sign_key_locked(
             conn,
             &ev.header.author_user_id,
             &ev.header.author_device_id,
@@ -1621,7 +1646,7 @@ impl ServerStore {
     }
 
     fn verify_snapshot_locked(&self, conn: &Connection, rec: &SnapshotRecord) -> StoreResult<()> {
-        let pk = Self::author_sign_key_locked(conn, &rec.author_user_id, &rec.author_device_id)?;
+        let pk = self.author_sign_key_locked(conn, &rec.author_user_id, &rec.author_device_id)?;
         let sig_input = snapshot_sig_input(
             &rec.space_id,
             rec.up_to_seq,
@@ -1648,7 +1673,7 @@ impl ServerStore {
     }
 
     fn verify_git_ref_locked(&self, conn: &Connection, head: &SignedGitRefHead) -> StoreResult<()> {
-        let pk = Self::author_sign_key_locked(conn, &head.author_user_id, &head.author_device_id)?;
+        let pk = self.author_sign_key_locked(conn, &head.author_user_id, &head.author_device_id)?;
         let state_cbor = to_cbor(&head.encrypted_ref_state)?;
         let sig_input = git_ref_sig_input(
             &head.team_id,

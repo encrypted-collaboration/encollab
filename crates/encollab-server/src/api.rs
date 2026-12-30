@@ -772,25 +772,27 @@ async fn ws_handler(
 }
 
 async fn handle_ws(socket: WebSocket, state: AppState, user_id: UserId, device_id: DeviceId) {
-    let (conn_id, mut rx) = state.hub.register(user_id, device_id);
+    let (conn_id, mut rx, overflow) = state.hub.register(user_id, device_id);
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let store = state.store.clone();
-    let send_task = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
+    let mut send_task = tokio::spawn(async move {
+        while let Some((bytes, _budget)) = rx.recv().await {
             // Long-lived sockets may outlast device authorization.
             if store.verify_active_device(&user_id, &device_id).is_err() {
                 break;
             }
-            if let Ok(bytes) = to_cbor(&frame) {
-                if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
-                    break;
-                }
-            }
+            if ws_tx.send(Message::Binary(bytes.into())).await.is_err() { break; }
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = overflow.notified() => break,
+            _ = &mut send_task => break,
+            next = ws_rx.next() => match next { Some(Ok(msg)) => msg, _ => break },
+        };
         if let Message::Binary(data) = msg {
             if let Ok(frame) = from_cbor::<RealtimeClientFrame>(&data) {
                 match frame {

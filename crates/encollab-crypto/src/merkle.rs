@@ -9,6 +9,9 @@ use crate::ids::Hash32;
 #[derive(Clone, Debug, Default)]
 pub struct MerkleLog {
     leaves: Vec<Hash32>,
+    // Complete aligned subtrees are immutable in an append-only log.
+    // Level zero stores hashes of pairs, level one groups of four, etc.
+    levels: Vec<Vec<Hash32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,11 +61,27 @@ fn largest_power_of_two_less_than(n: usize) -> usize {
 
 impl MerkleLog {
     pub fn new() -> Self {
-        Self { leaves: Vec::new() }
+        Self::default()
     }
 
     pub fn from_leaf_hashes(leaves: Vec<Hash32>) -> Self {
-        Self { leaves }
+        let mut log = Self::default();
+        for leaf in leaves { log.push_leaf(leaf); }
+        log
+    }
+
+    fn push_leaf(&mut self, leaf: Hash32) {
+        self.leaves.push(leaf);
+        let mut level = 0;
+        loop {
+            let nodes = if level == 0 { &self.leaves } else { &self.levels[level-1] };
+            let n = nodes.len();
+            if n % 2 != 0 { break; }
+            let parent = hash_children(&nodes[n-2], &nodes[n-1]);
+            if level == self.levels.len() { self.levels.push(Vec::new()); }
+            self.levels[level].push(parent);
+            level += 1;
+        }
     }
 
     pub fn len(&self) -> u64 {
@@ -76,7 +95,7 @@ impl MerkleLog {
     /// Append a raw leaf entry (e.g. a SigChain link hash) and return its 0-based leaf index.
     pub fn append(&mut self, entry_bytes: &[u8]) -> u64 {
         let idx = self.leaves.len() as u64;
-        self.leaves.push(hash_leaf(entry_bytes));
+        self.push_leaf(hash_leaf(entry_bytes));
         idx
     }
 
@@ -102,6 +121,9 @@ impl MerkleLog {
 
     fn subtree_hash(&self, start: usize, end: usize) -> Hash32 {
         let len = end - start;
+        if len > 1 && len.is_power_of_two() && start % len == 0 {
+            return self.levels[len.trailing_zeros() as usize - 1][start / len];
+        }
         match len {
             0 => empty_hash(),
             1 => self.leaves[start],

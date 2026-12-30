@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use axum::body::Bytes;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use tokio::sync::mpsc;
 
@@ -8,11 +10,37 @@ use encollab_proto::{RealtimeServerFrame, SpaceId};
 
 type ConnId = u64;
 
+// A slow consumer must reconnect and recover at a signed checkpoint,
+// never continue past a silently dropped durable frame.
+type Packet = (Bytes, OwnedSemaphorePermit);
+struct Outbox {
+    tx: mpsc::Sender<Packet>,
+    budget: Arc<Semaphore>,
+    overflow: Arc<Notify>,
+}
+
+impl Outbox {
+    fn send(&self, frame: RealtimeServerFrame) {
+        self.enqueue(encollab_crypto::to_cbor(&frame).ok().map(Bytes::from));
+    }
+
+    fn enqueue(&self, data: Option<Bytes>) {
+        if let Some(bytes) = data {
+            if let Ok(n) = u32::try_from(bytes.len()) {
+                if let Ok(permit) = self.budget.clone().try_acquire_many_owned(n) {
+                    if self.tx.try_send((bytes,permit)).is_ok() { return; }
+                }
+            }
+        }
+        self.overflow.notify_one();
+    }
+}
+
 struct ActiveConn {
     user_id: UserId,
     #[allow(dead_code)]
     device_id: DeviceId,
-    tx: mpsc::UnboundedSender<RealtimeServerFrame>,
+    tx: Outbox,
     spaces: HashSet<SpaceId>,
     ephemeral_rooms: HashSet<(TeamId, Hash32)>,
 }
@@ -49,8 +77,10 @@ impl RealtimeHub {
         &self,
         user_id: UserId,
         device_id: DeviceId,
-    ) -> (ConnId, mpsc::UnboundedReceiver<RealtimeServerFrame>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    ) -> (ConnId, mpsc::Receiver<Packet>, Arc<Notify>) {
+        let (tx, rx) = mpsc::channel(256);
+        let overflow = Arc::new(Notify::new());
+        let tx = Outbox { tx, budget: Arc::new(Semaphore::new(32*1024*1024)), overflow: overflow.clone() };
         let mut inner = self.inner.lock().unwrap();
         inner.next_id += 1;
         let id = inner.next_id;
@@ -64,16 +94,12 @@ impl RealtimeHub {
                 ephemeral_rooms: HashSet::new(),
             },
         );
-        (id, rx)
+        (id, rx, overflow)
     }
 
     pub fn unregister(&self, conn_id: ConnId) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(removed) = inner.conns.remove(&conn_id) {
-            for (tid, room) in removed.ephemeral_rooms {
-                broadcast_presence_locked(&inner, tid, room);
-            }
-        }
+        inner.conns.remove(&conn_id);
     }
 
     pub fn subscribe_space(&self, conn_id: ConnId, space_id: SpaceId) {
@@ -93,9 +119,8 @@ impl RealtimeHub {
     pub fn join_ephemeral(&self, conn_id: ConnId, team_id: TeamId, room_hash: Hash32) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(c) = inner.conns.get_mut(&conn_id) {
-            if !c.ephemeral_rooms.insert((team_id, room_hash)) { return; }
+            c.ephemeral_rooms.insert((team_id, room_hash));
         }
-        broadcast_presence_locked(&inner, team_id, room_hash);
     }
 
     pub fn leave_ephemeral(&self, conn_id: ConnId, team_id: TeamId, room_hash: Hash32) {
@@ -103,19 +128,19 @@ impl RealtimeHub {
         if let Some(c) = inner.conns.get_mut(&conn_id) {
             c.ephemeral_rooms.remove(&(team_id, room_hash));
         }
-        broadcast_presence_locked(&inner, team_id, room_hash);
     }
 
     pub fn send_checkpoint(&self, id: ConnId, frame: RealtimeServerFrame) {
         if let Some(c) = self.inner.lock().unwrap().conns.get(&id) {
-            let _ = c.tx.send(frame);
+            c.tx.send(frame);
         }
     }
 
     pub fn broadcast_space(&self, space: SpaceId, frame: RealtimeServerFrame) {
+        let data = encollab_crypto::to_cbor(&frame).ok().map(Bytes::from);
         for c in self.inner.lock().unwrap().conns.values() {
             if c.spaces.contains(&space) {
-                let _ = c.tx.send(frame.clone());
+                c.tx.enqueue(data.clone());
             }
         }
     }
@@ -126,10 +151,11 @@ impl RealtimeHub {
         room_hash: Hash32,
         frame: RealtimeServerFrame,
     ) {
+        let data = encollab_crypto::to_cbor(&frame).ok().map(Bytes::from);
         let inner = self.inner.lock().unwrap();
         for c in inner.conns.values() {
             if c.ephemeral_rooms.contains(&(team_id, room_hash)) {
-                let _ = c.tx.send(frame.clone());
+                c.tx.enqueue(data.clone());
             }
         }
     }
@@ -147,7 +173,7 @@ impl RealtimeHub {
                 receipt, sender_head, sender: msg.sender, device: msg.device,
                 recipient: msg.recipient, profile: msg.profile, sealed: sealed.clone(),
             };
-            let _ = c.tx.send(RealtimeServerFrame::DirectDelivery { delivery: Box::new(delivery) });
+            c.tx.send(RealtimeServerFrame::DirectDelivery { delivery: Box::new(delivery) });
         }
     }
 
@@ -155,7 +181,7 @@ impl RealtimeHub {
         let inner = self.inner.lock().unwrap();
         for c in inner.conns.values() {
             if &c.user_id == recipient {
-                let _ = c.tx.send(RealtimeServerFrame::NewInboxMessage { msg_id });
+                c.tx.send(RealtimeServerFrame::NewInboxMessage { msg_id });
             }
         }
     }
@@ -182,7 +208,6 @@ impl RealtimeHub {
         let space = SpaceId::Team(team_id);
         let removed_set: HashSet<UserId> = removed_users.iter().copied().collect();
         let added_set: HashSet<UserId> = added_users.iter().copied().collect();
-        let mut affected_rooms = HashSet::new();
 
         for c in inner.conns.values_mut() {
             if removed_set.contains(&c.user_id) {
@@ -195,44 +220,16 @@ impl RealtimeHub {
                     .collect();
                 for r in &rooms {
                     c.ephemeral_rooms.remove(&(team_id, *r));
-                    affected_rooms.insert(*r);
                 }
                 if was_sub || !rooms.is_empty() {
-                    let _ =
-                        c.tx.send(RealtimeServerFrame::TeamAccessRevoked { team_id });
+                    c.tx.send(RealtimeServerFrame::TeamAccessRevoked { team_id });
                 }
             } else if c.spaces.contains(&space) || added_set.contains(&c.user_id) {
-                let _ = c.tx.send(RealtimeServerFrame::TeamMembershipChanged {
+                c.tx.send(RealtimeServerFrame::TeamMembershipChanged {
                     team_id,
                     new_sigchain_seq: new_seq,
                 });
             }
-        }
-
-        for r in affected_rooms {
-            broadcast_presence_locked(&inner, team_id, r);
-        }
-    }
-}
-
-fn broadcast_presence_locked(inner: &HubInner, team_id: TeamId, room_hash: Hash32) {
-    let mut users: Vec<UserId> = inner
-        .conns
-        .values()
-        .filter(|c| c.ephemeral_rooms.contains(&(team_id, room_hash)))
-        .map(|c| c.user_id)
-        .collect();
-    users.sort();
-    users.dedup();
-
-    let frame = RealtimeServerFrame::EphemeralPresence {
-        team_id,
-        room_hash,
-        active_users: users,
-    };
-    for c in inner.conns.values() {
-        if c.ephemeral_rooms.contains(&(team_id, room_hash)) {
-            let _ = c.tx.send(frame.clone());
         }
     }
 }
