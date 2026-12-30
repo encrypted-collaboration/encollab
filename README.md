@@ -261,11 +261,15 @@ On first run, the server generates its OPRF secret key, internal certificate aut
 ./target/debug/encollab-server admin --data-dir ./data/server invite-disable --id <invite-uuid>
 ./target/debug/encollab-server admin --data-dir ./data/server invite-disable
 
+# Permanently delete one invite or remove all expired invites
+./target/debug/encollab-server admin --data-dir ./data/server invite-delete --id <invite-uuid>
+./target/debug/encollab-server admin --data-dir ./data/server invite-delete-expired
+
 # Optional: export the internal CA certificate PEM (not required with OPRF bootstrap)
 ./target/debug/encollab-server admin --data-dir ./data/server ca-cert > ./ca.pem
 ```
 
-> **Note:** For security, **Owner** invites can only be created via the server CLI. Once logged in as an Owner, you can list invites, create `ordinary` / `super` invites, and disable invites directly from the **Owner Admin** tab in the Web UI without server shell access.
+> **Note:** For security, **Owner** invites can only be created via the server CLI. Once logged in as an Owner, you can list invites, create `ordinary` / `super` invites, and manage invites from **Owner Admin**. **Disable** keeps the record. **Delete** permanently removes it and invalidates any remaining uses. **Delete expired invites** removes only records past their expiration time according to the server clock. Existing accounts are unaffected.
 
 ### 2. Start `encollab-client`
 

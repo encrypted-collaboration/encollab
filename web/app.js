@@ -5447,10 +5447,16 @@ async function renderAdmin(el) {
     api('/api/admin/teams'),
   ]);
   const now = Date.now();
+  if (!invites.some(inv => inv.invite_id === window._lastCreatedInvite?.invite_id && !inv.disabled)) {
+    window._lastCreatedInvite = null;
+  }
   const newCode = window._lastCreatedInvite;
   el.innerHTML = `
     <div class="card">
-      <h4>Owner Admin — Invites (Non-Owner Only; Server Stores Verifiers Only)</h4>
+      <div class="row-wrap">
+        <h4>Owner Admin — Invites</h4>
+        <button class="sm danger" data-ui-click="[&quot;adminDeleteExpiredInvites&quot;]">Delete expired invites</button>
+      </div>
       <div class="invite-create-form u-mb-10">
         <div class="invite-create-field">
           <label class="field-label" for="invRole">Role</label>
@@ -5504,7 +5510,10 @@ async function renderAdmin(el) {
                 <td class="mono">${inv.expires_at_ms ? new Date(inv.expires_at_ms).toLocaleString() : 'Never'}</td>
                 <td><span class="pill ${stCls}">${status}</span></td>
                 <td class="mono">${new Date(inv.created_at_ms).toISOString()}</td>
-                <td>${status === 'active' ? `<button class="sm danger" data-ui-click="[&quot;adminDisableInvite&quot;,&quot;${esc(inv.invite_id)}&quot;]">Disable</button>` : '—'}</td>
+                <td>
+                  ${status === 'active' ? `<button class="sm" data-ui-click="[&quot;adminDisableInvite&quot;,&quot;${esc(inv.invite_id)}&quot;]">Disable</button>` : ''}
+                  <button class="sm danger" data-ui-click="[&quot;adminDeleteInvite&quot;,&quot;${esc(inv.invite_id)}&quot;]">Delete</button>
+                </td>
               </tr>`;
           }).join('') || '<tr><td colspan="7" class="muted">No invites created yet.</td></tr>'}
         </tbody>
@@ -5560,6 +5569,21 @@ async function adminDisableInvite(id) {
     await api(`/api/admin/invites/${encodeURIComponent(id)}`, { method: 'DELETE' });
     toast('Invite disabled');
     render();
+  } catch (e) { toast(e.message, true); }
+}
+function adminDeleteInvite(id) {
+  openConfirmModal('Delete invite?', `Permanently delete invite ${id}? Any remaining uses will be lost. Existing accounts are unaffected.`,
+    'Delete invite', () => deleteInviteRecords('by-id/'+encodeURIComponent(id), 'Invite deleted'));
+}
+function adminDeleteExpiredInvites() {
+  openConfirmModal('Delete expired invites?', 'Permanently delete all invites that have expired according to this server’s clock? Invites without an expiration date will be kept.',
+    'Delete expired invites', () => deleteInviteRecords('bulk/expired', 'Expired invites cleared'));
+}
+async function deleteInviteRecords(path, message) {
+  try {
+    await api('/api/admin/invites/'+path, { method:'DELETE' });
+    toast(message);
+    if (state.tab === 'admin') await render();
   } catch (e) { toast(e.message, true); }
 }
 async function adminSetRole(uid, new_role) { await api('/api/admin/role', { method: 'POST', body: JSON.stringify({ target_user_id: uid, new_role }) }); toast(`Updated role to ${new_role}`); render(); }
