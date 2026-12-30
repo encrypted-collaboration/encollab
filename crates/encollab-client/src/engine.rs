@@ -3467,8 +3467,8 @@ impl ClientEngine {
     }
 
     pub fn fire_due_calendar_reminders(&self) -> anyhow::Result<usize> {
-        let events = self.db.list_merged_calendar_events(&[])?;
         let now = chrono::Utc::now().timestamp_millis();
+        let events = self.db.reminder_candidates(now)?;
         let mut fired = 0;
         for due in crate::reminders::due_reminders(&events, now) {
             if self.db.reminder_already_fired(&due.fire_key)? {

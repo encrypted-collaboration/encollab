@@ -1570,7 +1570,7 @@ impl LocalDb {
             "SELECT message_id, author_id, body_md, reply_to, calendar_invite_json, wall_ms, edited_at_ms, pinned, also_in_channel
              FROM chat_messages
              WHERE space_id = ?1 AND channel_id = ?2 AND deleted = 0 AND (?4 IS NULL OR message_id=?4)
-             ORDER BY wall_ms ASC, logical ASC, node_id ASC
+             ORDER BY wall_ms DESC, logical DESC, node_id DESC, message_id DESC
              LIMIT ?3",
         )?;
         let raw_rows: Vec<_> = stmt
@@ -1590,6 +1590,18 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        let mut grouped = std::collections::HashMap::<String, std::collections::BTreeMap<String, Vec<String>>>::new();
+        for batch in raw_rows.chunks(400) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let sql = format!("SELECT message_id, emoji, user_id FROM chat_reactions
+                WHERE space_id=? AND message_id IN ({placeholders}) ORDER BY user_id");
+            let mut stmt = conn.prepare(&sql)?;
+            let ids = std::iter::once(&space_key).chain(batch.iter().map(|r| &r.0));
+            let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+            while let Some(r) = rows.next()? {
+                grouped.entry(r.get(0)?).or_default().entry(r.get(1)?).or_default().push(r.get(2)?);
+            }
+        }
         let mut out = Vec::with_capacity(raw_rows.len());
         for (
             message_id,
@@ -1601,10 +1613,10 @@ impl LocalDb {
             edited_at_ms,
             pinned,
             also_in_channel,
-        ) in raw_rows
+        ) in raw_rows.into_iter().rev()
         {
             let calendar_invite = inv_json.and_then(|s| serde_json::from_str(&s).ok());
-            let reactions = load_chat_reactions(&conn, &space_key, &message_id)?;
+            let reactions = grouped.remove(&message_id).unwrap_or_default().into_iter().collect();
             out.push(ChatMessageView {
                 space_id: space_key.clone(),
                 channel_id: channel_id.to_string(),
@@ -1789,6 +1801,16 @@ impl LocalDb {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn reference_summaries(&self, space: &SpaceId)
+        -> rusqlite::Result<Vec<(String, String, String, Option<String>)>> {
+        let db = self.conn.lock().unwrap();
+        let mut stmt = db.prepare_cached("SELECT issue_key,title,status,NULL FROM issues
+            WHERE space_id=?1 AND deleted=0 UNION ALL
+            SELECT pr_key,title,lower(state),repo_name FROM pull_requests WHERE space_id=?1")?;
+        let rows = stmt.query_map([space.as_str_id()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.collect()
     }
 
     pub fn list_issues(&self, space_id: &SpaceId) -> rusqlite::Result<Vec<IssueView>> {
@@ -2018,6 +2040,20 @@ impl LocalDb {
             |r| r.get(0),
         )
         .optional()
+    }
+
+    pub(crate) fn reminder_candidates(&self, now: i64) -> rusqlite::Result<Vec<CalendarEventView>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT space_id,event_id,title,start_ms,end_ms,rrule,reminder_minutes
+            FROM calendar_events WHERE deleted=0 AND reminder_minutes>=0
+            AND (rrule IS NOT NULL OR (end_ms>?1 AND start_ms<=?1+reminder_minutes*60000))")?;
+        let rows = stmt.query_map([now], |r| Ok(CalendarEventView {
+            space_id:r.get(0)?, event_id:r.get(1)?, title:r.get(2)?, start_ms:r.get(3)?,
+            end_ms:r.get(4)?, rrule:r.get(5)?, reminder_minutes:r.get(6)?,
+            invite_uid:None, timezone:String::new(), location:String::new(), description:String::new(),
+            organizer_id:String::new(), rsvps:Vec::new(),
+        }))?;
+        rows.collect()
     }
 
     pub fn list_merged_calendar_events(
@@ -3632,6 +3668,10 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
         [], |r| r.get::<_,bool>(0))? {
         conn.execute("ALTER TABLE contacts ADD COLUMN acceptance_synced INTEGER NOT NULL DEFAULT 0", [])?;
     }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS chat_by_channel
+        ON chat_messages(space_id,channel_id,wall_ms,logical,node_id,message_id) WHERE deleted=0;
+        CREATE INDEX IF NOT EXISTS reminders_by_end ON calendar_events(end_ms)
+        WHERE deleted=0 AND reminder_minutes>=0;")?;
     Ok(())
 }
 

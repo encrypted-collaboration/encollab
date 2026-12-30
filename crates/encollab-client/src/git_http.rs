@@ -104,6 +104,11 @@ pub async fn hydrate_local_git_cache(
     let refs = engine.fetch_decrypted_git_refs(team_id).await?;
     let mut max_version = 0u64;
 
+    let listing = Command::new("git").arg("--git-dir").arg(&repo_dir)
+        .args(["for-each-ref", "--format=%(refname) %(objectname)"]).output().await?;
+    anyhow::ensure!(listing.status.success(), "cannot list cached refs");
+    let text = String::from_utf8_lossy(&listing.stdout);
+    let local: std::collections::HashMap<_,_> = text.lines().filter_map(|l| l.split_once(' ')).collect();
     for (head, state) in refs {
         if state.repo_name != clean {
             continue;
@@ -148,10 +153,14 @@ pub async fn hydrate_local_git_cache(
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(&pack_bytes).await;
                 }
-                let _ = child.wait().await;
+                let status = child.wait().await?;
                 let _ = fs::remove_file(&pack_tmp);
+                anyhow::ensure!(status.success(), "git unpack-objects failed");
                 let _ = fs::write(&marker, b"ok");
             }
+        }
+        if local.get(state.ref_name.as_str()).copied() == Some(state.target_oid.as_str()) {
+            continue;
         }
         // Update ref pointer in bare cache
         let _ = Command::new("git")
