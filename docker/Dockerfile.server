@@ -36,7 +36,8 @@ RUN touch crates/encollab-crypto/src/lib.rs crates/encollab-proto/src/lib.rs cra
 FROM scratch
 COPY --from=builder /src/target/x86_64-unknown-linux-musl/release/encollab-server /encollab-server
 COPY LICENSE /LICENSE
-EXPOSE 8443
+EXPOSE 8443/tcp
+EXPOSE 8443/udp
 VOLUME ["/data"]
 ENTRYPOINT ["/encollab-server"]
 CMD ["serve"]

@@ -1,6 +1,7 @@
 FROM scratch
 COPY musl-encollab-server /encollab-server
-EXPOSE 8443
+EXPOSE 8443/tcp
+EXPOSE 8443/udp
 VOLUME ["/data"]
 ENTRYPOINT ["/encollab-server"]
 CMD ["serve"]

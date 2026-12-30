@@ -4371,3 +4371,50 @@ async fn accepted_contacts_follow_pairing_and_personal_replay() -> anyhow::Resul
     assert_no_plaintext_on_server(&root.join("server"), &["AliceContactSentinel","LegacyContactSentinel"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn dual_stack_quic_first_and_tcp_http2() -> anyhow::Result<()> {
+    use encollab_client::{HttpTransport, MtlsClient};
+
+    let tmp = TempDir::new()?;
+    let store = ServerStore::open(
+        &tmp.path().join("server"),
+        &[
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let running = spawn_server("[::]:0".parse::<SocketAddr>()?, store).await?;
+    let port = running.local_addr.port();
+
+    assert!(
+        running.listen_addrs.iter().any(|a| a.is_ipv4()),
+        "dual-stack default must listen on IPv4, got {:?}",
+        running.listen_addrs
+    );
+    assert!(
+        running.listen_addrs.iter().any(|a| a.is_ipv6()),
+        "dual-stack default must listen on IPv6, got {:?}",
+        running.listen_addrs
+    );
+
+    let v4 = MtlsClient::new(&format!("https://127.0.0.1:{port}"), &ca_pem, None)?;
+    let health_v4 = v4.get_bytes("/v1/health").await?;
+    assert_eq!(health_v4, b"ok");
+    assert_eq!(v4.active_transport(), Some(HttpTransport::Http3));
+
+    let v6 = MtlsClient::new(&format!("https://[::1]:{port}"), &ca_pem, None)?;
+    let health_v6 = v6.get_bytes("/v1/health").await?;
+    assert_eq!(health_v6, b"ok");
+    assert_eq!(v6.active_transport(), Some(HttpTransport::Http3));
+
+    let tcp = MtlsClient::new(&format!("https://127.0.0.1:{port}"), &ca_pem, None)?.with_tcp_only();
+    let health_tcp = tcp.get_bytes("/v1/health").await?;
+    assert_eq!(health_tcp, b"ok");
+    assert_eq!(tcp.active_transport(), Some(HttpTransport::Http2));
+
+    running.shutdown();
+    Ok(())
+}

@@ -9,7 +9,7 @@ curl -fsSL https://encollab.cc/s | sh
 ```
 or via docker (substitute your own preferred data folder, like `/var/lib/encollab` in place of `encollab_server` below and in the following command if setting data store location is desired)
 ```bash
-docker run -p 8443:8443 -v encollab_server:/data encollab/server
+docker run -p 8443:8443/tcp -p 8443:8443/udp -v encollab_server:/data encollab/server
 ```
 Remember the hostname or IP address of this server and its port.
 

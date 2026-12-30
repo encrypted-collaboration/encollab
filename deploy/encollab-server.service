@@ -9,7 +9,7 @@ User=encollab
 Group=encollab
 ExecStart=/usr/local/bin/encollab-server serve \
   --data-dir /var/lib/encollab \
-  --bind 0.0.0.0:8443 \
+  --bind [::]:8443 \
   --dns-names localhost,127.0.0.1
 Restart=on-failure
 RestartSec=3

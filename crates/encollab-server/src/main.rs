@@ -24,7 +24,7 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "./data/server")]
         data_dir: PathBuf,
-        #[arg(long, default_value = "0.0.0.0:8443")]
+        #[arg(long, default_value = "[::]:8443")]
         bind: SocketAddr,
         #[arg(long, value_delimiter = ',', default_value = "localhost,127.0.0.1")]
         dns_names: Vec<String>,
@@ -100,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
             let store = ServerStore::open(&data_dir, &dns_names)?;
             let running = spawn_server(bind, store).await?;
             println!("encollab-server running on https://{}", running.local_addr);
+            for addr in &running.listen_addrs {
+                println!("  listening on {addr} (TCP HTTP/2 + QUIC/HTTP/3)");
+            }
             tokio::signal::ctrl_c().await?;
             running.shutdown();
         }

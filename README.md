@@ -15,7 +15,7 @@ Use the official images, server:
 # 1. Prepare server by generating an owner invite code
 docker run -v encollab_server:/data encollab/server admin invite-create --role owner
 # 2. Run server
-docker run -p 8443:8443 -v encollab_server:/data encollab/server
+docker run -p 8443:8443/tcp -p 8443:8443/udp -v encollab_server:/data encollab/server
 ```
 
 And client:
@@ -32,7 +32,7 @@ Download only the **client** or **server** archive for your platform from the **
 
 ```bash
 tar -xzf encollab-server-<tag>-x86_64-linux-musl.tar.gz
-sudo ./install-server.sh --dns-names your.server.example,localhost --bind 0.0.0.0:8443
+sudo ./install-server.sh --dns-names your.server.example,localhost --bind [::]:8443
 
 # Create the initial Owner invite (run as 'encollab' to keep data permissions intact)
 sudo -u encollab /usr/local/bin/encollab-server admin \
@@ -42,7 +42,7 @@ sudo -u encollab /usr/local/bin/encollab-server admin \
 The installer sets up a static binary at `/usr/local/bin/encollab-server`, unprivileged user `encollab`, data directory `/var/lib/encollab` (`0700`), and a hardened `encollab-server.service` (auto-adding `CAP_NET_BIND_SERVICE` if binding to port `< 1024`, e.g. `0.0.0.0:443`). On upgrade, it preserves your existing systemd unit unless you pass `--overwrite-unit`.
 
 - Status / logs: `sudo systemctl status encollab-server` · `sudo journalctl -u encollab-server -f`
-- Firewall: open TCP `8443` (or `443`). Do **not** terminate TLS at a reverse proxy in front of `encollab-server`; it handles TLS 1.3 + mTLS directly.
+- Firewall: open TCP and UDP `8443` (or `443`). TCP carries HTTP/2 (and HTTP/1.1 WebSockets); UDP carries QUIC/HTTP/3. Do **not** terminate TLS at a reverse proxy in front of `encollab-server`; it handles TLS 1.3 + mTLS directly.
 
 ### Server — Windows x64
 
@@ -50,11 +50,11 @@ Extract `encollab-server-<tag>-x86_64-windows.zip`, then in PowerShell:
 
 ```powershell
 # 1. Start the server first so its TLS cert is generated with your real hostname(s)
-#    (open TCP 8443 in Windows Defender Firewall if serving remote clients)
+#    (open TCP and UDP 8443 in Windows Defender Firewall if serving remote clients)
 .\encollab-server.exe serve `
   --data-dir C:\encollab\server `
-  --bind 0.0.0.0:8443 `
-  --dns-names your.server.example,localhost,127.0.0.1
+  --bind [::]:8443 `
+  --dns-names your.server.example,localhost,127.0.0.1,::1
 
 # 2. In a second terminal, create the initial Owner invite (plaintext code printed ONCE)
 .\encollab-server.exe admin --data-dir C:\encollab\server invite-create --role owner --uses 1
@@ -64,7 +64,7 @@ To run automatically on boot, run this in an **Administrator** PowerShell (assum
 
 ```powershell
 $action   = New-ScheduledTaskAction -Execute "C:\encollab\encollab-server.exe" `
-  -Argument "serve --data-dir C:\encollab\server --bind 0.0.0.0:8443 --dns-names your.server.example,localhost,127.0.0.1"
+  -Argument "serve --data-dir C:\encollab\server --bind [::]:8443 --dns-names your.server.example,localhost,127.0.0.1,::1"
 $trigger  = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
@@ -131,8 +131,8 @@ chmod +x encollab-server
 
 ./encollab-server serve \
   --data-dir "$HOME/Library/Application Support/encollab-server" \
-  --bind 0.0.0.0:8443 \
-  --dns-names your.server.example,localhost,127.0.0.1
+  --bind [::]:8443 \
+  --dns-names your.server.example,localhost,127.0.0.1,::1
 
 ./encollab-server admin \
   --data-dir "$HOME/Library/Application Support/encollab-server" \
@@ -211,7 +211,7 @@ Hard invariants:
 - **Hybrid Signatures:** `Ed25519` + `ML-DSA-65` (FIPS 204) — verification requires **both** signatures to succeed.
 - **Symmetric AEAD:** `XChaCha20-Poly1305` (256-bit key, 192-bit nonce) with AAD binding space, epoch, object type, and author.
 - **Hashing & KDF:** `BLAKE3` and `Argon2id` (optional local keystore passphrase).
-- **Transport:** `rustls` + `aws-lc-rs`, TLS 1.3 (`X25519MLKEM768`) + zero-PII mTLS client certificates (`urn:encollab:user:<u1...>:device:<d1...>`).
+- **Transport:** `rustls` + `aws-lc-rs`, TLS 1.3 (`X25519MLKEM768`) + zero-PII mTLS client certificates (`urn:encollab:user:<u1...>:device:<d1...>`). The server listens on IPv4 and IPv6 by default and speaks QUIC/HTTP/3 and TCP HTTP/2 at the same time. Clients attempt QUIC first and fall back to TCP HTTP/2 when QUIC is unavailable. Realtime WebSockets continue to use TCP HTTP/1.1.
 - **Invite Provisioning (no server CA file required):** RFC 9497 OPRF (`ristretto255-sha512`). The plaintext invite code is never sent to or stored on the server. During CA-less registration, the client captures the server's TLS leaf certificate on `oprf_eval`, **channel-binds** the OPRF invite proof tag to the BLAKE3 hash of that certificate (`encollab-v1-invite-proof-v2-tls-bound`), prevents MITM forwarding/hijacking, and pins that exact certificate in the local keystore for all future mTLS connections.
 
 ---
@@ -239,8 +239,8 @@ Binaries are written to `target/debug/` (or `target/release/`): `encollab-server
 ```bash
 ./target/debug/encollab-server serve \
   --data-dir ./data/server \
-  --bind 0.0.0.0:8443 \
-  --dns-names localhost,127.0.0.1
+  --bind [::]:8443 \
+  --dns-names localhost,127.0.0.1,::1
 ```
 
 On first run, the server generates its OPRF secret key, internal certificate authority, and server TLS certificate inside `--data-dir`. Include your real server hostname(s) or IP(s) in `--dns-names` (comma-separated).
@@ -290,7 +290,7 @@ Running `encollab-client` with no subcommand is the same as `serve`. The local U
 | `--web-dir` | `ENCOLLAB_WEB_DIR` | embedded | Serve `web/` from disk for zero-rebuild UI development |
 | `--no-open` | — | off | Do not open a browser after the local UI starts |
 
-File uploads and downloads pipeline up to 16 encrypted 1 MiB chunks over the existing HTTP/2 connection. Successfully transferred ciphertext is cached in `<data-dir>/file-chunk-cache/`, keyed by space and BLAKE3 hash. The cache survives restarts and is limited to 1 GiB and 4096 entries (least recently used first); it can be deleted safely while the client is stopped. Cache reads still verify the hash and authenticate/decrypt each chunk. Decrypted file contents are not saved in this cache, and file responses instruct the browser not to store them.
+File uploads and downloads pipeline up to 16 encrypted 1 MiB chunks over the existing HTTP/3 or HTTP/2 connection. Successfully transferred ciphertext is cached in `<data-dir>/file-chunk-cache/`, keyed by space and BLAKE3 hash. The cache survives restarts and is limited to 1 GiB and 4096 entries (least recently used first); it can be deleted safely while the client is stopped. Cache reads still verify the hash and authenticate/decrypt each chunk. Decrypted file contents are not saved in this cache, and file responses instruct the browser not to store them.
 
 You can also register headlessly from the CLI (`--ca-cert-file` and `--passphrase` are both optional):
 
@@ -337,11 +337,12 @@ docker build -f docker/Dockerfile.client -t encollab/client:latest .
 
 # 1. Start the server
 docker run -d --name encollab-server \
-  -p 8443:8443 \
+  -p 8443:8443/tcp \
+  -p 8443:8443/udp \
   -v encollab_server:/var/lib/encollab \
   encollab-server:latest serve \
   --data-dir /var/lib/encollab \
-  --bind 0.0.0.0:8443 \
+  --bind [::]:8443 \
   --dns-names <YOUR_SERVER_HOST>,localhost
 
 # 2. Create the initial Owner invite

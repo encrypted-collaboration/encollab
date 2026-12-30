@@ -3,7 +3,7 @@ set -eu
 
 # Install or upgrade encollab-server as a hardened systemd service.
 # Usage:
-#   sudo ./install-server.sh [--dns-names host1,host2] [--bind 0.0.0.0:8443] [--overwrite-unit]
+#   sudo ./install-server.sh [--dns-names host1,host2] [--bind [::]:8443] [--overwrite-unit]
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BIN_SRC="${SCRIPT_DIR}/encollab-server"
@@ -14,7 +14,7 @@ DATA_DIR="/var/lib/encollab"
 SVC_USER="encollab"
 
 DNS_NAMES="localhost,127.0.0.1"
-BIND_ADDR="0.0.0.0:8443"
+BIND_ADDR="[::]:8443"
 OVERWRITE_UNIT=0
 
 while [ $# -gt 0 ]; do
@@ -32,7 +32,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: sudo $0 [--dns-names host1,host2] [--bind 0.0.0.0:8443] [--overwrite-unit]"
+      echo "Usage: sudo $0 [--dns-names host1,host2] [--bind [::]:8443] [--overwrite-unit]"
       exit 0
       ;;
     *)
@@ -81,7 +81,7 @@ if [ ! -f "$UNIT_DST" ] || [ "$OVERWRITE_UNIT" -eq 1 ]; then
     echo "Error: $UNIT_SRC not found." >&2
     exit 1
   fi
-  sed -i "s|--bind 0.0.0.0:8443|--bind ${BIND_ADDR}|" "$UNIT_DST"
+  sed -i "s|--bind \[::\]:8443|--bind ${BIND_ADDR}|" "$UNIT_DST"
   sed -i "s|--dns-names localhost,127.0.0.1|--dns-names ${DNS_NAMES}|" "$UNIT_DST"
   case "$PORT" in
     ''|*[!0-9]*) ;;

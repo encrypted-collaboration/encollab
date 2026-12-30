@@ -41,11 +41,17 @@ impl RealtimeHandle {
         tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let connector = TlsConnector::from(Arc::new(tls_cfg));
 
-        let tcp = TcpStream::connect(format!("{host}:{port}")).await?;
-        let server_name = ServerName::try_from(host.clone())?;
+        let host_header = host.trim_matches(|c| c == '[' || c == ']');
+        let connect_target = if host_header.contains(':') {
+            format!("[{host_header}]:{port}")
+        } else {
+            format!("{host_header}:{port}")
+        };
+        let tcp = TcpStream::connect(&connect_target).await?;
+        let server_name = ServerName::try_from(host_header.to_string())?;
         let tls_stream = connector.connect(server_name, tcp).await?;
 
-        let ws_url = format!("wss://{host}:{port}/v1/ws");
+        let ws_url = format!("wss://{connect_target}/v1/ws");
         let (ws_stream, _resp) = tokio_tungstenite::client_async(ws_url, tls_stream).await?;
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
