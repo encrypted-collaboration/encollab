@@ -367,6 +367,131 @@ function toast(msg, isErr = false) {
   window._toastTimer = setTimeout(() => { el.style.display = 'none'; }, 3400);
 }
 
+const LARGE_TRANSFER_BYTES = 256 * 1024;
+const transferUi = {
+  jobs: new Map(),
+  nextId: 1,
+  showTimer: null,
+};
+
+function formatTransferBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return '';
+  if (n < 1024) return `${Math.round(n)} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function renderTransferBar() {
+  const bar = document.getElementById('transferBar');
+  const label = document.getElementById('transferBarLabel');
+  const fill = document.getElementById('transferBarFill');
+  const meta = document.getElementById('transferBarMeta');
+  if (!bar || !label || !fill || !meta) return;
+  const jobs = Array.from(transferUi.jobs.values()).filter(job => job.visible);
+  if (!jobs.length) {
+    bar.classList.add('hidden');
+    return;
+  }
+  const loaded = jobs.reduce((sum, job) => sum + (job.loaded || 0), 0);
+  const total = jobs.reduce((sum, job) => sum + (job.total || 0), 0);
+  const known = jobs.every(job => job.total > 0);
+  const pct = known && total > 0 ? Math.max(0, Math.min(100, Math.round((loaded / total) * 100))) : 0;
+  label.textContent = jobs.length === 1 ? jobs[0].label : `${jobs.length} file transfers`;
+  fill.classList.toggle('indeterminate', !known);
+  fill.style.width = known ? `${pct}%` : '';
+  meta.textContent = known
+    ? `${formatTransferBytes(loaded)} / ${formatTransferBytes(total)} · ${pct}%`
+    : (loaded ? `${formatTransferBytes(loaded)} transferred` : 'Working…');
+  bar.classList.remove('hidden');
+}
+
+function beginTransfer(label, total = 0) {
+  const id = transferUi.nextId++;
+  const job = {
+    id,
+    label,
+    loaded: 0,
+    total: Number(total) > 0 ? Number(total) : 0,
+    visible: Number(total) >= LARGE_TRANSFER_BYTES,
+    started: Date.now(),
+  };
+  transferUi.jobs.set(id, job);
+  if (!job.visible) {
+    clearTimeout(transferUi.showTimer);
+    transferUi.showTimer = setTimeout(() => {
+      const current = transferUi.jobs.get(id);
+      if (!current) return;
+      current.visible = true;
+      renderTransferBar();
+    }, 180);
+  }
+  renderTransferBar();
+  return {
+    update(loaded, nextTotal) {
+      const current = transferUi.jobs.get(id);
+      if (!current) return;
+      current.loaded = Math.max(0, Number(loaded) || 0);
+      if (Number(nextTotal) > 0) current.total = Number(nextTotal);
+      if (current.total >= LARGE_TRANSFER_BYTES) current.visible = true;
+      renderTransferBar();
+    },
+    setLabel(nextLabel) {
+      const current = transferUi.jobs.get(id);
+      if (!current) return;
+      current.label = nextLabel;
+      renderTransferBar();
+    },
+    end() {
+      transferUi.jobs.delete(id);
+      if (![...transferUi.jobs.values()].some(job => !job.visible)) clearTimeout(transferUi.showTimer);
+      renderTransferBar();
+    },
+  };
+}
+
+async function downloadSpaceFile(spaceId, path, filename) {
+  const name = filename || String(path || '').split('/').pop() || 'download';
+  const transfer = beginTransfer(`Downloading ${name}`);
+  try {
+    const res = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(spaceId)}/file_download?path=${encodeURIComponent(path)}`, {
+      credentials: 'same-origin',
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const total = Number(res.headers.get('content-length')) || 0;
+    transfer.update(0, total);
+    const chunks = [];
+    let loaded = 0;
+    if (res.body?.getReader) {
+      const reader = res.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        transfer.update(loaded, total);
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      chunks.push(new Uint8Array(buf));
+      loaded = buf.byteLength;
+      transfer.update(loaded, loaded);
+    }
+    const blob = new Blob(chunks);
+    const objectUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  } finally {
+    transfer.end();
+  }
+}
+
+function uiDownloadFile(path) {
+  downloadSpaceFile(state.space, path).catch(err => toast(err.message, true));
+}
+
 const OS_NOTIF_KEY = accountBase+'encollab.osNotifications';
 const PII_DISMISS_KEY = 'encollab.gitPii';
 
@@ -3845,6 +3970,7 @@ function docKind(path) {
   if (l.endsWith('.md')) return 'md';
   if (l.endsWith('.pdf')) return 'pdf';
   if (/\.(png|jpe?g|webp|gif)$/.test(l)) return 'image';
+  if (/\.(mp4|m4v|webm|ogv|mov)$/.test(l)) return 'video';
   if (/\.(txt|json|csv|rs|ts|tsx|js|css|html|toml|yaml|yml|sh|py|sql|log|xml)$/.test(l)) return 'text';
   return 'binary';
 }
@@ -3930,17 +4056,15 @@ function writeLiveDoc(space, path, content) {
   }).finally(() => { if (liveSave === write) liveSave = null; });
 }
 
-async function downloadCurrentFile(event) {
-  if (!state.docDirty && !state.docSavePending) return;
-  event.preventDefault();
-  const href = event.currentTarget.href;
+async function downloadCurrentFile() {
   const space = state.space, path = state.activeFile?.path;
+  if (!path) return;
   try {
     if (liveSave) await liveSave;
     if (state.space !== space || state.activeFile?.path !== path) return;
-    if (state.docDirty && !(await flushPendingDocSave())) return;
+    if ((state.docDirty || state.docSavePending) && !(await flushPendingDocSave())) return;
     if (!state.docDirty && state.space === space && state.activeFile?.path === path) {
-      window.location.assign(href);
+      await downloadSpaceFile(space, path);
     }
   } catch (err) { toast(err.message, true); }
 }
@@ -4104,7 +4228,7 @@ async function renderFiles(el, snapshot, pushedDoc) {
         <div class="row-wrap">
           <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
           <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
-          <a href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
+          <button class="sm" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download</button>
           <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
         </div>
       </div>`;
@@ -4203,6 +4327,9 @@ async function renderFiles(el, snapshot, pushedDoc) {
     } else if (kind === 'image' || f.mime_type.startsWith('image/')) {
       const imgSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `<div class="focused-image-stage"><img src="${imgSrc}" alt="${esc(f.path)}" /></div>`;
+    } else if (kind === 'video' || (f.mime_type || '').startsWith('video/')) {
+      const videoSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
+      bodyHtml = `<div class="focused-image-stage"><video src="${videoSrc}" controls playsinline preload="metadata" title="${esc(f.path)}"></video></div>`;
     } else if (kind === 'pdf' || f.mime_type === 'application/pdf') {
       const pdfSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `
@@ -4234,12 +4361,11 @@ async function renderFiles(el, snapshot, pushedDoc) {
         <div class="card">
           <h4 class="u-mt-0">Encrypted Binary File</h4>
           <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
-          <a href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="primary">Download Decrypted File</button></a>
+          <button class="primary" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download Decrypted File</button>
         </div>`;
     }
 
     el.innerHTML = topBar + bodyHtml;
-    el.querySelector('.file-topbar a[href*="/file_download?"]')?.addEventListener('click', downloadCurrentFile);
     if (kind === 'sheet') attachSheetHandlers();
     return;
   }
@@ -4290,13 +4416,13 @@ async function renderFiles(el, snapshot, pushedDoc) {
       return `
       <div class="file-row" data-ui-click="[&quot;openFileEntry&quot;,&quot;${esc(f.path)}&quot;]">
         <div class="row">
-          <span>${k === 'image' ? '🖼️' : k === 'pdf' ? '📕' : k === 'sheet' ? '📊' : k === 'deck' ? '📽️' : k === 'md' || k === 'rdoc' ? '📝' : '📄'}</span>
+          <span>${k === 'image' ? '🖼️' : k === 'video' ? '🎬' : k === 'pdf' ? '📕' : k === 'sheet' ? '📊' : k === 'deck' ? '📽️' : k === 'md' || k === 'rdoc' ? '📝' : '📄'}</span>
           <b>${esc(shortName)}</b>
           ${f.is_live_doc ? `<span class="pill ok">${k.toUpperCase()}</span>` : ''}
           <span class="mono muted">${f.total_size} B</span>
         </div>
         <div class="row" data-ui-click="[&quot;uiNoop&quot;]" data-ui-stop="1">
-          <a href="${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}"><button class="sm">Download</button></a>
+          <button class="sm" data-ui-click="[&quot;uiDownloadFile&quot;,&quot;${esc(f.path)}&quot;]">Download</button>
           <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
         </div>
       </div>`;
@@ -4454,23 +4580,49 @@ async function submitUploadFile() {
 }
 
 async function uploadBytesToPathInSpace(spaceId, path, mimeType, body, parentVer) {
-  const headers = {
-    'Content-Type': mimeType || 'application/octet-stream',
-    'X-Encollab-Path': encodeURIComponent(path),
-  };
-  if (parentVer) {
-    headers['X-Encollab-Parent-Version'] = parentVer;
-    headers['X-Encollab-Editor'] = editorOrigin;
+  const total = body?.size ?? body?.byteLength ?? body?.length ?? 0;
+  const name = String(path || '').split('/').pop() || 'file';
+  const transfer = beginTransfer(`Uploading ${name}`, total);
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('PUT', `${accountBase}/api/spaces/${encodeURIComponent(spaceId)}/files`);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('Content-Type', mimeType || 'application/octet-stream');
+      xhr.setRequestHeader('X-Encollab-Path', encodeURIComponent(path));
+      if (parentVer) {
+        xhr.setRequestHeader('X-Encollab-Parent-Version', parentVer);
+        xhr.setRequestHeader('X-Encollab-Editor', editorOrigin);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) transfer.update(ev.loaded, ev.total);
+        else transfer.update(ev.loaded, total);
+      };
+      xhr.upload.onload = () => {
+        transfer.update(total || 1, total || 1);
+        transfer.setLabel(`Finishing encrypted upload of ${name}`);
+      };
+      xhr.onload = () => {
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(new Error(xhr.responseText || `Upload failed (${xhr.status})`));
+          return;
+        }
+        const ct = xhr.getResponseHeader('content-type') || '';
+        if (ct.includes('application/json')) {
+          try { resolve(JSON.parse(xhr.responseText)); }
+          catch (err) { reject(err); }
+        } else {
+          resolve(xhr.responseText);
+        }
+      };
+      xhr.onerror = () => reject(new Error('Upload failed'));
+      xhr.onabort = () => reject(new Error('Upload cancelled'));
+      xhr.send(body);
+    });
+    return result;
+  } finally {
+    transfer.end();
   }
-  const res = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(spaceId)}/files`, {
-    method: 'PUT',
-    credentials: 'same-origin',
-    headers,
-    body,
-  });
-  if (!res.ok) throw new Error(await res.text());
-  const ct = res.headers.get('content-type') || '';
-  return ct.includes('application/json') ? res.json() : res.text();
 }
 
 async function uploadBytesToPath(path, mimeType, body, parentVer) {

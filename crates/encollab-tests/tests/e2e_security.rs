@@ -1202,6 +1202,17 @@ async fn test_web_ui_xss_sandbox_headers_on_uploaded_html_svg() -> anyhow::Resul
         )
         .await?;
 
+    alice
+        .upload_file(
+            SpaceId::Team(team_id),
+            "clip.mp4",
+            "video/mp4",
+            b"fake-mp4-bytes-for-preview",
+            None,
+            false,
+        )
+        .await?;
+
     let app = encollab_client::build_web_ui_router(alice);
     let resp = app
         .clone()
@@ -1235,6 +1246,7 @@ async fn test_web_ui_xss_sandbox_headers_on_uploaded_html_svg() -> anyhow::Resul
 
     // PDF files serve inline with application/pdf + nosniff
     let pdf_resp = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri(format!(
@@ -1267,6 +1279,61 @@ async fn test_web_ui_xss_sandbox_headers_on_uploaded_html_svg() -> anyhow::Resul
             .unwrap(),
         "frame-ancestors 'self'"
     );
+
+    // Video files serve inline so the files UI can play them in place.
+    let video_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/spaces/{}/file_raw?path=clip.mp4",
+                    team_id.encode()
+                ))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(video_resp.status(), StatusCode::OK);
+    assert_eq!(
+        video_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "video/mp4"
+    );
+    assert_eq!(
+        video_resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap(),
+        "inline"
+    );
+    assert_eq!(
+        video_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        video_resp.headers().get(header::ACCEPT_RANGES).unwrap(),
+        "bytes"
+    );
+
+    let range_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/spaces/{}/file_raw?path=clip.mp4",
+                    team_id.encode()
+                ))
+                .header(header::RANGE, "bytes=0-3")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp.headers().get(header::CONTENT_RANGE).unwrap(),
+        "bytes 0-3/26"
+    );
+    let range_bytes = axum::body::to_bytes(range_resp.into_body(), 16).await?;
+    assert_eq!(range_bytes.as_ref(), b"fake");
 
     running.shutdown();
     Ok(())
