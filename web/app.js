@@ -1008,6 +1008,7 @@ function connectLocalWs() {
     syncDirectHeads().catch(()=>{});
     badge.textContent = 'Connected'; badge.style.color = '#56d364'; };
   ws.onclose = () => {
+    directReady = false; ++directGeneration;
     badge.textContent = 'Reconnecting...';
     badge.style.color = 'var(--warn)';
     setTimeout(connectLocalWs, 1800);
@@ -5605,6 +5606,7 @@ async function profileFor(uid) {
   try { return await value; } catch (e) { profileCache.delete(uid); throw e; }
 }
 
+const avatarImages = new WeakMap();
 async function paintProfile(node, profile) {
   const revision = node.profileRevision = (node.profileRevision||0)+1;
   node.title = profile.text;
@@ -5613,12 +5615,14 @@ async function paintProfile(node, profile) {
     node.textContent = node.dataset.initial;
     return;
   }
-  const bytes = Uint8Array.from(atob(profile.name.split(',')[1]), c => c.charCodeAt(0));
-  const img = await createImageBitmap(new Blob([bytes], {type:'image/jpeg'}), {resizeWidth:96,resizeHeight:96});
+  if (!avatarImages.has(profile)) {
+    const bytes = Uint8Array.from(atob(profile.name.split(',')[1]), c => c.charCodeAt(0));
+    avatarImages.set(profile,createImageBitmap(new Blob([bytes], {type:'image/jpeg'}), {resizeWidth:96,resizeHeight:96}));
+  }
+  const img = await avatarImages.get(profile);
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 96;
   canvas.getContext('2d').drawImage(img,0,0,96,96);
-  img.close();
   if (revision===node.profileRevision) node.replaceChildren(canvas);
 }
 
@@ -5739,8 +5743,14 @@ function refreshDirectList(cachedOnly = false) {
   if (list) { list.innerHTML = directList(); hydrateProfiles(list, cachedOnly); }
 }
 
+let directReady = false;
+let directGeneration = 0;
 async function syncDirectHeads() {
+  const generation = ++directGeneration;
+  directReady = false;
   const rows = await api('/api/direct/peers');
+  if (generation!==directGeneration) return;
+  directReady = true;
   for (const [peer,last,incoming] of rows) {
     if (!/^u1[a-z0-9]+$/.test(peer)) continue;
     if ((directHeads.get(peer)?.last || 0) <= last) directHeads.set(peer,{last,incoming});
@@ -5789,6 +5799,9 @@ async function loadDirect(peer) {
     h = {messages:new Map(), after:0, wanted:0};
     directHistory.set(peer,h);
   }
+  const last = directHeads.get(peer)?.last;
+  if (!h.loading && directReady && last !== undefined && h.after >= Math.max(last,h.wanted))
+    return [...h.messages.values()];
   if (!h.loading) {
     h.loading = (async()=>{
       for (;;) {
@@ -5798,7 +5811,8 @@ async function loadDirect(peer) {
           if (row.id <= h.after) throw Error('Invalid direct message order');
           applyDirectRow(h,peer,row);
         }
-        if (rows.length < 32 && h.after >= h.wanted) break;
+        if (h.after >= h.wanted && (rows.length < 32 ||
+            (directReady && h.after === directHeads.get(peer)?.last))) break;
         if (h.after === before) throw Error('Incomplete direct history');
       }
     })().finally(()=>{ h.loading = null; });
@@ -5910,10 +5924,7 @@ async function sendDirectChat(thread) {
 
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden && state.me) {
-    profileCache.clear();
-    hydrateProfiles(document);
-    syncDirectHeads().catch(()=>{});
-    if (state.tab==='chat' && state.dm && !state.editingMsgId) render();
+    if (!directReady) syncDirectHeads().catch(()=>{});
   }
 });
 

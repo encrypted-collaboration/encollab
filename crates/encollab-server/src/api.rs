@@ -885,7 +885,14 @@ async fn direct_peers(State(state): State<AppState>, Extension(peer): Extension<
 async fn direct_read(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
     -> Result<Response, ApiError> {
     let (uid, _, _) = require_auth(&state, &peer)?;
-    cbor_resp(&state.store.direct_read(uid, decode_cbor(&body)?)?)
+    let rows = state.store.direct_read(uid, decode_cbor(&body)?)?;
+    let page: Vec<_> = rows.into_iter().map(|(id,m,file)| {
+        let sealed = if m.recipient == uid { m.incoming } else { m.outgoing };
+        (id, encollab_proto::DirectHistoryRecord {
+            sender:m.sender, recipient:m.recipient, device:m.device, profile:m.profile, sealed,
+        }, file)
+    }).collect();
+    cbor_resp(&page)
 }
 
 async fn pairing_relay(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
