@@ -2354,23 +2354,12 @@ async fn api_download_file(
         .into_response())
 }
 
-async fn api_preview_image(
-    State(st): State<WebUiState>,
-    Path(space_str): Path<String>,
-    Query(q): Query<PathQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    let space = parse_space(&space_str)?;
-    let (mime, size, chunks) = st
-        .engine
-        .download_stream(space, &q.path)
-        .await
-        .map_err(internal_err)?;
-    let lower = q.path.to_ascii_lowercase();
-    let effective_mime: &str = match mime.as_str() {
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf" => {
-            mime.as_str()
-        }
+fn inline_preview_mime<'a>(mime: &'a str, path: &str) -> &'a str {
+    match mime {
+        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+        | "video/mp4" | "video/webm" | "video/ogg" | "video/quicktime" => mime,
         "application/octet-stream" | "" => {
+            let lower = path.to_ascii_lowercase();
             if lower.ends_with(".png") {
                 "image/png"
             } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -2381,35 +2370,209 @@ async fn api_preview_image(
                 "image/gif"
             } else if lower.ends_with(".pdf") {
                 "application/pdf"
+            } else if lower.ends_with(".mp4") || lower.ends_with(".m4v") {
+                "video/mp4"
+            } else if lower.ends_with(".webm") {
+                "video/webm"
+            } else if lower.ends_with(".ogv") {
+                "video/ogg"
+            } else if lower.ends_with(".mov") {
+                "video/quicktime"
             } else {
                 "application/octet-stream"
             }
         }
         _ => "application/octet-stream",
+    }
+}
+
+fn is_safe_inline_preview(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "application/pdf"
+            | "video/mp4"
+            | "video/webm"
+            | "video/ogg"
+            | "video/quicktime"
+    )
+}
+
+enum PreviewByteRange {
+    Full,
+    Slice { start: u64, end: u64 },
+    Unsatisfiable,
+}
+
+fn parse_preview_byte_range(header: &str, size: u64) -> PreviewByteRange {
+    let Some(spec) = header.trim().strip_prefix("bytes=") else {
+        return PreviewByteRange::Full;
     };
-    let safe_inline = matches!(
-        effective_mime,
-        "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+    if spec.contains(',') {
+        return PreviewByteRange::Full;
+    }
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return PreviewByteRange::Full;
+    };
+    if size == 0 {
+        return PreviewByteRange::Unsatisfiable;
+    }
+    if start_s.is_empty() {
+        let Ok(suffix) = end_s.parse::<u64>() else {
+            return PreviewByteRange::Full;
+        };
+        if suffix == 0 {
+            return PreviewByteRange::Unsatisfiable;
+        }
+        let start = size.saturating_sub(suffix);
+        return PreviewByteRange::Slice {
+            start,
+            end: size - 1,
+        };
+    }
+    let Ok(start) = start_s.parse::<u64>() else {
+        return PreviewByteRange::Full;
+    };
+    let end = if end_s.is_empty() {
+        size - 1
+    } else {
+        match end_s.parse::<u64>() {
+            Ok(v) => v,
+            Err(_) => return PreviewByteRange::Full,
+        }
+    };
+    if start >= size || start > end {
+        return PreviewByteRange::Unsatisfiable;
+    }
+    PreviewByteRange::Slice {
+        start,
+        end: end.min(size - 1),
+    }
+}
+
+fn slice_download_stream(
+    chunks: impl futures_util::Stream<Item = anyhow::Result<bytes::Bytes>> + Send + 'static,
+    start: u64,
+    end_inclusive: u64,
+) -> impl futures_util::Stream<Item = anyhow::Result<bytes::Bytes>> + Send + 'static {
+    let mut pos = 0u64;
+    let end_exclusive = end_inclusive.saturating_add(1);
+    chunks.filter_map(move |item| {
+        futures_util::future::ready(match item {
+            Err(err) => Some(Err(err)),
+            Ok(chunk) => {
+                let chunk_start = pos;
+                let chunk_len = chunk.len() as u64;
+                pos = pos.saturating_add(chunk_len);
+                let chunk_end = chunk_start.saturating_add(chunk_len);
+                if chunk.is_empty() || chunk_end <= start || chunk_start >= end_exclusive {
+                    None
+                } else {
+                    let from = start.saturating_sub(chunk_start) as usize;
+                    let to = (end_exclusive.min(chunk_end) - chunk_start) as usize;
+                    Some(Ok(chunk.slice(from..to)))
+                }
+            }
+        })
+    })
+}
+
+fn preview_headers(
+    mime: &str,
+    disp: &str,
+    csp: &'static str,
+    content_length: u64,
+    content_range: Option<String>,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("application/octet-stream")),
     );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(disp).unwrap_or(HeaderValue::from_static("attachment")),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(csp),
+    );
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&content_length.to_string())
+            .unwrap_or(HeaderValue::from_static("0")),
+    );
+    if let Some(range) = content_range {
+        if let Ok(value) = HeaderValue::from_str(&range) {
+            headers.insert(header::CONTENT_RANGE, value);
+        }
+    }
+    headers
+}
+
+async fn api_preview_image(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PathQuery>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let (mime, size, chunks) = st
+        .engine
+        .download_stream(space, &q.path)
+        .await
+        .map_err(internal_err)?;
+    let effective_mime = inline_preview_mime(&mime, &q.path);
+    let safe_inline = is_safe_inline_preview(effective_mime);
     let disp = if safe_inline { "inline" } else { "attachment" };
     let csp = if effective_mime == "application/pdf" {
         "frame-ancestors 'self'"
     } else {
         "sandbox; default-src 'none'"
     };
-    Ok((
-        StatusCode::OK,
-        [
-            (header::CACHE_CONTROL, "no-store"),
-            (header::CONTENT_TYPE, effective_mime),
-            (header::CONTENT_DISPOSITION, disp),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::CONTENT_SECURITY_POLICY, csp),
-        ],
-        [(header::CONTENT_LENGTH, size.to_string())],
-        Body::from_stream(chunks),
-    )
-        .into_response())
+    let range = header_str(&headers, header::RANGE.as_str())
+        .map(|value| parse_preview_byte_range(value, size))
+        .unwrap_or(PreviewByteRange::Full);
+    match range {
+        PreviewByteRange::Unsatisfiable => Ok((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            preview_headers(
+                effective_mime,
+                disp,
+                csp,
+                0,
+                Some(format!("bytes */{size}")),
+            ),
+        )
+            .into_response()),
+        PreviewByteRange::Slice { start, end } => Ok((
+            StatusCode::PARTIAL_CONTENT,
+            preview_headers(
+                effective_mime,
+                disp,
+                csp,
+                end - start + 1,
+                Some(format!("bytes {start}-{end}/{size}")),
+            ),
+            Body::from_stream(slice_download_stream(chunks, start, end)),
+        )
+            .into_response()),
+        PreviewByteRange::Full => Ok((
+            StatusCode::OK,
+            preview_headers(effective_mime, disp, csp, size, None),
+            Body::from_stream(chunks),
+        )
+            .into_response()),
+    }
 }
 
 async fn api_git_pre_commit_hook() -> impl IntoResponse {

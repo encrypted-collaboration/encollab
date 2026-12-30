@@ -165,8 +165,8 @@ chmod +x encollab-server
   - In-app alerts for chat, ephemeral messages, team membership changes, and calendar reminders.
   - OS notifications for those same alerts, with a local Devices & Security toggle that turns all OS notifications off in this browser.
 - **Files & Collaborative Suite**
-  - Folder browser with drag-and-drop encrypted uploads (chunked 1 MiB blobs with per-file random FEKs).
-  - Default inline viewing for **images**, **PDFs** (`application/pdf`), and **Markdown (`.md`)** (opens in clean Read View with an Edit toggle and same-folder relative image/link support).
+  - Folder browser with drag-and-drop encrypted uploads (chunked 1 MiB blobs with per-file random FEKs). Slow or large uploads and downloads show a progress bar.
+  - Default inline viewing for **images**, **PDFs** (`application/pdf`), **videos** (MP4/WebM/Ogg/MOV), and **Markdown (`.md`)** (opens in clean Read View with an Edit toggle and same-folder relative image/link support).
   - Collaborative editors with `Ctrl+S`, 4.5s idle auto-sync, and blocking **"Saving..."** confirmation on click-away (with retry/stay/discard on failure):
     - `.md` — Markdown with live split preview and image insertion.
     - `.rdoc` — Rich text WYSIWYG editor.
@@ -204,7 +204,7 @@ Hard invariants:
 2. **Cryptographic write authorization:** Honest clients verify every event's author device key and Team SigChain role (`write` / `admin`) at the referenced epoch *before* decrypting or applying it.
 3. **O(1) post-removal confidentiality:** Removing a member rotates the Per-Team Key (`PTK_g -> PTK_{g+1}`), wraps `PTK_{g+1}` only to remaining members' current PUKs, wraps `PTK_g` under `PTK_{g+1}` for history, and immediately evicts the removed member's live WebSocket subscriptions and ephemeral rooms. No historical data needs re-encryption.
 4. **Anti-rollback & equivocation detection:** All SigChain links are hash-chained and appended to a server RFC 6962 Merkle transparency log; clients pin heads and verify consistency proofs, raising security alerts on rollback or equivocation.
-5. **Local Web UI & preview isolation:** Local API routes require an `HttpOnly; SameSite=Strict` session cookie (or Bearer/Basic token for Git CLI). Uploaded `.svg` / `.html` and untrusted files are forced to `application/octet-stream` + `Content-Disposition: attachment` + `CSP: sandbox; default-src 'none'`; safe images and PDFs render inline with `X-Content-Type-Options: nosniff`.
+5. **Local Web UI & preview isolation:** Local API routes require an `HttpOnly; SameSite=Strict` session cookie (or Bearer/Basic token for Git CLI). Uploaded `.svg` / `.html` and untrusted files are forced to `application/octet-stream` + `Content-Disposition: attachment` + `CSP: sandbox; default-src 'none'`; safe images, PDFs, and videos render inline with `X-Content-Type-Options: nosniff`.
 
 ### Cryptographic Primitives (PQ-Hybrid Suite v1)
 - **Hybrid KEM:** `X25519` + `ML-KEM-768` (FIPS 203), combined with `BLAKE3-KDF`.

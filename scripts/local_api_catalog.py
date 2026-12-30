@@ -464,7 +464,7 @@ RAM-only cursor presence for a team live doc. Personal spaces ignore the call.
     "/api/spaces/{space_id}/file_raw": {
         "methods": ["GET"],
         "group": "Files and live docs",
-        "doc": "Query `path`. Inline preview for PNG/JPEG/WebP/GIF/PDF; other types are forced to `application/octet-stream` attachment. Always sets `nosniff`. Non-PDF responses use `CSP: sandbox; default-src 'none'`; PDFs use `CSP: frame-ancestors 'self'`.",
+        "doc": "Query `path`. Inline preview for PNG/JPEG/WebP/GIF/PDF and MP4/WebM/Ogg/MOV video; other types are forced to `application/octet-stream` attachment. Always sets `nosniff` and `Accept-Ranges: bytes`. Supports a single `Range: bytes=` request. Non-PDF responses use `CSP: sandbox; default-src 'none'`; PDFs use `CSP: frame-ancestors 'self'`.",
     },
     "/api/git/pre-commit-hook": {
         "methods": ["GET"],
