@@ -340,6 +340,14 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/admin/invites/{invite_id}",
             delete(api_admin_disable_invite),
         )
+        .route(
+            "/api/admin/invites/by-id/{invite_id}",
+            delete(api_admin_delete_invite),
+        )
+        .route(
+            "/api/admin/invites/bulk/expired",
+            delete(api_admin_delete_expired_invites),
+        )
         // Local Git Smart HTTP Bridge (works with native host git CLI & IDEs!)
         .route("/git/{team_id}/{repo}/info/refs", get(git_info_refs))
         .route(
@@ -2831,6 +2839,21 @@ async fn api_admin_create_invite(
             .await
             .map_err(internal_err)?,
     ))
+}
+
+async fn api_admin_delete_invite(
+    State(st): State<WebUiState>,
+    Path(invite_id): Path<String>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    st.engine.admin_delete_invite(&invite_id).await.map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_admin_delete_expired_invites(
+    State(st): State<WebUiState>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    st.engine.admin_delete_expired_invites().await.map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn api_admin_disable_invite(

@@ -55,6 +55,13 @@ enum AdminCommands {
         #[arg(long)]
         id: Option<String>,
     },
+    /// Permanently delete a single invite by ID.
+    InviteDelete {
+        #[arg(long)]
+        id: String,
+    },
+    /// Permanently delete all invites past their expiration time.
+    InviteDeleteExpired,
     /// Print the Cluster CA certificate PEM for client pinning.
     CaCert,
 }
@@ -125,6 +132,12 @@ async fn main() -> anyhow::Result<()> {
                 AdminCommands::InviteDisable { id } => {
                     let n = store.admin_disable_invites(id.as_deref())?;
                     println!("Disabled {} invite(s).", n);
+                }
+                AdminCommands::InviteDelete { id } => {
+                    println!("Deleted {} invite(s).", store.admin_delete_invite(&id)?);
+                }
+                AdminCommands::InviteDeleteExpired => {
+                    println!("Deleted {} expired invite(s).", store.admin_delete_expired_invites()?);
                 }
                 AdminCommands::CaCert => {
                     print!("{}", store.ca_cert_pem());

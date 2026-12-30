@@ -2923,6 +2923,43 @@ async fn test_ca_less_oprf_registration_unlocked_and_owner_invite_ui_api() -> an
         .await
         .is_err());
 
+    // Only owners may delete records. Cleanup is based on expiry, independently
+    // of the disabled flag, remaining uses or the client clock.
+    let active = alice_reopened
+        .admin_create_invite(ServerRole::Ordinary, 1, Some(24))
+        .await?;
+    let (expired, _) = store.admin_create_invite(ServerRole::Ordinary, 1, Some(0))?;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    assert!(bob.admin_delete_invite(&active.invite_id).await.is_err());
+    assert!(bob.admin_delete_expired_invites().await.is_err());
+    assert!(store.admin_list_invites()?.iter().any(|i| i.invite_id == expired));
+
+    alice_reopened.admin_delete_expired_invites().await?;
+    let kept = store.admin_list_invites()?;
+    assert_eq!(kept.len(), 4);
+    assert!(!kept.iter().any(|i| i.invite_id == expired));
+    assert!(kept.iter().any(|i| i.invite_id == active.invite_id));
+    assert!(kept.iter().any(|i| i.invite_id == temp_inv.invite_id && i.disabled));
+    assert!(kept.iter().any(|i| i.invite_id == bob_inv.invite_id && i.remaining_uses == 0));
+
+    alice_reopened.admin_delete_invite(&active.invite_id).await?;
+    alice_reopened.admin_delete_invite(&temp_inv.invite_id).await?;
+    alice_reopened.admin_delete_invite(&bob_inv.invite_id).await?;
+    let remaining = alice_reopened.admin_list_invites().await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].invite_id, initial_invites[0].invite_id);
+    assert!(ClientEngine::register_with_invite_opt_ca(
+        &tmp.path().join("deleted-invite"),
+        &server_url,
+        None,
+        &active.invite_code,
+        "Deleted",
+        "",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await
+    .is_err());
+
     // 4. Channel binding MITM resistance: OPRF proof computed for a MITM cert MUST fail against real server cert!
     let real_cert_hash = encollab_crypto::tls::cert_pem_leaf_hash(store.server_cert_pem())?;
     let mitm_cert_hash = [0xAAu8; 32];

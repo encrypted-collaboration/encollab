@@ -40,6 +40,10 @@ const assert = require('node:assert/strict');
     const requests = [];
     const second = '/a/'+'b'.repeat(32);
     const scoped = [], writes = [];
+    let invites = ['active','expired','disabled'].map(label=>({
+      invite_id:label+'-invite', target_role:'ordinary', remaining_uses:1,
+      expires_at_ms:label==='expired'?1:null, disabled:label==='disabled', created_at_ms:1
+    }));
     let calendarQueries = 0;
     let multiple = false, workLocked = false;
     await page.route('**/*', async r => {
@@ -74,6 +78,11 @@ const assert = require('node:assert/strict');
       if (p.startsWith('/assets/')) return r.fulfill({
         path: 'web/' + p.slice(8)
       });
+      if (p==='/api/admin/invites') return r.fulfill({json:invites});
+      if (p.startsWith('/api/admin/invites/') && req.method()==='DELETE') {
+        invites = invites.filter(i=>p.endsWith('/bulk/expired') ? !i.expires_at_ms : !p.endsWith('/by-id/'+i.invite_id));
+        return r.fulfill({status:204});
+      }
       let json = [];
       if (p.endsWith('/channel_notifications')) json = req.postDataJSON().mode;
       if (p === '/api/me') json = {
@@ -411,6 +420,23 @@ const assert = require('node:assert/strict');
     assert((await page.evaluate(()=>gitCloneUrlFor('repo'))).includes(second+'/git/t1team/'));
     assert.equal(await page.evaluate(()=>state.me.user_id),'u1work');
     console.log('Account navigation, background alert, unified search, agenda and scoped requests passed');
+    await page.click('#adminNav');
+    const activeRow = page.locator('tr:has-text("active-invit")');
+    await activeRow.getByRole('button',{name:'Delete',exact:true}).click();
+    await page.click('#modalBody button:has-text("Cancel")');
+    assert.equal(invites.length,3);
+    await activeRow.getByRole('button',{name:'Delete',exact:true}).click();
+    await page.click('#modalBody button:has-text("Delete invite")');
+    await activeRow.waitFor({state:'detached'});
+    await page.click('#content button:has-text("Delete expired invites")');
+    await page.click('#modalBody button:has-text("Delete expired invites")');
+    await page.locator('tr:has-text("expired-invi")').waitFor({state:'detached'});
+    await page.waitForSelector('tr:has-text("disabled-inv")');
+    assert.deepEqual(writes.filter(w=>w.includes('/admin/invites/')),[
+      'DELETE '+second+'/api/admin/invites/by-id/active-invite',
+      'DELETE '+second+'/api/admin/invites/bulk/expired'
+    ]);
+    console.log('Invite deletion, cancellation and account-scoped cleanup passed');
     multiple = false;
     mode = true;
     await page.goto('http://localhost:8050/');

@@ -4574,7 +4574,21 @@ impl ClientEngine {
             .await?)
     }
 
+    pub async fn admin_delete_expired_invites(&self) -> anyhow::Result<()> {
+        self.transport.delete_empty("/v1/admin/invites/bulk/expired").await?;
+        Ok(())
+    }
+
+    pub async fn admin_delete_invite(&self, invite_id: &str) -> anyhow::Result<()> {
+        let invite_id = uuid::Uuid::parse_str(invite_id)?;
+        self.transport
+            .delete_empty(&format!("/v1/admin/invites/by-id/{invite_id}"))
+            .await?;
+        Ok(())
+    }
+
     pub async fn admin_disable_invite(&self, invite_id: &str) -> anyhow::Result<()> {
+        let invite_id = uuid::Uuid::parse_str(invite_id)?;
         self.transport
             .delete_empty(&format!("/v1/admin/invites/{invite_id}"))
             .await?;

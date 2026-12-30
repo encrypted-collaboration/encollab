@@ -198,6 +198,20 @@ impl ServerStore {
         Ok(affected)
     }
 
+    pub fn admin_delete_invite(&self, invite_id: &str) -> StoreResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn.execute("DELETE FROM invites WHERE invite_id = ?1", params![invite_id])?)
+    }
+
+    pub fn admin_delete_expired_invites(&self) -> StoreResult<usize> {
+        let conn = self.conn.lock().unwrap();
+        // Match registration's strict expiry check. NULL means never expires.
+        Ok(conn.execute(
+            "DELETE FROM invites WHERE expires_at_ms < ?1",
+            params![Utc::now().timestamp_millis()],
+        )?)
+    }
+
     // ========================================================================
     // OPRF Blind Eval & User Registration
     // ========================================================================

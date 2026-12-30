@@ -127,6 +127,14 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/admin/invites/{invite_id}",
             delete(admin_disable_invite),
         )
+        .route(
+            "/v1/admin/invites/by-id/{invite_id}",
+            delete(admin_delete_invite),
+        )
+        .route(
+            "/v1/admin/invites/bulk/expired",
+            delete(admin_delete_expired_invites),
+        )
         // Teams
         .route("/v1/team/create", post(team_create))
         .route("/v1/team/sigchain/commit", post(team_sigchain_commit))
@@ -369,16 +377,19 @@ async fn admin_delete_team(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+fn require_owner(state: &AppState, peer: &PeerCertIdentity) -> Result<(), ApiError> {
+    let (_, _, role) = require_auth(state, peer)?;
+    if role != ServerRole::Owner {
+        return Err(ApiError(StoreError::Forbidden("owner role required".into())));
+    }
+    Ok(())
+}
+
 async fn admin_list_invites(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerCertIdentity>,
 ) -> Result<Response, ApiError> {
-    let (_, _, role) = require_auth(&state, &peer)?;
-    if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden(
-            "owner role required".into(),
-        )));
-    }
+    require_owner(&state, &peer)?;
     let invites: Vec<AdminInviteSummary> = state
         .store
         .admin_list_invites()?
@@ -400,12 +411,7 @@ async fn admin_create_invite(
     Extension(peer): Extension<PeerCertIdentity>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let (_, _, role) = require_auth(&state, &peer)?;
-    if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden(
-            "owner role required".into(),
-        )));
-    }
+    require_owner(&state, &peer)?;
     let req: CreateInviteRequest = decode_cbor(&body)?;
     if req.target_role == ServerRole::Owner {
         return Err(ApiError(StoreError::Forbidden(
@@ -438,14 +444,28 @@ async fn admin_disable_invite(
     Extension(peer): Extension<PeerCertIdentity>,
     Path(invite_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (_, _, role) = require_auth(&state, &peer)?;
-    if role != ServerRole::Owner {
-        return Err(ApiError(StoreError::Forbidden(
-            "owner role required".into(),
-        )));
-    }
+    require_owner(&state, &peer)?;
     state.store.admin_disable_invites(Some(&invite_id))?;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn admin_delete_invite(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerCertIdentity>,
+    Path(invite_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    require_owner(&state, &peer)?;
+    state.store.admin_delete_invite(&invite_id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn admin_delete_expired_invites(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerCertIdentity>,
+) -> Result<StatusCode, ApiError> {
+    require_owner(&state, &peer)?;
+    state.store.admin_delete_expired_invites()?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn team_create(

@@ -168,6 +168,8 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/admin/invites` |
 | `POST` | `/api/admin/invites` |
 | `DELETE` | `/api/admin/invites/{invite_id}` |
+| `DELETE` | `/api/admin/invites/by-id/{invite_id}` |
+| `DELETE` | `/api/admin/invites/bulk/expired` |
 | `GET` | `/git/{team_id}/{repo}/info/refs` |
 | `POST` | `/git/{team_id}/{repo}/git-upload-pack` |
 | `POST` | `/git/{team_id}/{repo}/git-receive-pack` |
@@ -592,6 +594,14 @@ Deletes a team. `204`.
 #### `DELETE` `/api/admin/invites/{invite_id}`
 
 Disables an invite. `204`.
+
+#### `DELETE` `/api/admin/invites/by-id/{invite_id}`
+
+Permanently deletes the invite record and invalidates any remaining uses. Existing accounts are unaffected. `204`.
+
+#### `DELETE` `/api/admin/invites/bulk/expired`
+
+Permanently deletes invites past their expiration time according to the server clock. Invites without an expiry are retained. `204`.
 
 ## Browser onboarding routes
 

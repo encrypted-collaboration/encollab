@@ -567,6 +567,16 @@ Live docs are `.md`, `.rdoc`, `.sheet`, and `.deck`.
 `POST` body `{ target_role, uses?, expires_hours? }`. Owner invites are refused. The response includes plaintext `invite_code`; treat it as a secret and keep it off model context.
 """,
     },
+    "/api/admin/invites/by-id/{invite_id}": {
+        "methods": ["DELETE"],
+        "group": "Owner admin",
+        "doc": "Permanently deletes the invite record and invalidates any remaining uses. Existing accounts are unaffected. `204`.",
+    },
+    "/api/admin/invites/bulk/expired": {
+        "methods": ["DELETE"],
+        "group": "Owner admin",
+        "doc": "Permanently deletes invites past their expiration time according to the server clock. Invites without an expiry are retained. `204`.",
+    },
     "/api/admin/invites/{invite_id}": {
         "methods": ["DELETE"],
         "group": "Owner admin",
