@@ -78,6 +78,10 @@ const assert = require('node:assert/strict');
       if (p.startsWith('/assets/')) return r.fulfill({
         path: 'web/' + p.slice(8)
       });
+      if (p.endsWith('/live_doc') && req.method()==='GET') return r.fulfill({
+        json:{path:u.searchParams.get('path') || 'notes.md', content:'# Hello\n\nLive merged'}
+      });
+      if (p.endsWith('/live_doc/presence')) return r.fulfill({status:204, body:''});
       if (p==='/api/admin/invites') return r.fulfill({json:invites});
       if (p.startsWith('/api/admin/invites/') && req.method()==='DELETE') {
         invites = invites.filter(i=>p.endsWith('/bulk/expired') ? !i.expires_at_ms : !p.endsWith('/by-id/'+i.invite_id));
@@ -289,6 +293,32 @@ const assert = require('node:assert/strict');
     assert.equal(await page.inputValue('#liveMdEditor'),'new draft');
     await page.evaluate(() => { clearDocDirty(); state.activeFile = null; });
     console.log('Local save preserves draft and focus, another editor prompts reload');
+    await page.evaluate(async file => {
+      state.activeFile = file;
+      state.mdViewMode = 'read';
+      state.docDirty = false;
+      currentView.files = [file];
+      await renderFiles(document.getElementById('content'), [file], {content:'# Hello\n\nOriginal'});
+    }, file);
+    await page.click('#content button:has-text("Copy Link")');
+    await delta({type:'files',path:file.path,rows:[{...file,version_id:'v3'}],content:'# Hello\n\nLive merged'});
+    await page.waitForSelector('#liveMdPreview:has-text("Live merged")');
+    assert.equal(await page.locator('#newVersion').count(),0);
+    await page.click('#content button:has-text("Edit")');
+    await page.waitForSelector('#liveMdEditor');
+    await page.click('#liveMdEditor');
+    await delta({type:'files',path:file.path,rows:[{...file,version_id:'v4'}],content:'# Hello\n\nFocused merge'});
+    await page.waitForFunction(() => document.getElementById('liveMdEditor')?.value.includes('Focused merge'));
+    assert.equal(await page.locator('#newVersion').count(),0);
+    await page.fill('#liveMdEditor','# Hello\n\nLocal dirty draft');
+    await delta({type:'files',path:file.path,rows:[{...file,version_id:'v5'}],content:'# Hello\n\nRemote dirty'});
+    await page.waitForSelector('#newVersion:has-text("File changed")');
+    assert.equal(await page.inputValue('#liveMdEditor'),'# Hello\n\nLocal dirty draft');
+    await page.evaluate(() => clearDocDirty());
+    await delta({type:'files',path:file.path,rows:[]});
+    await page.waitForSelector('#newVersion:has-text("File deleted")');
+    await page.evaluate(() => { state.activeFile = null; state.docDirty = false; });
+    console.log('Clean markdown live-merges; dirty edits and deletes still prompt reload');
     await tab('issues');
     await delta({type:'issue',id:'i',row:{title:'Live task',issue_id:'i',issue_key:'ENG-5',tags:[],
       status:'Backlog',priority:'medium',reporter_id:'u1me'}});

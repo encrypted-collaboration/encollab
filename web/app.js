@@ -1886,13 +1886,18 @@ async function applySpaceChange(space, d, base = accountBase) {
       if (size) size.textContent = file.total_size + ' B';
       return;
     }
-    if (!file || typeof d.content !== 'string' || state.docDirty || el.contains(document.activeElement)) {
+    // Live-doc pushes already carry the locally merged text. Apply that in
+    // place unless unsaved edits would be overwritten or the file is gone.
+    // Toolbar focus inside #content is not an unsaved edit.
+    const liveDoc = ['rdoc','md','deck','sheet'].includes(docKind(d.path));
+    if (!file || typeof d.content !== 'string' || state.docDirty ||
+        (!liveDoc && el.contains(document.activeElement))) {
       if (!file || file.version_id !== state.activeFile.version_id || typeof d.content === 'string')
         showNewVersion(el,file ? 'File changed · Reload' : 'File deleted · Back to files');
       if (!file) document.getElementById('newVersion').onclick = backToFiles;
       return;
     }
-    if (['rdoc','md','deck','sheet'].includes(docKind(d.path))) {
+    if (liveDoc) {
       await renderFiles(el,v.files,{content:d.content});
     }
     return;
