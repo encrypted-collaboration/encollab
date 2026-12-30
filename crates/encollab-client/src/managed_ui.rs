@@ -107,11 +107,19 @@ impl ManagedState {
                 if let Some(h) = handle {
                     h.subscribe_space(personal);
                     for m in &teams {
-                        h.watch_team(&engine, m.team_id).await;
+                        h.subscribe_space(SpaceId::Team(m.team_id));
                     }
                 }
 
-                if let Ok((applied, rejected)) = engine.sync_space(personal).await {
+                // Give the ordered subscription a single bounded grace period across all spaces.
+                if rt_slot.read().unwrap().is_some() {
+                    for _ in 0..40 {
+                        if engine.is_live(personal) && teams.iter().all(|m| engine.is_live(SpaceId::Team(m.team_id))) { break; }
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    }
+                }
+                let result = if engine.is_live(personal) { Ok((0, 0)) } else { engine.sync_space(personal).await };
+                if let Ok((applied, rejected)) = result {
                     if rejected == 0 {
                         if let Err(e) = engine.sync_accepted_contacts().await {
                             tracing::warn!("Could not publish accepted contacts: {e}");
@@ -123,11 +131,8 @@ impl ManagedState {
                 }
                 for m in teams {
                     let space = SpaceId::Team(m.team_id);
+                    if engine.is_live(space) { continue; }
                     if let Ok((applied, _)) = engine.sync_space(space).await {
-                        let handle = rt_slot.read().unwrap().clone();
-                        if let Some(h) = handle {
-                            h.watch_team(&engine, m.team_id).await;
-                        }
                         if applied > 0 {
                             engine.notify_ui("membership_changed", &m.team_id.encode());
                         }

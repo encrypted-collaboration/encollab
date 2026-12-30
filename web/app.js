@@ -6043,16 +6043,7 @@ async function selectWorkspace(base, id) {
   state.docDirty = false;
   state.sheetMeta = null;
   state.activeRepo = null;
-  const spSnap = state.space;
   await render();
-  api(`/api/sync/${encodeURIComponent(spSnap)}`, { method: 'POST' })
-    .then(async (r) => {
-      if (r && r.applied > 0 && state.space === spSnap) {
-        await refreshSpaces();
-        if (!state.docDirty) render();
-      }
-    })
-    .catch(() => {});
 }
 
 function drawAccounts() {
