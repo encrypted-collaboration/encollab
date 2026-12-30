@@ -2216,9 +2216,9 @@ async fn api_download_file(
     Query(q): Query<PathQuery>,
 ) -> Result<Response, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    let (mime, bytes) = st
+    let (mime, size, chunks) = st
         .engine
-        .download_file(space, &q.path)
+        .download_stream(space, &q.path)
         .await
         .map_err(internal_err)?;
     let filename = q.path.rsplit('/').next().unwrap_or("download");
@@ -2245,7 +2245,8 @@ async fn api_download_file(
                 HeaderValue::from_static("sandbox; default-src 'none'"),
             ),
         ],
-        bytes,
+        [(header::CONTENT_LENGTH, size.to_string())],
+        Body::from_stream(chunks),
     )
         .into_response())
 }
@@ -2256,9 +2257,9 @@ async fn api_preview_image(
     Query(q): Query<PathQuery>,
 ) -> Result<Response, (StatusCode, String)> {
     let space = parse_space(&space_str)?;
-    let (mime, bytes) = st
+    let (mime, size, chunks) = st
         .engine
-        .download_file(space, &q.path)
+        .download_stream(space, &q.path)
         .await
         .map_err(internal_err)?;
     let lower = q.path.to_ascii_lowercase();
@@ -2302,7 +2303,8 @@ async fn api_preview_image(
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CONTENT_SECURITY_POLICY, csp),
         ],
-        bytes,
+        [(header::CONTENT_LENGTH, size.to_string())],
+        Body::from_stream(chunks),
     )
         .into_response())
 }
@@ -2962,15 +2964,28 @@ struct DirectPost {
     action: Option<crate::engine::DirectAction>,
 }
 
-async fn send_direct(State(st): State<WebUiState>, Json(p): Json<DirectPost>)
+async fn send_direct(State(st): State<WebUiState>, headers: HeaderMap, body: bytes::Bytes)
     -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    use base64::Engine as _;
+    // File requests have a big-endian metadata length, JSON metadata, then raw bytes.
+    let (p, data): (DirectPost, Option<Vec<u8>>) = if header_str(&headers, "content-type") == Some("application/octet-stream") {
+        let bad = || (StatusCode::BAD_REQUEST, "invalid direct attachment".to_string());
+        let n = u32::from_be_bytes(body.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
+        if n > 128*1024 || body.len() < 4+n || body.len()-4-n > 8*1024*1024 { return Err(bad()); }
+        (serde_json::from_slice(&body[4..4+n]).map_err(|_| bad())?, Some(body[4+n..].to_vec()))
+    } else {
+        use base64::Engine as _;
+        if !header_str(&headers,"content-type").is_some_and(|v| v.split(';').next()==Some("application/json")) {
+            return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE,"expected JSON".into()));
+        }
+        let mut p: DirectPost = serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))?;
+        let data = p.file.take().map(|s| base64::engine::general_purpose::STANDARD.decode(s)).transpose().map_err(internal_err)?;
+        (p,data)
+    };
     let peer = UserId::decode(&p.peer).map_err(internal_err)?;
     if peer != st.engine.user_id() && !st.engine.db.list_contacts().map_err(internal_err)?.iter()
         .any(|c| c.accepted && c.user_id == p.peer) {
         return Err((StatusCode::FORBIDDEN, "accept contact first".into()));
     }
-    let data = p.file.map(|s| base64::engine::general_purpose::STANDARD.decode(s)).transpose().map_err(internal_err)?;
     if (p.profile && (p.text.chars().count()>120 || p.name.len()>32768 || data.is_some())) ||
         (!p.profile && (p.text.len()>16000 || p.name.len()>512 || data.as_ref().is_some_and(|b| b.len()>8*1024*1024))) {
         return Err((StatusCode::BAD_REQUEST, "message or file too large".into()));

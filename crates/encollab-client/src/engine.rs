@@ -3566,7 +3566,7 @@ impl ClientEngine {
     ) -> anyhow::Result<FileChunkRef> {
         let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version_id, idx);
         let env = aead_encrypt(fek, chunk_aad.as_bytes(), chunk)?;
-        let ct = env.ciphertext;
+        let ct = bytes::Bytes::from(env.ciphertext);
         let blob_hash = Hash32(*blake3::hash(&ct).as_bytes());
         let generation = self.file_cache_generation().await;
         self.transport
@@ -3801,7 +3801,7 @@ impl ClientEngine {
             .flatten()
     }
 
-    async fn cache_file_chunk(&self, generation: Option<u64>, key: ChunkKey, ciphertext: Vec<u8>) {
+    async fn cache_file_chunk(&self, generation: Option<u64>, key: ChunkKey, ciphertext: bytes::Bytes) {
         let Some(generation) = generation else { return };
         let cache = Arc::clone(&self.file_chunk_cache);
         let _ = tokio::task::spawn_blocking(move || {
@@ -3824,6 +3824,17 @@ impl ClientEngine {
         space_id: SpaceId,
         virtual_path: &str,
     ) -> anyhow::Result<(String, Vec<u8>)> {
+        let (mime, size, mut chunks) = self.download_stream(space_id, virtual_path).await?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(usize::try_from(size)?)?;
+        while let Some(chunk) = chunks.try_next().await? {
+            out.extend_from_slice(&chunk);
+        }
+        Ok((mime, out))
+    }
+
+    pub(crate) async fn download_stream(&self, space_id: SpaceId, virtual_path: &str)
+        -> anyhow::Result<(String,u64,stream::BoxStream<'static,anyhow::Result<bytes::Bytes>>)> {
         let (rec, live_text) = self
             .db
             .file_for_download(&space_id, virtual_path)?
@@ -3860,7 +3871,8 @@ impl ClientEngine {
         // Keep manifest access/key checks, but never re-download the original
         // chunks for a document whose signed edits have already been merged.
         if let Some(text) = live_text {
-            return Ok((rec.mime_type, text.into_bytes()));
+            return Ok((rec.mime_type, text.len() as u64,
+                stream::once(async move { Ok(bytes::Bytes::from(text)) }).boxed()));
         }
         let chunks = decode_chunks_json(&rec.chunks_json)?;
         // A signed manifest supplies lengths as well as hashes. Bound per-chunk
@@ -3877,21 +3889,23 @@ impl ClientEngine {
         if total_size != rec.total_size {
             anyhow::bail!("file manifest size mismatch");
         }
-        let mut out = Vec::new();
-        out.try_reserve_exact(usize::try_from(total_size)?)?;
-
         let generation = self.file_cache_generation().await;
-        let version = &rec.version_id;
-        let key = &fek;
+        let engine = self.clone();
+        let version = Arc::new(rec.version_id);
+        let key = Arc::new(fek);
         let results = stream::iter(chunks.into_iter().enumerate())
-            .map(|(idx, ch)| async move {
+            .map(move |(idx, ch)| {
+                let engine = engine.clone();
+                let version = version.clone();
+                let key = key.clone();
+                async move {
                 let cache_key = (space_id, ch.blob_hash);
                 // The disk cache verifies the ciphertext hash before returning a hit.
-                let cached = self.cached_file_chunk(cache_key).await;
+                let cached = engine.cached_file_chunk(cache_key).await;
                 let (ct, cache_miss) = match cached {
                     Some(ct) => (ct, false),
                     None => {
-                        let ct = self
+                        let ct = engine
                             .transport
                             .get_bytes_limited(
                                 &format!(
@@ -3920,23 +3934,18 @@ impl ClientEngine {
                     nonce: ch.nonce,
                     ciphertext: ct,
                 };
-                let pt = aead_decrypt(key, chunk_aad.as_bytes(), &env)?;
+                let pt = aead_decrypt(&key, chunk_aad.as_bytes(), &env)?;
                 if pt.len() as u64 != ch.plaintext_len {
                     anyhow::bail!("plaintext length mismatch for chunk {idx}");
                 }
                 if cache_miss {
-                    self.cache_file_chunk(generation, cache_key, env.ciphertext)
+                    engine.cache_file_chunk(generation, cache_key, env.ciphertext.into())
                         .await;
                 }
-                Ok::<_, anyhow::Error>(pt)
-            })
-            .buffered(FILE_CHUNKS_IN_FLIGHT);
-        futures_util::pin_mut!(results);
-        while let Some(pt) = results.try_next().await? {
-            out.extend_from_slice(&pt);
-        }
-
-        Ok((rec.mime_type, out))
+                Ok::<_, anyhow::Error>(bytes::Bytes::from(pt))
+                }
+            }).buffered(FILE_CHUNKS_IN_FLIGHT).boxed();
+        Ok((rec.mime_type, total_size, results))
     }
 
     pub async fn edit_live_doc(
