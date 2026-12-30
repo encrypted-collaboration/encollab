@@ -93,7 +93,7 @@ impl RealtimeHub {
     pub fn join_ephemeral(&self, conn_id: ConnId, team_id: TeamId, room_hash: Hash32) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(c) = inner.conns.get_mut(&conn_id) {
-            c.ephemeral_rooms.insert((team_id, room_hash));
+            if !c.ephemeral_rooms.insert((team_id, room_hash)) { return; }
         }
         broadcast_presence_locked(&inner, team_id, room_hash);
     }

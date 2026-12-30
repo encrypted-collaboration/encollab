@@ -829,9 +829,7 @@ fn spawn_teams_refresh(st: WebUiState) {
                         changed = true;
                     }
                     let space = SpaceId::Team(m.team_id);
-                    if let Some(rt) = st.get_realtime() {
-                        rt.subscribe_space(space);
-                    }
+                    if st.engine.is_live(space) { continue; }
                     let cursor = st.engine.db.get_sync_cursor(&space).unwrap_or(0);
                     let has_ws = st.engine.db.get_workspace(&space).ok().flatten().is_some();
                     if cursor == 0 || !has_ws {
@@ -871,7 +869,7 @@ async fn api_list_teams(
     State(st): State<WebUiState>,
 ) -> Result<Json<Vec<TeamListItem>>, (StatusCode, String)> {
     let out = team_list_from_cache(&st.engine)?;
-    spawn_teams_refresh(st);
+    if !st.engine.is_live(SpaceId::Personal(st.engine.user_id())) { spawn_teams_refresh(st); }
     Ok(Json(out))
 }
 
@@ -937,7 +935,7 @@ fn spawn_cached_team_members_refresh(
     cached_epoch: u32,
     cached: Vec<(UserId, TeamRole)>,
 ) {
-    if !engine.try_begin_team_members_refresh(&tid) {
+    if engine.is_live(SpaceId::Team(tid)) || !engine.try_begin_team_members_refresh(&tid) {
         return;
     }
     tokio::spawn(async move {

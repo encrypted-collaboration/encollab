@@ -2266,8 +2266,7 @@ impl ClientEngine {
         }
 
         let cursor = self.db.get_sync_cursor(&space_id)?;
-        // Verify any advertised snapshot, but never treat it as authoritative state.
-        let _ = self.restore_from_latest_snapshot(space_id).await;
+        // Snapshots do not advance the verified cursor. Replay only missing events.
         self.replay_locked(space_id, cursor, None).await
     }
 

@@ -107,6 +107,9 @@ impl RealtimeHandle {
                             warn!("subscription recovery failed: {e}");
                             break;
                         }
+                        if let SpaceId::Team(tid) = space_id {
+                            join_team_channels_now(&tx_sub, &rooms_rx, &engine_rx, tid).await;
+                        }
                     }
                     RealtimeServerFrame::GitRefChanged { head, team_hash } => {
                         let team = head.team_id;
@@ -329,18 +332,7 @@ impl RealtimeHandle {
         team_id: TeamId,
         room_name: &str,
     ) -> anyhow::Result<Hash32> {
-        let (_epoch, ptk) = engine.get_space_current_key(SpaceId::Team(team_id)).await?;
-        let room_key =
-            ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
-        let room_hash = Hash32::hash_domain("encollab-v1-room-hash", room_key.as_bytes());
-        self.joined_rooms
-            .lock()
-            .unwrap()
-            .insert((team_id, room_hash), room_name.to_string());
-        let _ = self
-            .tx
-            .send(RealtimeClientFrame::JoinEphemeralRoom { team_id, room_hash });
-        Ok(room_hash)
+        join_one_channel(&self.tx, &self.joined_rooms, engine, team_id, room_name).await
     }
 
     pub async fn send_ephemeral_message(
@@ -415,10 +407,9 @@ async fn join_one_channel(
     let (_epoch, ptk) = engine.get_space_current_key(SpaceId::Team(team_id)).await?;
     let room_key = ptk.derive_subkey_with_salt("encollab-v1-ephemeral-room", room_name.as_bytes());
     let room_hash = Hash32::hash_domain("encollab-v1-room-hash", room_key.as_bytes());
-    joined_rooms
-        .lock()
-        .unwrap()
-        .insert((team_id, room_hash), room_name.to_string());
+    if joined_rooms.lock().unwrap().insert((team_id, room_hash), room_name.to_string()).is_some() {
+        return Ok(room_hash);
+    }
     let _ = tx.send(RealtimeClientFrame::JoinEphemeralRoom { team_id, room_hash });
     Ok(room_hash)
 }
