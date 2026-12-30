@@ -136,6 +136,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/ws", get(api_local_ws))
         .route("/api/spaces/{space_id}/git/{repo}/download", get(api_git_download))
         .route("/api/direct/peers", get(direct_peers))
+        .route("/api/direct/profiles", post(direct_profiles))
         .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
         .route("/api/devices/pair/qr", post(pair_qr))
         .route("/api/me", get(api_me))
@@ -562,7 +563,21 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
     let send_task = tokio::spawn(async move {
         while let Ok(ev) = rx.recv().await {
             let locked = ev.kind == "locked";
-            if let Ok(txt) = serde_json::to_string(&ev) {
+            // Embed an already encoded JSON payload directly, avoiding a second
+            // escaping pass and a second JSON.parse in every open browser.
+            #[derive(Serialize)]
+            struct Frame<'a> {
+                kind: &'a str,
+                space_id: &'a str,
+                payload: &'a serde_json::value::RawValue,
+            }
+            let encoded = match ev.payload.as_deref().and_then(|p| serde_json::from_str(p).ok()) {
+                Some(payload) => serde_json::to_string(&Frame {
+                    kind: &ev.kind, space_id: &ev.space_id, payload,
+                }),
+                None => serde_json::to_string(&ev),
+            };
+            if let Ok(txt) = encoded {
                 debug!("websocket send {}", ev.kind);
                 if ws_tx.send(Message::Text(txt.into())).await.is_err() || locked {
                     break;
@@ -2932,6 +2947,12 @@ struct DirectParams {
 async fn direct_peers(State(st): State<WebUiState>)
     -> Result<Json<Vec<(String,u64,u64)>>, (StatusCode,String)> {
     Ok(Json(st.engine.transport.get_cbor("/v1/direct/peers").await.map_err(internal_err)?))
+}
+
+async fn direct_profiles(State(st): State<WebUiState>, Json(ids): Json<Vec<String>>)
+    -> Result<Json<Vec<serde_json::Value>>, (StatusCode,String)> {
+    let peers = ids.iter().map(|s| UserId::decode(s)).collect::<Result<Vec<_>,_>>().map_err(internal_err)?;
+    Ok(Json(st.engine.read_profiles(peers).await.map_err(internal_err)?))
 }
 
 async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectParams>)

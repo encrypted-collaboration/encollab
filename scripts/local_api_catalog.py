@@ -77,10 +77,10 @@ The socket is a notification bus, not a content stream. The server sends JSON
 text frames:
 
 ```json
-{ "kind": "<kind>", "space_id": "<id>", "payload": "<optional string>" }
+{ "kind": "<kind>", "space_id": "<id>", "payload": {} }
 ```
 
-`payload` is omitted when empty. Kinds emitted in the client:
+`payload` is embedded JSON and is omitted when absent. `direct_offline` invalidates live DM cursors. Kinds emitted in the client:
 
 | kind | Meaning |
 |---|---|
@@ -132,8 +132,9 @@ ROUTE_DOCS = {
         "doc": "WebSocket upgrade. See [`/api/ws`](#apiws).",
     },
     "/api/spaces/{space_id}/git/{repo}/download": {"methods":["GET"],"group":"Git browse and pull requests","doc":"Download original bytes by commit ID (`ref`) and `path`."},
+    "/api/direct/profiles": {"methods":["POST"],"group":"Identity and devices","doc":"Submit a JSON array of up to 64 user IDs. Returns verified profile rows addressed to this account."},
     "/api/direct/peers": {"methods":["GET"],"group":"Identity and devices","doc":"Current account conversations as [peer ID, last record ID, last incoming ID], newest first."},
-    "/api/direct": {"methods":["GET","POST"],"group":"Identity and devices","doc":"GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo."},
+    "/api/direct": {"methods":["GET","POST"],"group":"Identity and devices","doc":"GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Binary uploads use `application/octet-stream` with a four-byte big-endian JSON metadata length, the UTF-8 metadata and raw attachment bytes. Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo."},
     "/api/devices/pair/qr": {"methods":["POST"],"group":"Identity and devices","doc":"POST `{op: create}` for a 180-second QR matrix. Poll with `{op: peek, token}`. Compare the SAS before submitting `{op: approve, token, request}`. Treat token and sealed approval as sensitive."},
     "/api/me": {
         "methods": ["GET"],

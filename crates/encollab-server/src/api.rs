@@ -154,6 +154,7 @@ pub fn build_router(state: AppState) -> Router {
         // Sealed Inbox (Contact Requests / Direct Calendar Invites)
         .route("/v1/direct/send", post(direct_send).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
         .route("/v1/direct/peers", get(direct_peers))
+        .route("/v1/direct/profiles", post(direct_profiles))
         .route("/v1/direct/read", post(direct_read))
         .route("/v1/inbox/send", post(inbox_send))
         .route("/v1/inbox/pull", get(inbox_pull))
@@ -882,6 +883,23 @@ async fn direct_peers(State(state): State<AppState>, Extension(peer): Extension<
     -> Result<Response, ApiError> {
     let (uid, _, _) = require_auth(&state, &peer)?;
     cbor_resp(&state.store.direct_peers(uid)?)
+}
+
+async fn direct_profiles(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
+    -> Result<Response, ApiError> {
+    let (uid, _, _) = require_auth(&state, &peer)?;
+    let peers: Vec<UserId> = decode_cbor(&body)?;
+    if peers.len()>64 { return Err(ApiError(StoreError::BadRequest("too many profiles".into()))); }
+    let mut rows = Vec::new();
+    for peer in peers {
+        let q = encollab_proto::DirectQuery { peer, profile:true, after:0, attachment:None };
+        if let Some((id, m, _)) = state.store.direct_read(uid,q)?.pop() {
+            rows.push((id,encollab_proto::DirectHistoryRecord {
+                sender:m.sender, device:m.device, recipient:m.recipient, sealed:m.incoming, profile:true,
+            }));
+        }
+    }
+    cbor_resp(&rows)
 }
 
 async fn direct_read(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)

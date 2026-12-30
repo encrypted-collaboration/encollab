@@ -71,6 +71,7 @@ impl ManagedState {
         let session = self.session.clone();
         engine.spawn_reminder_loop(move || session.load(Ordering::SeqCst) == session_gen);
 
+        let monitor = engine.clone();
         let connect = move || {
             let engine = engine.clone();
             let rt_slot = rt_slot.clone();
@@ -151,7 +152,10 @@ impl ManagedState {
                     retry = 2;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
-                if let Some(h) = live.write().unwrap().take() { h.close(); }
+                if let Some(h) = live.write().unwrap().take() {
+                    h.close();
+                    monitor.notify_ui("direct_offline", &monitor.user_id().encode());
+                }
                 if generation.load(Ordering::SeqCst) != session_gen { break; }
                 tokio::time::sleep(Duration::from_secs(retry)).await;
                 retry = (retry * 2).min(60);
@@ -162,7 +166,10 @@ impl ManagedState {
             use std::time::Duration;
             let mut retry = 2;
             'reconnect: loop {
-                if let Some(h) = live.write().unwrap().take() { h.close(); }
+                if let Some(h) = live.write().unwrap().take() {
+                    h.close();
+                    monitor.notify_ui("direct_offline", &monitor.user_id().encode());
+                }
                 if generation.load(Ordering::SeqCst) != session_gen { break; }
                 if !*changes.borrow_and_update() {
                     if changes.changed().await.is_err() { break; }

@@ -25,7 +25,7 @@ rusqlite.workspace = true
 yrs.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 ciborium.workspace = true
 hex.workspace = true
 base64.workspace = true

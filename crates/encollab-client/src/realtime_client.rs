@@ -170,6 +170,7 @@ impl RealtimeHandle {
                             let _ = engine_rx.refresh_team(&team_id).await;
                         }
                         join_team_channels_now(&tx_sub, &rooms_rx, &engine_rx, team_id).await;
+                        let _ = engine_rx.list_my_teams().await;
                         engine_rx.notify_ui("membership_changed", &team_id.encode());
                     }
                     RealtimeServerFrame::TeamAccessRevoked { team_id } => {
@@ -188,6 +189,7 @@ impl RealtimeHandle {
                         for r in room_names {
                             engine_rx.wipe_ephemeral_room(team_id, &r);
                         }
+                        let _ = engine_rx.list_my_teams().await;
                         engine_rx.notify_ui("team_revoked", &team_id.encode());
                     }
                     RealtimeServerFrame::DirectDelivery { delivery } => {
