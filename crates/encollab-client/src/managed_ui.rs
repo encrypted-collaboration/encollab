@@ -1323,6 +1323,11 @@ fn account_activity_is_bounded_scoped_and_excludes_message_contents() {
         base: "/a/second".into(), generation: Arc::new(AtomicU64::new(1)), session: 1,
         events, recent: Default::default(),
     };
+    let row = json!({"type":"calendar","id":"e1","row":{"title":"Work"}});
+    feed.calendar("t1team", &row);
+    let change: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+    assert_eq!(change, json!({"base":"/a/second","space":"t1team","calendar":row}));
+    assert!(feed.recent.lock().unwrap().is_empty());
     let mut ev = UiPushEvent {
         kind: "space_change".into(), space_id: "t1team".into(),
         payload: Some(json!({"type":"message", "channel_id":"general",
@@ -1339,5 +1344,8 @@ fn account_activity_is_bounded_scoped_and_excludes_message_contents() {
     assert_eq!(item["route"], "/#/t1team/chat/general/thread/reply");
     assert_eq!(feed.recent.lock().unwrap().len(), 30);
     feed.generation.fetch_add(1, Ordering::SeqCst);
+    let mut after_lock = feed.events.subscribe();
+    feed.calendar("t1team", &row);
     assert!(!feed.publish(&ev, false));
+    assert!(after_lock.try_recv().is_err());
 }
