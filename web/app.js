@@ -3543,7 +3543,7 @@ function calendarSources() {
   return unlockedAccounts().flatMap(a=>accountSpaces(a).map(t=>({
     account:a, space:t.team_id, name:t.name || t.team_id, key:calendarKey(a.base,t.team_id),
     writable:t.team_id===a.user || ['write','admin'].includes(t.role)
-  })));
+  }))).map((c,i)=>({...c,color:SPACE_COLORS[i % SPACE_COLORS.length]}));
 }
 function redrawCalendar() {
   if (state.tab!=='calendar') return;
@@ -3557,7 +3557,7 @@ function calendarFilters(sources) {
     ${sources.filter(c=>c.account.base===a.base).map(c=>`<label>
       <input type="checkbox" class="u-w-auto" ${state.disabledCalendars.has(c.key)?'':'checked'}
         data-ui-change="${esc(JSON.stringify(['toggleCalSpace',c.key,'$checked']))}" />
-      <span data-ui-bg="${spaceColor(c.key)}" class="u-space-dot"></span>${esc(c.name)}</label>`).join('')}
+      <span data-ui-bg="${c.color}" class="u-space-dot"></span>${esc(c.name)}</label>`).join('')}
     </div>`).join('');
 }
 
@@ -3574,7 +3574,7 @@ async function renderCalendar(el, snapshot) {
   const sources = calendarSources();
   const byKey = new Map(sources.map(c=>[c.key,c]));
   const source = e => byKey.get(calendarKey(e.base,e.space_id));
-  const label = e => source(e).account.name+' · '+source(e).name;
+  const label = e => accountLabel(source(e).account)+' · '+source(e).name;
   const detail = e => esc(JSON.stringify(['openCalEventDetail',eventKey(e)]));
   const evs = view.calendar = snapshot.filter(source);
   window._calEventsMap = new Map(evs.map(e=>[eventKey(e),e]));
@@ -3602,7 +3602,7 @@ async function renderCalendar(el, snapshot) {
     const end = new Date(cur.getFullYear(), cur.getMonth()+1, 1);
     gridHtml = visible.filter(e=>e.end_ms>start && e.start_ms<end).map(e=>`
       <button class="account-item agenda-event" data-ui-click="${detail(e)}">
-        <span class="u-space-dot" data-ui-bg="${spaceColor(source(e).key)}"></span>
+        <span class="u-space-dot" data-ui-bg="${source(e).color}"></span>
         <span>${esc(new Date(e.start_ms).toLocaleString())}</span>
         <b>${esc(e.title)}</b><small>${esc(label(e))}</small>
       </button>`).join('') || '<div class="muted">No visible events this month.</div>';
@@ -3627,7 +3627,7 @@ async function renderCalendar(el, snapshot) {
             const t = new Date(e.start_ms);
             const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
             const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
-            return `<div class="cal-chip${pastEv}" data-ui-bg="${spaceColor(source(e).key)}"
+            return `<div class="cal-chip${pastEv}" data-ui-bg="${source(e).color}"
               data-ui-click="${detail(e)}" title="${esc(label(e)+' · '+e.title)}" data-ui-stop="1">${hm} ${esc(e.title)}${online.length>1?` · ${esc(source(e).account.name)}`:''}</div>`;
           }).join('')}
         </div>`);
@@ -3661,7 +3661,7 @@ async function renderCalendar(el, snapshot) {
         const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
         return `
           <div class="cal-week-event${pastEv}"
-            data-ui-box="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(source(e).key)}"
+            data-ui-box="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${source(e).color}"
             title="${esc(label(e))} · ${esc(e.title)} (${timeRange})"
             data-ui-click="${detail(e)}" data-ui-stop="1">
             <div class="cal-week-event-time">${timeRange}</div>
@@ -3747,7 +3747,9 @@ function openCalEventModal(isoDay = null, hour = 10, existing = null) {
   const calOptions = calendarSources().filter(c=>existing ?
     c.key===calendarKey(existing.base,existing.space_id) : c.writable);
   if (!calOptions.length) return toast('Calendar unavailable',true);
-  const defaultSpace = calendarKey(accountBase,state.space);
+  const active = calendarKey(accountBase,state.space);
+  const visible = calOptions.filter(c=>!state.disabledCalendars.has(c.key));
+  const defaultSpace = (visible.find(c=>c.key===active) || visible[0] || calOptions[0]).key;
   const readOnly = existing && !calOptions[0].writable;
   const local = !existing || existing.base===accountBase;
   openModal(`
@@ -5997,6 +5999,10 @@ async function selectWorkspace(base, id) {
   closeNav();
   state.tab = tab;
   chooseDirect(null);
+  state.chatDraft = state.chatQuery = '';
+  state.chatAttachments = [];
+  state.editingMsgId = null;
+  directDrafts.delete('');
   state.space = id;
   state.channel = 'general';
   state.activeThreadId = null;
@@ -6025,7 +6031,6 @@ async function selectWorkspace(base, id) {
     .catch(() => {});
 }
 
-const foldedAccounts = new Set();
 function drawAccounts() {
   const list = document.getElementById('accountList');
   list.replaceChildren();
@@ -6045,10 +6050,12 @@ function drawAccounts() {
     unread += count;
     const group = document.createElement('details');
     group.className = 'workspace-group';
-    group.open = !foldedAccounts.has(a.base);
+    const preference = 'encollab.folded'+a.base;
+    group.open = localStorage.getItem(preference)!=='1';
     group.ontoggle = () => {
       if (!group.isConnected) return;
-      if (group.open) foldedAccounts.delete(a.base); else foldedAccounts.add(a.base);
+      if (group.open) localStorage.removeItem(preference);
+      else localStorage.setItem(preference,'1');
     };
     const summary = document.createElement('summary');
     summary.innerHTML = `<b>${esc(a.name)}${count ? ' ('+count+')' : ''}</b><small>${esc(a.server)}</small>`;
@@ -6075,7 +6082,9 @@ function drawAccounts() {
 }
 
 function markWorkspace() {
-  document.getElementById('workLabel').textContent = spaceLabel(state.space);
+  const current = accounts.find(a=>a.base===accountBase);
+  document.getElementById('workLabel').textContent = current ?
+    current.name+' · '+accountSpaceLabel(current,state.space) : spaceLabel(state.space);
   for (const btn of document.querySelectorAll('.workspace-link')) {
     const selected = btn.dataset.account===accountBase && btn.dataset.space===state.space;
     btn.setAttribute('aria-current', selected?'true':'false');
@@ -6091,11 +6100,18 @@ async function refreshAccounts() {
   const current = rows.find(a=>a.base===accountBase);
   if (!current) { location.replace('/'); return false; }
   if (!current.unlocked || current.user!==state.me.user_id) { location.reload(); return false; }
+  const changed = accounts.some(a=>a.unlocked && !rows.some(b=>b.base===a.base && b.unlocked && b.user===a.user));
   accounts = rows;
+  if (changed) {
+    window._calEventsMap?.clear();
+    if (state.tab==='calendar') document.getElementById('content').replaceChildren();
+  }
   const form = document.getElementById('ceSpace');
-  if (form && !form.closest('.hidden') && !calendarSources().some(c=>c.key===form.value)) {
+  if (form && (changed || !calendarSources().some(c=>c.key===form.value))) {
+    const visible = !form.closest('.hidden');
     closeModal();
-    toast('That calendar is no longer available.',true);
+    document.getElementById('modalBody').replaceChildren();
+    if (visible) toast('Available calendars changed. Reopen the event.',true);
   }
   if (state.tab==='calendar') render();
   localStorage.setItem('activity.seen'+accountBase,String(Date.now()));
@@ -6191,6 +6207,7 @@ async function accountQuery(view,text) {
 async function showAccountView(view) {
   const panel = document.getElementById('accountPanel');
   if (!panel || panel.closest('.hidden')) return;
+  const previousQuery = panel.querySelector('input')?.value;
   panel.dataset.view = view;
   const body = document.createElement('div');
   panel.replaceChildren(body);
@@ -6213,6 +6230,7 @@ async function showAccountView(view) {
   body.innerHTML = `<form class="row"><input data-enter-custom="1" aria-label="Search accounts" placeholder="Channel messages, files, issues and PRs" required>
     <button>Search</button></form><p>Search local data from unlocked accounts.</p><div></div>`;
   const input = body.querySelector('input');
+  input.value = previousQuery || '';
   input.focus();
   body.querySelector('form').onsubmit = async ev => {
     ev.preventDefault();

@@ -41,7 +41,7 @@ const assert = require('node:assert/strict');
     const second = '/a/'+'b'.repeat(32);
     const scoped = [], writes = [];
     let calendarQueries = 0;
-    let multiple = false;
+    let multiple = false, workLocked = false;
     await page.route('**/*', async r => {
       const req = r.request(),
         u = new URL(req.url()),
@@ -53,7 +53,7 @@ const assert = require('node:assert/strict');
       }
       if (multiple && p === '/_accounts') {
         if (req.method()==='POST') return r.fulfill({json:{base:second}});
-        return r.fulfill({json:['',second].map(base=>({
+        return r.fulfill({json:['',second].map(base=>base && workLocked ? {base,unlocked:false} : ({
           base, unlocked:true, user:base?'u1work':'u1me', name:base?'Work':'Home',
           server:base?'https://work.example':'https://home.example',
           teams:[{team_id:'t1team',role:'write',name:base?'Work team':'Home team'}],recent:[]
@@ -63,7 +63,7 @@ const assert = require('node:assert/strict');
         const query = req.postDataJSON();
         if (query.view==='agenda') calendarQueries++;
         const results = label => query.view==='agenda'
-          ? [{space_id:'t1team',event_id:'e1',title:label+' event',start_ms:Date.now()+60000,end_ms:Date.now()+120000}]
+          ? [{space_id:'t1team',event_id:'e1',title:label+' event',start_ms:Date.now(),end_ms:Date.now()+3600000}]
           : [{title:label+' result',kind:'chat',key:'general',space:'t1team'}];
         return r.fulfill({json:{'':results('Home'),[second]:results('Work')}});
       }
@@ -368,10 +368,34 @@ const assert = require('node:assert/strict');
     assert(writes.includes('POST '+second+'/api/spaces/t1team/calendar'));
     await workChip.click();
     await page.click('#deleteEvent');
+    const deleted = page.waitForRequest(r=>r.method()==='DELETE' && r.url().endsWith(second+'/api/spaces/t1team/calendar/e1'));
     await page.click('#modalBody button:has-text("Delete Event")');
+    await deleted;
     await page.waitForFunction(()=>document.getElementById('modalBackdrop').classList.contains('hidden'));
     assert(writes.includes('DELETE '+second+'/api/spaces/t1team/calendar/e1'));
+    // With only the other account's team enabled, new events should default there.
+    for (const toggle of await page.locator('.calendar-group label:not(:has-text("Work team")) input').all()) {
+      await toggle.uncheck();
+    }
+    await page.click('.cal-toolbar button:has-text("New Event")');
+    assert.equal(await page.inputValue('#ceSpace'),second+'|t1team');
+    await page.fill('#ceTitle','New work event');
+    const created = page.waitForRequest(r=>r.method()==='POST' && r.url().endsWith(second+'/api/spaces/t1team/calendar'));
+    await page.click('#modalBody button:has-text("Save Event")');
+    const data = (await created).postDataJSON();
+    assert.equal(data.event_id,null);
+    assert.equal(data.title,'New work event');
     assert(!writes.some(w=>w.includes(' /api/spaces/t1team/calendar')));
+    await page.waitForSelector('#modalBackdrop.hidden',{state:'attached'});
+    await workChip.click();
+    await page.waitForSelector('#ceTitle');
+    workLocked = true;
+    await page.evaluate(()=>refreshAccounts());
+    await page.waitForSelector('#accountList:has-text("Locked")');
+    assert.equal(await page.locator('#ceTitle, .cal-chip:has-text("Work event")').count(),0);
+    workLocked = false;
+    await page.evaluate(()=>refreshAccounts());
+    await workChip.waitFor();
     await page.click('[data-tab=search]');
     await page.fill('#accountPanel input','result');
     await page.press('#accountPanel input','Enter');
