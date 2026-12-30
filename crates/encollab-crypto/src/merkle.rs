@@ -312,3 +312,28 @@ pub fn verify_consistency(
     }
     Ok(())
 }
+
+#[test]
+fn cached_roots_match_recursive_tree_at_every_prefix() {
+    fn reference(leaves: &[Hash32]) -> Hash32 {
+        match leaves {
+            [] => empty_hash(),
+            [only] => *only,
+            _ => {
+                let (a,b) = leaves.split_at(largest_power_of_two_less_than(leaves.len()));
+                hash_children(&reference(a), &reference(b))
+            }
+        }
+    }
+    let mut log = MerkleLog::new();
+    let mut leaves = Vec::new();
+    for i in 0..65u8 {
+        log.append(&[i]);
+        leaves.push(hash_leaf(&[i]));
+        assert_eq!(log.root().root_hash, reference(&leaves));
+    }
+    let rebuilt = MerkleLog::from_leaf_hashes(leaves.clone());
+    for n in 0..=leaves.len() {
+        assert_eq!(rebuilt.root_at(n as u64).unwrap().root_hash, reference(&leaves[..n]));
+    }
+}

@@ -2104,6 +2104,22 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        let mut by_event = std::collections::HashMap::<(String,String), Vec<(String,RsvpStatus)>>::new();
+        let mut stmt = conn.prepare(
+            "SELECT r.space_id, r.event_id, r.user_id, r.status FROM calendar_rsvps r
+             JOIN calendar_events e ON e.space_id=r.space_id AND e.event_id=r.event_id
+             WHERE e.deleted=0 AND (?1 IS NULL OR r.space_id=?1) AND (?2 IS NULL OR r.event_id=?2)
+             ORDER BY r.space_id,r.event_id,r.user_id",
+        )?;
+        let mut answers = stmt.query(params![space, id])?;
+        while let Some(r) = answers.next()? {
+            let status = match r.get::<_, String>(3)?.as_str() {
+                "accepted" => RsvpStatus::Accepted,
+                "tentative" => RsvpStatus::Tentative,
+                _ => RsvpStatus::Declined,
+            };
+            by_event.entry((r.get(0)?, r.get(1)?)).or_default().push((r.get(2)?, status));
+        }
         let mut out = Vec::new();
         for (
             space_id,
@@ -2123,21 +2139,7 @@ impl LocalDb {
             if !enabled_spaces.is_empty() && !enabled_spaces.contains(&space_id) {
                 continue;
             }
-            let mut rstmt = conn.prepare(
-                "SELECT user_id, status FROM calendar_rsvps WHERE space_id = ?1 AND event_id = ?2",
-            )?;
-            let rsvps = rstmt
-                .query_map(params![space_id, event_id], |r| {
-                    let u: String = r.get(0)?;
-                    let s: String = r.get(1)?;
-                    let st = match s.as_str() {
-                        "accepted" => RsvpStatus::Accepted,
-                        "tentative" => RsvpStatus::Tentative,
-                        _ => RsvpStatus::Declined,
-                    };
-                    Ok((u, st))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
+            let rsvps = by_event.remove(&(space_id.clone(), event_id.clone())).unwrap_or_default();
             out.push(CalendarEventView {
                 space_id,
                 event_id,
@@ -3778,4 +3780,24 @@ fn count_pr_approvals(conn: &Connection, space_key: &str, pr_id: &str) -> rusqli
         latest.insert(rev, verd);
     }
     Ok(latest.values().filter(|v| v.as_str() == "approved").count() as u32)
+}
+
+#[test]
+fn recent_channel_page_is_chronological_with_reactions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = LocalDb::open(&tmp.path().join("db")).unwrap();
+    let space = SpaceId::Personal(UserId::from_bytes([1; 32]));
+    {
+        let conn = db.conn.lock().unwrap();
+        for i in 1..=3 {
+            conn.execute("INSERT INTO chat_messages(space_id,channel_id,message_id,author_id,body_md,wall_ms,logical,node_id)
+                VALUES(?1,'general',?2,'u','msg',?3,0,0)", params![space.as_str_id(),i.to_string(),i]).unwrap();
+        }
+        conn.execute("INSERT INTO chat_reactions(space_id,message_id,user_id,emoji) VALUES(?1,'2','u','a')",
+            params![space.as_str_id()]).unwrap();
+    }
+    let page = db.channel_rows(&space, "general", 2, None).unwrap();
+    assert_eq!(page.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["2","3"]);
+    assert_eq!(page[0].reactions[0].1, ["u"]);
+    assert!(page[1].reactions.is_empty());
 }

@@ -233,3 +233,14 @@ impl RealtimeHub {
         }
     }
 }
+
+#[tokio::test]
+async fn slow_consumer_signals_disconnect_and_releases_budget() {
+    let (tx, mut rx) = mpsc::channel(1);
+    let q = Outbox { tx, budget: Arc::new(Semaphore::new(4)), overflow: Arc::new(Notify::new()) };
+    q.enqueue(Some(Bytes::from_static(b"test")));
+    q.enqueue(Some(Bytes::from_static(b"x")));
+    tokio::time::timeout(std::time::Duration::from_secs(1), q.overflow.notified()).await.unwrap();
+    drop(rx.try_recv().unwrap());
+    assert_eq!(q.budget.available_permits(), 4);
+}
