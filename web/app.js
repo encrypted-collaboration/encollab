@@ -1033,6 +1033,10 @@ function connectLocalWs() {
         await handleInboundWebRtcSignal(msg.space_id, msg.payload);
         return;
       }
+      if (msg.kind === 'doc_presence' && msg.payload) {
+        handleRemoteDocPresence(msg.space_id, msg.payload);
+        return;
+      }
       if (msg.kind === 'contacts_changed') {
         state.contacts = await api('/api/contacts');
         updateContactsNavBadge();
@@ -3945,22 +3949,33 @@ async function downloadCurrentFile(event) {
   } catch (err) { toast(err.message, true); }
 }
 
+const DOC_AUTOSAVE_MS = 5000;
+
+function scheduleDocAutosave() {
+  if (window._docAutoSaveTimer) return;
+  window._docAutoSaveTimer = setTimeout(() => {
+    window._docAutoSaveTimer = null;
+    if (state.docDirty && state.docSavePending && state.tab === 'files' && state.activeFile) {
+      Promise.resolve(performPendingDocSave(true)).catch(() => {}).finally(() => {
+        if (state.docDirty) scheduleDocAutosave();
+      });
+    }
+  }, DOC_AUTOSAVE_MS);
+}
+
 function markDocDirty() {
   editRevision++;
   state.docDirty = true;
   const b = document.getElementById('docDirtyBadge');
   if (b) { b.textContent = 'Unsaved'; b.className = 'pill warn'; }
-  clearTimeout(window._docAutoSaveTimer);
-  window._docAutoSaveTimer = setTimeout(() => {
-    if (state.docDirty && state.docSavePending && state.tab === 'files' && state.activeFile) {
-      performPendingDocSave(true);
-    }
-  }, 4500);
+  scheduleDocAutosave();
+  noteLocalDocActivity();
 }
 
 function clearDocDirty() {
   state.docDirty = false;
   clearTimeout(window._docAutoSaveTimer);
+  window._docAutoSaveTimer = null;
   const b = document.getElementById('docDirtyBadge');
   if (b) { b.textContent = 'Saved'; b.className = 'pill ok'; }
 }
@@ -4012,6 +4027,7 @@ async function performPendingDocSave(silent = false) {
 
 function flushPendingDocSave() {
   clearTimeout(window._docAutoSaveTimer);
+  window._docAutoSaveTimer = null;
   const pend = state.docSavePending;
   if (!state.docDirty || !pend) return Promise.resolve(true);
 
@@ -4053,6 +4069,7 @@ window.addEventListener('beforeunload', (e) => {
 
 async function backToFiles() {
   if (!(await flushPendingDocSave())) return;
+  stopDocPresence();
   state.activeFile = null;
   state.docSavePending = null;
   state.docDirty = false;
@@ -4101,6 +4118,7 @@ async function renderFiles(el, snapshot, pushedDoc) {
             : ''}
           <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
         </div>
+        <div id="docPresenceBar" class="doc-presence-bar" hidden></div>
         <div class="row-wrap">
           <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
           <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
@@ -4129,7 +4147,9 @@ async function renderFiles(el, snapshot, pushedDoc) {
               </div>
             </div>
             <div class="split">
-              <textarea id="liveMdEditor" rows="18" data-ui-input="[&quot;uiPreviewMd&quot;,&quot;$value&quot;,&quot;${esc(f.path)}&quot;]">${esc(docData.content)}</textarea>
+              <div class="doc-editor-wrap">
+                <textarea id="liveMdEditor" rows="18" data-ui-input="[&quot;uiPreviewMd&quot;,&quot;$value&quot;,&quot;${esc(f.path)}&quot;]">${esc(docData.content)}</textarea>
+              </div>
               <div id="liveMdPreview" class="md-preview">${renderMarkdown(docData.content, f.path)}</div>
             </div>
           </div>`;
@@ -4160,7 +4180,9 @@ async function renderFiles(el, snapshot, pushedDoc) {
             <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;insertOrderedList&quot;]">1. List</button>
             <button class="sm" data-ui-click="[&quot;uiRich&quot;,&quot;formatBlock&quot;,&quot;blockquote&quot;]">Quote</button>
           </div>
-          <div id="richEd" class="rich-editor" contenteditable="true" data-ui-input="[&quot;markDocDirty&quot;]">${sanitizeRichHtml(docData.content)}</div>
+          <div class="doc-editor-wrap">
+            <div id="richEd" class="rich-editor" contenteditable="true" data-ui-input="[&quot;markDocDirty&quot;]">${sanitizeRichHtml(docData.content)}</div>
+          </div>
         </div>`;
     } else if (kind === 'sheet') {
       await loadSheetEditor();
@@ -4241,8 +4263,11 @@ async function renderFiles(el, snapshot, pushedDoc) {
     el.innerHTML = topBar + bodyHtml;
     el.querySelector('.file-topbar a[href*="/file_download?"]')?.addEventListener('click', downloadCurrentFile);
     if (kind === 'sheet') attachSheetHandlers();
+    if (['md', 'rdoc', 'sheet', 'deck'].includes(kind)) startDocPresence(f.path);
+    else stopDocPresence();
     return;
   }
+  stopDocPresence();
   state.docSavePending = null;
   state.docDirty = false;
 
@@ -4365,6 +4390,7 @@ async function submitRenameFile(oldPath) {
 
 async function openFileEntry(path) {
   if (!(await flushPendingDocSave())) return;
+  stopDocPresence();
   const found = (window._currentSpaceFiles || []).find(f => f.path === path);
   state.activeFile = found || { path, mime_type: 'application/octet-stream', total_size: 0, is_live_doc: false };
   state.mdViewMode = 'read';
@@ -4506,6 +4532,313 @@ async function savePlainTextFile(path, parentVer, mimeType) {
   } catch (e) { toast(e.message, true); }
 }
 
+const DOC_PRESENCE_TTL_MS = 30000;
+const DOC_PRESENCE_SEND_MS = 250;
+const remoteDocCursors = new Map();
+const docPresence = { space: null, path: null, lastSent: 0, lastLocalAt: 0, sendTimer: null };
+
+function isTeamSpace(space) {
+  return typeof space === 'string' && space.startsWith('t1');
+}
+
+function presenceDisplayName(uid) {
+  const member = (state.spaceMembers || []).find(x => x.user_id === uid);
+  if (member?.display_name) return member.display_name;
+  return resolveName(uid);
+}
+
+function presenceColor(uid) {
+  return spaceColor(uid || '');
+}
+
+function richCaretOffset(root) {
+  const sel = window.getSelection();
+  if (!root || !sel || !sel.rangeCount) return 0;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer)) return 0;
+  const pre = range.cloneRange();
+  pre.selectNodeContents(root);
+  pre.setEnd(range.startContainer, range.startOffset);
+  return pre.toString().length;
+}
+
+function captureLocalDocCursor() {
+  const path = state.activeFile?.path;
+  if (!path) return null;
+  const kind = docKind(path);
+  if (kind === 'md') {
+    const ed = document.getElementById('liveMdEditor');
+    if (ed) return { kind, field: 'editor', offset: ed.selectionStart ?? 0, end: ed.selectionEnd ?? 0 };
+    return { kind, field: 'preview', offset: 0, end: 0 };
+  }
+  if (kind === 'rdoc') {
+    const ed = document.getElementById('richEd');
+    const offset = richCaretOffset(ed);
+    return { kind, field: 'editor', offset, end: offset };
+  }
+  if (kind === 'sheet') {
+    const active = document.activeElement;
+    if (active?.classList?.contains('sheet-cell-input')) {
+      return {
+        kind,
+        row: Number(active.dataset.r) || 0,
+        col: Number(active.dataset.c) || 0,
+        offset: active.selectionStart ?? 0,
+      };
+    }
+    const sel = state.sheetMeta?.selection;
+    return { kind, row: sel?.r1 ?? 0, col: sel?.c1 ?? 0 };
+  }
+  if (kind === 'deck') {
+    const body = document.getElementById('slBody');
+    const title = document.getElementById('slTitle');
+    const field = document.activeElement === body ? 'body' : 'title';
+    const el = field === 'body' ? body : title;
+    return { kind, slide: state.activeSlideIdx || 0, field, offset: el?.selectionStart ?? 0, end: el?.selectionEnd ?? 0 };
+  }
+  return null;
+}
+
+function describeDocCursor(cursor) {
+  if (!cursor) return 'in this doc';
+  if (cursor.kind === 'sheet') {
+    const label = typeof cellCoord === 'function' ? cellCoord(cursor.row || 0, cursor.col || 0) : `R${(cursor.row || 0) + 1}C${(cursor.col || 0) + 1}`;
+    return `cell ${label}`;
+  }
+  if (cursor.kind === 'deck') {
+    return `slide ${(cursor.slide || 0) + 1}${cursor.field ? ' · ' + cursor.field : ''}`;
+  }
+  const offset = cursor.offset || 0;
+  const text = cursor.kind === 'md'
+    ? (document.getElementById('liveMdEditor')?.value || '')
+    : (document.getElementById('richEd')?.innerText || '');
+  const before = text.slice(0, offset);
+  const line = before.split('\n').length;
+  const col = before.length - before.lastIndexOf('\n');
+  return `line ${line}, col ${col}`;
+}
+
+function textareaCaretPoint(ta, offset) {
+  const style = getComputedStyle(ta);
+  const mirror = document.createElement('div');
+  const props = ['boxSizing', 'width', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'letterSpacing', 'lineHeight', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth', 'whiteSpace', 'wordWrap', 'overflowWrap', 'tabSize'];
+  mirror.style.position = 'absolute';
+  mirror.style.visibility = 'hidden';
+  mirror.style.whiteSpace = 'pre-wrap';
+  mirror.style.wordWrap = 'break-word';
+  mirror.style.overflow = 'hidden';
+  for (const prop of props) mirror.style[prop] = style[prop];
+  mirror.style.width = `${ta.clientWidth}px`;
+  const safe = Math.max(0, Math.min(offset || 0, ta.value.length));
+  mirror.textContent = ta.value.slice(0, safe);
+  const marker = document.createElement('span');
+  marker.textContent = '\u200b';
+  mirror.appendChild(marker);
+  document.body.appendChild(mirror);
+  const point = { top: marker.offsetTop - ta.scrollTop, left: marker.offsetLeft - ta.scrollLeft };
+  mirror.remove();
+  return point;
+}
+
+function richCaretPoint(root, offset) {
+  if (!root) return null;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let remaining = Math.max(0, offset || 0);
+  let node = walker.nextNode();
+  while (node) {
+    const len = node.textContent.length;
+    if (remaining <= len) {
+      const range = document.createRange();
+      range.setStart(node, remaining);
+      range.collapse(true);
+      const rect = range.getBoundingClientRect();
+      const box = root.getBoundingClientRect();
+      return { top: rect.top - box.top + root.scrollTop, left: rect.left - box.left + root.scrollLeft };
+    }
+    remaining -= len;
+    node = walker.nextNode();
+  }
+  return { top: 8, left: 8 };
+}
+
+function placeRemoteCaret(wrap, point, name, color, fading) {
+  if (!wrap || !point) return;
+  const caret = document.createElement('div');
+  caret.className = 'remote-caret' + (fading ? ' is-fading' : '');
+  caret.style.top = `${Math.max(0, point.top)}px`;
+  caret.style.left = `${Math.max(0, point.left)}px`;
+  caret.style.borderColor = color;
+  const tag = document.createElement('span');
+  tag.className = 'remote-caret-name';
+  tag.style.background = color;
+  tag.textContent = name;
+  caret.appendChild(tag);
+  wrap.appendChild(caret);
+}
+
+function pruneRemoteDocCursors() {
+  const now = Date.now();
+  for (const [uid, row] of remoteDocCursors) {
+    if (now - row.at > DOC_PRESENCE_TTL_MS) remoteDocCursors.delete(uid);
+  }
+}
+
+function paintRemoteDocCursors() {
+  pruneRemoteDocCursors();
+  document.querySelectorAll('.remote-caret, .remote-cursor-badge').forEach(el => el.remove());
+  document.querySelectorAll('.cell-remote-cursor').forEach(el => el.classList.remove('cell-remote-cursor'));
+  document.querySelectorAll('.slide-thumb.remote-slide').forEach(el => el.classList.remove('remote-slide'));
+  const bar = document.getElementById('docPresenceBar');
+  const path = state.activeFile?.path;
+  if (!bar || !path || docPresence.path !== path) {
+    if (bar) { bar.hidden = true; bar.replaceChildren(); }
+    return;
+  }
+  const chips = [];
+  const now = Date.now();
+  for (const [uid, row] of remoteDocCursors) {
+    const age = now - row.at;
+    if (age > DOC_PRESENCE_TTL_MS) continue;
+    const fading = age > DOC_PRESENCE_TTL_MS - 5000;
+    const name = presenceDisplayName(uid);
+    const color = presenceColor(uid);
+    const cursor = row.cursor || {};
+    chips.push({ name, color, fading, label: describeDocCursor(cursor) });
+    if (cursor.kind === 'sheet') {
+      const inp = document.querySelector(`#sheetEditorRoot .sheet-cell-input[data-r="${cursor.row || 0}"][data-c="${cursor.col || 0}"]`);
+      const td = inp?.parentElement;
+      if (td) {
+        td.classList.add('cell-remote-cursor');
+        td.style.outlineColor = color;
+        const badge = document.createElement('span');
+        badge.className = 'remote-cursor-badge' + (fading ? ' is-fading' : '');
+        badge.style.background = color;
+        badge.textContent = name;
+        td.appendChild(badge);
+      }
+    } else if (cursor.kind === 'deck') {
+      const thumbs = document.querySelectorAll('.slide-thumb');
+      thumbs[cursor.slide || 0]?.classList.add('remote-slide');
+    } else if (cursor.kind === 'md' && cursor.field !== 'preview') {
+      const ta = document.getElementById('liveMdEditor');
+      placeRemoteCaret(ta?.closest('.doc-editor-wrap'), ta ? textareaCaretPoint(ta, cursor.offset || 0) : null, name, color, fading);
+    } else if (cursor.kind === 'rdoc') {
+      const ed = document.getElementById('richEd');
+      placeRemoteCaret(ed?.closest('.doc-editor-wrap'), richCaretPoint(ed, cursor.offset || 0), name, color, fading);
+    }
+  }
+  if (!chips.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  bar.innerHTML = chips.map(chip =>
+    `<span class="doc-presence-chip${chip.fading ? ' is-fading' : ''}" data-ui-box="border-color:${chip.color}"><b>${esc(chip.name)}</b> · ${esc(chip.label)}</span>`
+  ).join('');
+  window.hydrateUiStyles?.(bar);
+}
+
+function handleRemoteDocPresence(spaceId, payload) {
+  if (!payload || spaceId !== state.space || spaceId !== docPresence.space) return;
+  if (!state.activeFile || state.activeFile.path !== docPresence.path) return;
+  const from = payload.from;
+  if (!from || from === state.me?.user_id) return;
+  const cursor = payload.cursor;
+  if (!cursor || typeof cursor !== 'object') return;
+  remoteDocCursors.set(from, { cursor, at: Date.now() });
+  paintRemoteDocCursors();
+}
+
+async function sendLocalDocPresence() {
+  if (!isTeamSpace(docPresence.space) || !docPresence.path) return;
+  const cursor = captureLocalDocCursor();
+  if (!cursor) return;
+  docPresence.lastSent = Date.now();
+  try {
+    await api(`/api/spaces/${encodeURIComponent(docPresence.space)}/live_doc/presence`, {
+      method: 'POST',
+      body: JSON.stringify({ path: docPresence.path, cursor }),
+    });
+  } catch (_) {}
+}
+
+function noteLocalDocActivity() {
+  if (!docPresence.path || state.activeFile?.path !== docPresence.path) return;
+  docPresence.lastLocalAt = Date.now();
+  const wait = Math.max(0, DOC_PRESENCE_SEND_MS - (Date.now() - docPresence.lastSent));
+  clearTimeout(docPresence.sendTimer);
+  docPresence.sendTimer = setTimeout(() => { sendLocalDocPresence(); }, wait);
+}
+
+function bindDocPresenceUi() {
+  if (window._docPresenceBound) return;
+  window._docPresenceBound = true;
+  const maybe = (ev) => {
+    if (!docPresence.path || state.tab !== 'files' || state.activeFile?.path !== docPresence.path) return;
+    const t = ev.target;
+    if (!(t instanceof Element)) return;
+    if (t.closest('#liveMdEditor, #richEd, #liveMdPreview, #sheetEditorRoot, #slTitle, #slBody, .slide-thumb, .deck-layout')) {
+      noteLocalDocActivity();
+    }
+  };
+  document.addEventListener('click', maybe, true);
+  document.addEventListener('keyup', maybe, true);
+  document.addEventListener('focusin', maybe, true);
+  document.addEventListener('selectionchange', () => {
+    if (!docPresence.path || state.tab !== 'files') return;
+    const active = document.activeElement;
+    if (active && (active.id === 'liveMdEditor' || active.id === 'richEd' || active.id === 'slTitle' || active.id === 'slBody' || active.classList?.contains('sheet-cell-input') || active.closest?.('#richEd'))) {
+      noteLocalDocActivity();
+    }
+  });
+  window._docPresenceExpiryTimer = setInterval(() => {
+    if (remoteDocCursors.size) paintRemoteDocCursors();
+  }, 1000);
+}
+
+async function startDocPresence(path) {
+  bindDocPresenceUi();
+  if (!isTeamSpace(state.space) || !path) {
+    await stopDocPresence();
+    return;
+  }
+  const same = docPresence.space === state.space && docPresence.path === path;
+  if (!same) {
+    await stopDocPresence();
+    remoteDocCursors.clear();
+    docPresence.space = state.space;
+    docPresence.path = path;
+    try {
+      await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc/presence`, {
+        method: 'POST',
+        body: JSON.stringify({ path }),
+      });
+    } catch (_) {}
+    api(`/api/spaces/${encodeURIComponent(state.space)}/members`).then(rows => {
+      if (docPresence.space === state.space) state.spaceMembers = rows;
+      paintRemoteDocCursors();
+    }).catch(() => {});
+  }
+  paintRemoteDocCursors();
+}
+
+async function stopDocPresence() {
+  const space = docPresence.space, path = docPresence.path;
+  docPresence.space = null;
+  docPresence.path = null;
+  docPresence.lastLocalAt = 0;
+  clearTimeout(docPresence.sendTimer);
+  remoteDocCursors.clear();
+  const bar = document.getElementById('docPresenceBar');
+  if (bar) { bar.hidden = true; bar.replaceChildren(); }
+  if (space && path && isTeamSpace(space)) {
+    try {
+      await api(`/api/spaces/${encodeURIComponent(space)}/live_doc/presence?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
+    } catch (_) {}
+  }
+}
+
 async function saveLiveDocText(content) {
   if (!state.activeFile) return;
   try {
@@ -4566,7 +4899,10 @@ document.addEventListener('keydown', e => {
 });
 async function deleteFile(path) {
   await api(`/api/spaces/${encodeURIComponent(state.space)}/files?path=${encodeURIComponent(path)}`, { method: 'DELETE' });
-  if (state.activeFile?.path === path) state.activeFile = null;
+  if (state.activeFile?.path === path) {
+    stopDocPresence();
+    state.activeFile = null;
+  }
   render(); toast(`Deleted ${path}`);
 }
 
@@ -6083,6 +6419,7 @@ async function selectWorkspace(base, id) {
   state.selectedIssues.clear();
   loadIssuePrefs();
   state.activeFolder = '';
+  stopDocPresence();
   state.activeFile = null;
   state.docSavePending = null;
   state.docDirty = false;

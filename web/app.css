@@ -340,6 +340,51 @@ label.field-label { display: block; font-size: 12.5px; color: var(--muted); marg
 .cal-week-event-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* Focused Single-File View & Folder Browser */
+.doc-presence-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  width: 100%;
+}
+.doc-presence-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: #132033;
+  font-size: 11.5px;
+  transition: opacity 1.2s linear;
+}
+.doc-presence-chip.is-fading, .remote-caret.is-fading, .remote-cursor-badge.is-fading { opacity: 0.35; }
+.doc-editor-wrap { position: relative; min-width: 0; }
+.doc-editor-wrap textarea, .doc-editor-wrap .rich-editor { width: 100%; }
+.remote-caret {
+  position: absolute;
+  width: 2px;
+  height: 1.15em;
+  border-left: 2px solid var(--accent-hi);
+  pointer-events: none;
+  z-index: 3;
+  transition: opacity 1.2s linear;
+}
+.remote-caret-name, .remote-cursor-badge {
+  position: absolute;
+  left: 0;
+  top: -1.15em;
+  padding: 0 5px;
+  border-radius: 4px;
+  color: #fff;
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.sheet-table td.cell-remote-cursor { outline: 2px solid var(--accent-hi); outline-offset: -2px; }
+.remote-cursor-badge { top: 0; left: auto; right: 0; z-index: 2; }
+.slide-thumb.remote-slide { box-shadow: inset 0 0 0 2px var(--accent-hi); }
+
 .file-topbar {
   display: flex;
   align-items: center;
@@ -432,7 +477,7 @@ label.field-label { display: block; font-size: 12.5px; color: var(--muted); marg
   background: #141d29 !important;
   border-bottom: 2px solid var(--accent);
 }
-.sheet-table td { border: 1px solid var(--border); padding: 0; background: #090d12; }
+.sheet-table td { border: 1px solid var(--border); padding: 0; background: #090d12; position: relative; }
 .sheet-table td.cell-in-range { background: rgba(59, 130, 246, 0.16) !important; }
 .sheet-table td.cell-selected { outline: 2px solid var(--accent-hi); outline-offset: -2px; }
 .sheet-cell-input {

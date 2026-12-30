@@ -278,6 +278,10 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             post(api_save_live_doc),
         )
         .route(
+            "/api/spaces/{space_id}/live_doc/presence",
+            post(api_live_doc_presence).delete(api_leave_live_doc_presence),
+        )
+        .route(
             "/api/spaces/{space_id}/file_download",
             get(api_download_file),
         )
@@ -2222,6 +2226,90 @@ async fn api_save_live_doc(
     crate::engine::EDITOR_SAVE.scope((editor_origin(&headers), Some(body.content.clone())), save)
         .await
         .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn live_doc_presence_room(path: &str) -> String {
+    format!("doc-presence:{path}")
+}
+
+fn sanitize_live_doc_cursor(cursor: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = cursor.as_object()?;
+    let kind = obj.get("kind")?.as_str()?;
+    if !matches!(kind, "md" | "rdoc" | "sheet" | "deck") {
+        return None;
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("kind".into(), serde_json::Value::String(kind.to_string()));
+    for key in ["offset", "end", "row", "col", "slide"] {
+        if let Some(n) = obj.get(key).and_then(|v| v.as_u64()) {
+            if n <= 1_000_000 {
+                out.insert(key.into(), serde_json::Value::from(n));
+            }
+        }
+    }
+    if let Some(field) = obj.get("field").and_then(|v| v.as_str()) {
+        if matches!(field, "title" | "body" | "editor" | "preview") {
+            out.insert("field".into(), serde_json::Value::String(field.to_string()));
+        }
+    }
+    Some(serde_json::Value::Object(out))
+}
+
+#[derive(Deserialize)]
+struct LiveDocPresenceBody {
+    path: String,
+    #[serde(default)]
+    cursor: Option<serde_json::Value>,
+}
+
+async fn api_live_doc_presence(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<LiveDocPresenceBody>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let SpaceId::Team(tid) = space else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if body.path.is_empty() || body.path.len() > 1024 {
+        return Err((StatusCode::BAD_REQUEST, "invalid live doc path".into()));
+    }
+    let room = live_doc_presence_room(&body.path);
+    if let Some(rt) = st.get_realtime() {
+        rt.join_ephemeral_room(&st.engine, tid, &room)
+            .await
+            .map_err(internal_err)?;
+        if let Some(cursor) = body.cursor.as_ref().and_then(sanitize_live_doc_cursor) {
+            let payload = format!(
+                "::cursor::{}",
+                serde_json::to_string(&cursor).unwrap_or_else(|_| "{}".into())
+            );
+            rt.send_ephemeral_message(&st.engine, tid, &room, &payload)
+                .await
+                .map_err(internal_err)?;
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_leave_live_doc_presence(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let SpaceId::Team(tid) = space else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+    if q.path.is_empty() || q.path.len() > 1024 {
+        return Err((StatusCode::BAD_REQUEST, "invalid live doc path".into()));
+    }
+    if let Some(rt) = st.get_realtime() {
+        let _ = rt
+            .leave_ephemeral_room(&st.engine, tid, &live_doc_presence_room(&q.path))
+            .await;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

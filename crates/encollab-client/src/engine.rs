@@ -600,7 +600,7 @@ impl ClientEngine {
             false
         };
 
-        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed") {
+        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed" | "doc_presence") {
             // Invalidation hints must never launch the browser or evict queued alerts.
             let _ = self.ui_tx.send(event);
             return;
@@ -4676,7 +4676,7 @@ mod tests {
     #[test]
     fn native_alerts_ignore_sync_and_malformed_chat() {
         let mut event = UiPushEvent { kind: String::new(), space_id: "team".into(), payload: None };
-        for kind in ["chat_message", "event", "membership_changed", "ephemeral", "webrtc_signal"] {
+        for kind in ["chat_message", "event", "membership_changed", "ephemeral", "webrtc_signal", "doc_presence"] {
             event.kind = kind.into();
             assert!(event.native_route().is_none());
         }
