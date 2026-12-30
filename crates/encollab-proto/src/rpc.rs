@@ -416,6 +416,8 @@ pub struct DirectReceipt {
 /// History returns only the caller's sealed copy. Never cache attachments with pages.
 #[derive(Serialize, Deserialize)]
 pub struct DirectHistoryRecord {
+    /// Current head at read time, used only to invalidate a cached verified signer.
+    pub sender_head: Hash32,
     pub sender: UserId,
     pub device: DeviceId,
     pub recipient: UserId,

@@ -4837,7 +4837,7 @@ impl ClientEngine {
         let mut expected: HashSet<_> = peers.into_iter().collect();
         for (id,m) in rows {
             anyhow::ensure!(m.profile && m.recipient==self.user_id() && expected.remove(&m.sender), "unexpected profile");
-            if let Ok(author) = self.direct_user(m.sender,None,false).await {
+            if let Ok(author) = self.direct_user(m.sender,Some(m.sender_head),false).await {
                 if let Ok(body) = self.open_direct(&author,m.device,m.recipient,true,&m.sealed) {
                     result.push(body.ui_row(id,m.sender));
                 }
@@ -4875,7 +4875,7 @@ impl ClientEngine {
                 || (!q.profile && m.sender == me && m.recipient == q.peer), "wrong participants");
             let sealed = &m.sealed;
             if !authors.contains_key(&m.sender) {
-                authors.insert(m.sender, self.direct_user(m.sender, None, false).await?);
+                authors.insert(m.sender, self.direct_user(m.sender, miss.then_some(m.sender_head), false).await?);
             }
             // An unreadable or revoked-device entry must not block later messages.
             let verified = self.open_direct(&authors[&m.sender], m.device, m.recipient, m.profile, sealed);

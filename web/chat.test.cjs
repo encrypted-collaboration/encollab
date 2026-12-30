@@ -153,12 +153,14 @@ const assert = require('node:assert/strict');
     assert.deepEqual(requests, ['POST /api/direct','POST /api/direct']);
     requests.length = 0;
     const push = (kind, row, previous) => page.evaluate(({kind,row,previous}) => sock.onmessage({
-      data:JSON.stringify({kind, space_id:'u1me', payload:JSON.stringify({
+      data:JSON.stringify({kind, space_id:'u1me', payload:{
         row, previous, direct_peer:'u1bob', channel_id:'dm-u1bob', message_id:'dm-'+row.id,
         author_id:row.sender, snippet:'Reacted 👍', timestamp_ms:row.timestamp
-      })})
+      }})
     }), {kind,row,previous});
     await push('direct_changed',rows[2],2);
+    await page.evaluate(() => loadDirect('u1bob'));
+    assert.deepEqual(requests, [], 'a current conversation should reopen locally');
     assert.equal(await page.locator('#msg-dm-1 .react-pill.mine').count(),1);
     await page.fill('#chatIn','unfinished');
     const composer = await page.locator('#chatIn').elementHandle();

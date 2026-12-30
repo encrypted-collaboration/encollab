@@ -116,6 +116,12 @@ async fn direct_delivery_billing_and_retries() -> anyhow::Result<()> {
     }).await?;
     assert_eq!(profiles.len(),1);
     assert_eq!(profiles[0].2.text,"NewProfileSentinel");
+    let batch: Vec<(u64, encollab_proto::DirectHistoryRecord)> = bob.transport.post_cbor(
+        "/v1/direct/profiles", &vec![alice.user_id(), bob.user_id()]).await?;
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].0, profiles[0].0);
+    assert_eq!(batch[0].1.sender, alice.user_id());
+    assert_eq!(batch[0].1.recipient, bob.user_id());
     assert_eq!(bob.read_direct(query(alice.user_id(),None)).await?.len(),1);
     assert_no_plaintext_on_server(&server_dir,&["PrivateAttachmentSentinel","PrivateChatSentinel",
         "PrivateNameSentinel","OldProfileSentinel","NewProfileSentinel"]);
@@ -147,7 +153,7 @@ async fn direct_delivery_billing_and_retries() -> anyhow::Result<()> {
     let history = alice.read_direct(query(bob.user_id(),None)).await?;
     assert!(matches!(&history[1].2.action,Some(DirectAction::React {target,added:true,..}) if *target == id));
 
-    let (_, record, _) = store.direct_read(bob.user_id(), query(alice.user_id(),None))?.pop().unwrap();
+    let (_, record, _, _) = store.direct_read(bob.user_id(), query(alice.user_id(),None))?.pop().unwrap();
     let retry = encollab_proto::DirectSend {
         record, attachment:None,
         sender_head:bob.fetch_and_verify_user(&bob.user_id()).await?.head_hash,

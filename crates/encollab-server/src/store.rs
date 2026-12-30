@@ -1454,10 +1454,33 @@ impl ServerStore {
         Ok(peers)
     }
 
-    pub fn direct_read(&self, uid: UserId, q: encollab_proto::DirectQuery)
-        -> StoreResult<Vec<(u64, encollab_proto::DirectRecord, Option<encollab_crypto::EncryptedEnvelope>)>> {
+    pub fn direct_profiles(&self, uid: UserId, peers: &[UserId])
+        -> StoreResult<Vec<(u64, encollab_proto::DirectHistoryRecord)>> {
+        if peers.is_empty() { return Ok(Vec::new()); }
+        let marks = vec!["?"; peers.len()].join(",");
+        let sql = format!("SELECT d.id,d.record,u.sigchain_head_hash FROM direct d
+            JOIN users u ON u.user_id=d.sender
+            WHERE d.recipient=? AND d.profile=1 AND d.sender IN ({marks}) AND u.deleted=0");
+        let ids = std::iter::once(uid.encode()).chain(peers.iter().map(|p| p.encode()));
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id,record,CASE WHEN ?5 IS NOT NULL THEN attachment END
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+        let mut profiles = Vec::new();
+        while let Some(row) = rows.next()? {
+            let m: encollab_proto::DirectRecord = from_cbor(&row.get::<_,Vec<u8>>(1)?)?;
+            profiles.push((row.get(0)?, encollab_proto::DirectHistoryRecord {
+                sender: m.sender, device: m.device, recipient: m.recipient, sealed: m.incoming,
+                profile: m.profile, sender_head: Hash32::from_hex(&row.get::<_,String>(2)?)?,
+            }));
+        }
+        Ok(profiles)
+    }
+
+    pub fn direct_read(&self, uid: UserId, q: encollab_proto::DirectQuery)
+        -> StoreResult<Vec<(u64, encollab_proto::DirectRecord, Option<encollab_crypto::EncryptedEnvelope>, Hash32)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id,record,CASE WHEN ?5 IS NOT NULL THEN attachment END,
+            (SELECT sigchain_head_hash FROM users WHERE user_id=direct.sender)
             FROM direct WHERE profile=?3 AND id>?4 AND (?5 IS NULL OR id=?5)
               AND ((sender=?2 AND recipient=?1) OR (?3=0 AND sender=?1 AND recipient=?2))
             ORDER BY id LIMIT 32")?;
@@ -1466,7 +1489,8 @@ impl ServerStore {
         while let Some(row) = rows.next()? {
             let file: Option<Vec<u8>> = row.get(2)?;
             messages.push((row.get(0)?, from_cbor(&row.get::<_,Vec<u8>>(1)?)?,
-                file.filter(|b| !b.is_empty()).map(|b| from_cbor(&b)).transpose()?));
+                file.filter(|b| !b.is_empty()).map(|b| from_cbor(&b)).transpose()?,
+                Hash32::from_hex(&row.get::<_,String>(3)?)?));
         }
         Ok(messages)
     }
