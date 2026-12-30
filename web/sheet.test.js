@@ -477,3 +477,15 @@ describe('workbook', () => {
     assert.equal(c.fromOpenFormula(c.toOpenFormula(f)),f);
   });
 });
+
+it('evaluates shared dependencies once per pass and invalidates after edits', () => {
+  const ctx = createHarness([['1'],...Array.from({length:15},(_,i)=>['=A'+(i+1)+'+A'+(i+1)])]);
+  let calls=0;
+  const original = ctx.computeCell;
+  ctx.computeCell = (...args)=>{ calls++; return original(...args); };
+  const value = ()=>ctx.evalCellRaw(15,0,ctx.state.sheetData,new Set());
+  assert.equal(value(),32768);
+  assert.equal(calls,16);
+  ctx.state.sheetData[0][0]='3';
+  assert.equal(value(),98304);
+});

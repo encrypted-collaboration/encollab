@@ -4067,6 +4067,16 @@ async function toggleMdViewMode(nextMode) {
   render();
 }
 
+let sheetLoader;
+function loadSheetEditor() {
+  return sheetLoader ??= new Promise((resolve,reject)=>{
+    const script = document.createElement('script');
+    script.src = 'assets/sheet.js';
+    script.onload = resolve;
+    script.onerror = ()=>{ sheetLoader = null; reject(Error('Could not load spreadsheet editor')); };
+    document.head.append(script);
+  });
+}
 async function renderFiles(el, snapshot, pushedDoc) {
   const files = currentView.files = snapshot ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/files`);
 
@@ -4151,6 +4161,8 @@ async function renderFiles(el, snapshot, pushedDoc) {
           <div id="richEd" class="rich-editor" contenteditable="true" data-ui-input="[&quot;markDocDirty&quot;]">${sanitizeRichHtml(docData.content)}</div>
         </div>`;
     } else if (kind === 'sheet') {
+      await loadSheetEditor();
+      if (state.activeFile !== f || state.tab !== 'files') return;
       const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
       state.docSavePending = { space: state.space, path: f.path, kind: 'sheet' };
       bodyHtml = renderSheetEditorHtml(f.path, docData.content, !!pushedDoc);

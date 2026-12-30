@@ -413,6 +413,16 @@ pub struct DirectReceipt {
     pub previous: u64,
 }
 
+/// History returns only the caller's sealed copy. Never cache attachments with pages.
+#[derive(Serialize, Deserialize)]
+pub struct DirectHistoryRecord {
+    pub sender: UserId,
+    pub device: DeviceId,
+    pub recipient: UserId,
+    pub profile: bool,
+    pub sealed: SealedBox,
+}
+
 /// One participant's sealed copy. Attachment ciphertext stays on the server.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DirectDelivery {
