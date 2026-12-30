@@ -19,23 +19,27 @@
   </div>
   <details id="accountMenu">
     <summary class="row"><span id="myAvatar" class="msg-avatar">●</span><span id="accountName">Accounts</span><span aria-hidden="true">▾</span></summary>
-    <div id="accountList"></div>
+    <div id="meBox" class="me-card mono muted">Loading identity...</div>
     <div class="row-wrap">
       <button class="sm" id="editProfile">Edit profile</button>
       <button class="sm" id="addAccount">+ Add account</button>
       <button class="sm" id="manageAccounts">Manage</button>
     </div>
   </details>
-  <button id="allAccounts" class="hidden">All accounts <span id="otherUnread"></span></button>
-  <div id="meBox" class="me-card mono muted">Loading identity...</div>
-  <div class="row">
-    <select id="spaceSelect" aria-label="Active workspace"></select>
-    <button id="syncBtn" title="Sync &amp; verify SigChain + Merkle">↻</button>
+  <nav id="globalViews" aria-label="All accounts">
+    <div class="nav-section">All accounts</div>
+    <button class="nav-btn" data-tab="calendar">Calendar</button>
+    <button class="nav-btn" data-tab="activity">Activity <span id="otherUnread"></span></button>
+    <button class="nav-btn" data-tab="search">Search</button>
+  </nav>
+  <div class="nav-section">Workspaces
+    <button id="syncBtn" class="sm" title="Sync and verify current workspace" aria-label="Sync current workspace">↻</button>
   </div>
-  <nav>
+  <div id="accountList"></div>
+  <nav aria-label="Active workspace">
+    <div id="workLabel" class="nav-section"></div>
     <button class="nav-btn" data-tab="chat">Chat, Ephemeral &amp; Calls <span id="chatNavBadge" class="notif-count hidden-inline">0</span></button>
     <button class="nav-btn" data-tab="issues">Task Tracker</button>
-    <button class="nav-btn" data-tab="calendar">Calendar</button>
     <button class="nav-btn" data-tab="files">Files &amp; Docs</button>
     <button class="nav-btn" data-tab="git">Git Hosting</button>
     <button class="nav-btn" data-tab="contacts">Contacts &amp; Teams <span id="contactsNavBadge" class="notif-count hidden-inline">0</span></button>

@@ -39,24 +39,29 @@ const assert = require('node:assert/strict');
       mode = false;
     const requests = [];
     const second = '/a/'+'b'.repeat(32);
-    const scoped = [];
+    const scoped = [], writes = [];
+    let calendarQueries = 0;
     let multiple = false;
     await page.route('**/*', async r => {
       const req = r.request(),
         u = new URL(req.url()),
         other = u.pathname.startsWith(second+'/'),
         p = other ? u.pathname.slice(second.length) : u.pathname;
-      if (multiple && p.startsWith('/api/')) scoped.push(u.pathname);
+      if (multiple && p.startsWith('/api/')) {
+        scoped.push(u.pathname);
+        if (req.method()!=='GET') writes.push(req.method()+' '+u.pathname);
+      }
       if (multiple && p === '/_accounts') {
         if (req.method()==='POST') return r.fulfill({json:{base:second}});
         return r.fulfill({json:['',second].map(base=>({
           base, unlocked:true, user:base?'u1work':'u1me', name:base?'Work':'Home',
           server:base?'https://work.example':'https://home.example',
-          teams:[{team_id:'t1team',name:base?'Work team':'Home team'}],recent:[]
+          teams:[{team_id:'t1team',role:'write',name:base?'Work team':'Home team'}],recent:[]
         }))});
       }
       if (multiple && p === '/_accounts/query') {
         const query = req.postDataJSON();
+        if (query.view==='agenda') calendarQueries++;
         const results = label => query.view==='agenda'
           ? [{space_id:'t1team',event_id:'e1',title:label+' event',start_ms:Date.now()+60000,end_ms:Date.now()+120000}]
           : [{title:label+' result',kind:'chat',key:'general',space:'t1team'}];
@@ -326,26 +331,56 @@ const assert = require('node:assert/strict');
     console.log('Sheet file menu and rename passed');
     multiple = true;
     await page.goto('http://localhost:8050/');
-    await page.waitForSelector('#allAccounts:visible');
+    await page.waitForSelector('.workspace-group:has-text("Work team")');
+    assert.equal(await page.locator('.workspace-link:visible').count(),4);
     await page.evaluate(base=>accountSocket.onmessage({data:JSON.stringify({
       base,id:'alert1',kind:'chat_message',time:Date.now(),space:'t1team',route:'/#/t1team/chat/general'
     })}),second);
     await page.waitForSelector('#otherUnread:has-text("(1)")');
-    await page.click('#allAccounts');
+    await page.click('[data-tab=activity]');
     await page.waitForSelector('#accountPanel:has-text("Work team")');
-    await page.click('#accountViews button:has-text("Agenda")');
-    await page.waitForSelector('#accountPanel:has-text("Work event")');
-    await page.waitForSelector('#accountPanel:has-text("Home event")');
-    await page.click('#accountViews button:has-text("Search")');
+    await page.click('[data-tab=calendar]');
+    const workChip = page.locator('.cal-chip:has-text("Work event")').first();
+    await workChip.waitFor();
+    await page.waitForSelector('.cal-chip:has-text("Home event")');
+    const workToggle = page.locator('.calendar-group label:has-text("Work team") input');
+    await workToggle.uncheck();
+    assert.equal(await page.locator('.cal-chip:has-text("Work event")').count(),0);
+    await page.waitForSelector('.cal-chip:has-text("Home event")');
+    await workToggle.check();
+    await page.click('.cal-toolbar button:has-text("Week")');
+    await page.waitForSelector('.cal-week-event:has-text("Work event")');
+    await page.click('.cal-toolbar button:has-text("Agenda")');
+    await page.waitForSelector('.agenda-event:has-text("Home event")');
+    await page.waitForSelector('.agenda-event:has-text("Work event")');
+    await page.click('.cal-toolbar button:has-text("Month")');
+    await page.evaluate(base=>accountSocket.onmessage({data:JSON.stringify({
+      base,space:'t1team',calendar:{type:'calendar',id:'e1',row:{event_id:'e1',space_id:'t1team',
+        title:'Updated work',start_ms:Date.now(),end_ms:Date.now()+3600000}}
+    })}),second);
+    await page.waitForSelector('.cal-chip:has-text("Updated work")');
+    await page.waitForSelector('.cal-chip:has-text("Home event")');
+    assert.equal(calendarQueries,1);
+    await page.locator('.cal-chip:has-text("Updated work")').first().click();
+    assert.equal(await page.inputValue('#ceSpace'),second+'|t1team');
+    await page.click('#modalBody button:has-text("Save Event")');
+    await workChip.waitFor();
+    assert(writes.includes('POST '+second+'/api/spaces/t1team/calendar'));
+    await workChip.click();
+    await page.click('#deleteEvent');
+    await page.click('#modalBody button:has-text("Delete Event")');
+    await page.waitForFunction(()=>document.getElementById('modalBackdrop').classList.contains('hidden'));
+    assert(writes.includes('DELETE '+second+'/api/spaces/t1team/calendar/e1'));
+    assert(!writes.some(w=>w.includes(' /api/spaces/t1team/calendar')));
+    await page.click('[data-tab=search]');
     await page.fill('#accountPanel input','result');
     await page.press('#accountPanel input','Enter');
     await page.waitForSelector('#accountPanel:has-text("Home result")');
     await page.waitForSelector('#accountPanel:has-text("Work result")');
-    await page.click('#closeAccounts');
     scoped.length = 0;
-    await page.selectOption('#spaceSelect',second+':t1team');
+    await page.click('.workspace-link:has-text("Work team")');
     await page.waitForURL('**'+second+'/#/t1team/chat/general');
-    await page.waitForSelector('#accountName:has-text("work.example")');
+    await page.waitForSelector('#accountIndicator:has-text("work.example")');
     await page.waitForSelector('#chatIn');
     assert(scoped.includes(second+'/api/me'));
     assert(scoped.every(p=>p.startsWith(second+'/api/')),JSON.stringify(scoped));
