@@ -1,108 +1,55 @@
 # encollab Quickstart Guide
 
-**encollab** is a zero-knowledge, post-quantum hybrid (`X25519+ML-KEM-768`, `Ed25519+ML-DSA-65`) end-to-end encrypted collaboration suite built as **two standalone binaries**:
-- **`encollab-server`** — Untrusted zero-knowledge storage, OPRF invite verifier, mTLS relay, and Merkle transparency log.
-- **`encollab-client`** — Local E2EE daemon, SQLite projection + CRDT (`yrs`) engine, Web UI, and local Git Smart HTTP bridge.
+**encollab** is a zero-knowledge, post-quantum hybrid end-to-end encrypted collaboration suite. One or more untrusted servers host the data and facilitate synchronization for teams and users, who run the client software. To get started, you must:
+## 1. Install a server
 
----
-
-## 1. Build
-
+For a linux server, run:
 ```bash
-cargo build --bins
+curl -fsSL https://encollab.cc/s | sh
+```
+or via docker (substitute your own preferred data folder, like `/var/lib/encollab` in place of `encollab_server` below and in the following command if setting data store location is desired)
+```bash
+docker run -p 8443:8443 -v encollab_server:/data encollab/server
+```
+Remember the hostname or IP address of this server and its port.
+
+## 2. Generate owner invite on server
+```bash
+encollab-server admin --data-dir /var/lib/encollab invite-create --role owner
+```
+or
+```bash
+docker run -v encollab_server:/data encollab/server admin invite-create --role owner
 ```
 
-Binaries are output to `target/debug/encollab-server` and `target/debug/encollab-client` (use `--release` for production builds).
+## 3. Install client and run it on your endpoint
 
----
-
-## 2. Start the Server & Create Invites
-
+Linux, mac:
 ```bash
-# 1. Start the server (generates Cluster CA & OPRF server key on first run)
-./target/debug/encollab-server serve \
-  --data-dir ./data/server \
-  --bind 0.0.0.0:8443 \
-  --dns-names localhost,127.0.0.1
-
-# 2. Export the Cluster CA certificate for clients to pin
-./target/debug/encollab-server admin --data-dir ./data/server ca-cert > ./ca.pem
-
-# 3. Generate an Owner invite code (printed ONCE; plaintext is never stored on server)
-./target/debug/encollab-server admin --data-dir ./data/server invite-create --role owner --uses 1
-
-# 4. Generate Ordinary user invites (add --expires-hours 24 if desired)
-./target/debug/encollab-server admin --data-dir ./data/server invite-create --role ordinary --uses 5
+curl -fsSL https://encollab.cc/c | sh
 ```
-
-Other server admin commands:
-- `invite-list` — list active/used/disabled invite IDs (never contains plaintext codes)
-- `invite-disable [--id <uuid>]` — disable one or all active invites
-
----
-
-## 3. Start the Client & Register
-
-```bash
-./target/debug/encollab-client serve \
-  --server-url https://127.0.0.1:8443 \
-  --ca-cert-file ./ca.pem
+Windows:
+```powershell
+irm https://encollab.cc/c.ps1 | iex
 ```
-
-The client stores data in `~/.encollab_client` and opens the local UI in your browser. Pass `--no-open` to skip that, or `--data-dir` to use another folder.
-
-The unlocked local HTTP API used by that UI is documented in [`docs/local-api.md`](docs/local-api.md).
-
-*(During frontend development, pass `--web-dir ./web` to hot-reload HTML/CSS/JS changes on refresh without recompiling Rust.)*
+Android:
+Download APK from [https://github.com/encrypted-collaboration/encollab/releases](https://github.com/encrypted-collaboration/encollab/releases)
 
 1. Register in the browser window that opens.
-2. On **New Account (Invite)**, enter your Server URL, OPRF Invite Code, Display Name (stored E2EE — never sent to server), and a local keystore passphrase.
+2. On **New Account (Invite)**, enter your Server URL, OPRF Invite Code, Display Name (stored E2EE — never sent to server), and a local keystore passphrase if desired.
 3. **Save your 24-word Backup Paper Key** (Copy, Download, or Print) and confirm before opening the workspace.
 
----
+The owner will be able to generate new invites for other users from the client interface.
 
-## 4. Docker Deployment (Unprivileged)
-
-```bash
-# Build images
-docker build -f docker/Dockerfile.server -t encollab-server:latest .
-docker build -f docker/Dockerfile.client -t encollab-client:latest .
-
-# Run server
-docker run -d --name encollab-server -p 8443:8443 -v encollab_server:/var/lib/encollab \
-  encollab-server:latest serve --data-dir /var/lib/encollab --bind 0.0.0.0:8443 --dns-names <YOUR_SERVER_HOST>,localhost
-
-# Export CA + create Owner invite
-docker exec encollab-server encollab-server admin --data-dir /var/lib/encollab ca-cert > ca.pem
-docker exec encollab-server encollab-server admin --data-dir /var/lib/encollab invite-create --role owner --uses 1
-
-# Run client locally (no CAP_SYS_ADMIN / FUSE needed)
-docker run -d --name encollab-client -p 127.0.0.1:8080:8080 \
-  -v encollab_client:/data -v $(pwd)/ca.pem:/etc/encollab/ca.pem:ro \
-  -e ENCOLLAB_SERVER_URL=https://<YOUR_SERVER_HOST>:8443 \
-  -e ENCOLLAB_CA_CERT_FILE=/etc/encollab/ca.pem \
-  encollab-client:latest serve --data-dir /data --bind 0.0.0.0:8080 --no-open
-```
-
-If accessing a remote client VM over SSH, forward port `8080` and open `http://localhost:8080`:
-```bash
-ssh -L 8080:127.0.0.1:8080 user@client-vm
-```
-
----
-
-## 5. Multi-Device Pairing & Account Recovery
+## 4. (Optional) Multi-Device Pairing & Account Recovery
 
 - **Pair a second device (when you have an active device):**
-  1. On the new device's setup page, choose **Pair Device**, enter your `u1...` UserID, and click **Generate Pairing Request**.
-  2. On your existing device under **Devices & Security**, paste the Pairing Request, verify the **8-character SAS code** matches, and click **Verify & Generate Sealed Approval**.
-  3. Paste the sealed Approval Bundle back on the new device and set a local passphrase.
+  - On the new device install the client.
+  - On your existing device under **Devices & Security**, generate a pairing QR code or follow instructions for a manual Pairing Request.
 - **Recover with 24-Word Paper Key (if all devices are lost):**
   - On a fresh client's setup page, select **24-Word Recovery**, enter your `u1...` UserID and 24 words to re-provision a device and unwrap your encryption keys.
 
----
-
-## 6. Daily Collaboration Workflows
+## 5. Daily Collaboration Workflows
 
 - **Universal Links & `#` Autocomplete:** Type **`#`** in any text field (Chat, Calendar, Issues, Pull Requests, Docs) to select and link an Issue (`#ENG-1`) or Pull Request (`#PR-1`). Every page updates the URL `#/...` hash so you can bookmark views and use browser Back/Forward.
 - **Teams & Contacts:** Share your `u1...` UserID from **Contacts & Teams**. Send sealed contact requests; pending requests can be accepted, ignored, or deleted. Create teams (`super`/`owner` roles), manage member roles (`view_only` / `write` / `admin`), and rotate team keys (`PTK`) automatically on member removal.
@@ -120,3 +67,11 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
      git config user.email "<short-id>@encollab.invalid"
      ```
   3. Use `git clone`, `git push`, branch switching, **Pull Requests**, **Approvals**, and bare **Merge Pull Request** right in the Web UI.
+
+## 6. Uninstalling
+
+On Windows, use add/remove programs to uninstall the client.
+
+On docker deployments, simply delete the container.
+
+On Linux, delete the systemd service, data folder, and binary.

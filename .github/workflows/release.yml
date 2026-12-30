@@ -4,12 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Version label for archive filenames (e.g. v0.1.0)"
-        required: false
-        default: "dev"
 
 permissions:
   contents: write
