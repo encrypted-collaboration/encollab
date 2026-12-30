@@ -3923,50 +3923,50 @@ impl ClientEngine {
                 let version = version.clone();
                 let key = key.clone();
                 async move {
-                let cache_key = (space_id, ch.blob_hash);
-                // The disk cache verifies the ciphertext hash before returning a hit.
-                let cached = engine.cached_file_chunk(cache_key).await;
-                let (ct, cache_miss) = match cached {
-                    Some(ct) => (ct, false),
-                    None => {
-                        let ct = engine
-                            .transport
-                            .get_bytes_limited(
-                                &format!(
-                                    "/v1/blob/{}/{}",
-                                    space_id.as_str_id(),
-                                    ch.blob_hash.to_hex()
-                                ),
-                                FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
-                            )
-                            .await?;
-                        // The signed manifest is authoritative; reject tampered bytes
-                        // before they enter the shared cache.
-                        let actual = Hash32(*blake3::hash(&ct).as_bytes());
-                        if actual != ch.blob_hash {
-                            anyhow::bail!("blob integrity mismatch for chunk {idx}");
+                    let cache_key = (space_id, ch.blob_hash);
+                    // The disk cache verifies the ciphertext hash before returning a hit.
+                    let cached = engine.cached_file_chunk(cache_key).await;
+                    let (ct, cache_miss) = match cached {
+                        Some(ct) => (ct, false),
+                        None => {
+                            let ct = engine
+                                .transport
+                                .get_bytes_limited(
+                                    &format!(
+                                        "/v1/blob/{}/{}",
+                                        space_id.as_str_id(),
+                                        ch.blob_hash.to_hex()
+                                    ),
+                                    FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
+                                )
+                                .await?;
+                            // The signed manifest is authoritative; reject tampered bytes
+                            // before they enter the shared cache.
+                            let actual = Hash32(*blake3::hash(&ct).as_bytes());
+                            if actual != ch.blob_hash {
+                                anyhow::bail!("blob integrity mismatch for chunk {idx}");
+                            }
+                            (ct, true)
                         }
-                        (ct, true)
+                    };
+                    if ct.len() as u64 != ch.ciphertext_len {
+                        anyhow::bail!("ciphertext length mismatch for chunk {idx}");
                     }
-                };
-                if ct.len() as u64 != ch.ciphertext_len {
-                    anyhow::bail!("ciphertext length mismatch for chunk {idx}");
-                }
-                let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version, idx);
-                let env = EncryptedEnvelope {
-                    suite_version: encollab_crypto::SUITE_VERSION_V1,
-                    nonce: ch.nonce,
-                    ciphertext: ct,
-                };
-                let pt = aead_decrypt(&key, chunk_aad.as_bytes(), &env)?;
-                if pt.len() as u64 != ch.plaintext_len {
-                    anyhow::bail!("plaintext length mismatch for chunk {idx}");
-                }
-                if cache_miss {
-                    engine.cache_file_chunk(generation, cache_key, env.ciphertext.into())
-                        .await;
-                }
-                Ok::<_, anyhow::Error>(bytes::Bytes::from(pt))
+                    let chunk_aad = format!("chunk:{}:{}:{}", space_id.as_str_id(), version, idx);
+                    let env = EncryptedEnvelope {
+                        suite_version: encollab_crypto::SUITE_VERSION_V1,
+                        nonce: ch.nonce,
+                        ciphertext: ct,
+                    };
+                    let pt = aead_decrypt(&key, chunk_aad.as_bytes(), &env)?;
+                    if pt.len() as u64 != ch.plaintext_len {
+                        anyhow::bail!("plaintext length mismatch for chunk {idx}");
+                    }
+                    if cache_miss {
+                        engine.cache_file_chunk(generation, cache_key, env.ciphertext.into())
+                            .await;
+                    }
+                    Ok::<_, anyhow::Error>(bytes::Bytes::from(pt))
                 }
             }).buffered(FILE_CHUNKS_IN_FLIGHT).boxed();
         Ok((rec.mime_type, total_size, results))
@@ -4746,7 +4746,7 @@ impl ClientEngine {
 
     pub async fn send_direct_action(&self, peer: UserId, profile: bool, text: String, name: String,
         file: Option<Vec<u8>>, action: Option<DirectAction>) -> anyhow::Result<u64> {
-        Ok(self.send_direct_receipt(peer, profile, text, name, file, action).await?.0.id)
+        Ok(self.send_direct_receipt(peer, profile, text, name, file.map(bytes::Bytes::from), action).await?.0.id)
     }
 
     async fn direct_user(&self, uid: UserId, expected: Option<Hash32>, force: bool)
@@ -4769,7 +4769,7 @@ impl ClientEngine {
     }
 
     pub(crate) async fn send_direct_receipt(&self, peer: UserId, profile: bool, text: String,
-        name: String, file: Option<Vec<u8>>, action: Option<DirectAction>)
+        name: String, file: Option<bytes::Bytes>, action: Option<DirectAction>)
         -> anyhow::Result<(encollab_proto::DirectReceipt, DirectBody)> {
         if let Some(DirectAction::React { emoji, .. }) = &action {
             anyhow::ensure!(!emoji.is_empty() && emoji.len() <= 128, "invalid reaction");
@@ -4778,7 +4778,7 @@ impl ClientEngine {
         let me = self.user_id();
         let device = self.device_id();
         let key = file.as_ref().map(|_| SymKey::random());
-        let attachment = match (key.as_ref(), file) {
+        let mut attachment = match (key.as_ref(), file) {
             (Some(k), Some(data)) => Some(aead_encrypt(k, DIRECT_DOMAIN.as_bytes(), &data)?),
             _ => None,
         };
@@ -4795,12 +4795,15 @@ impl ClientEngine {
                 incoming: seal_box(other.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing recipient key"))?, &aad, &raw)?,
             };
             let req = encollab_proto::DirectSend {
-                record, attachment: attachment.clone(),
+                record, attachment: attachment.take(),
                 sender_head: mine.head_hash, recipient_head: other.head_hash,
             };
             match self.transport.post_cbor("/v1/direct/send", &req).await {
                 Ok(receipt) => return Ok((receipt, body)),
-                Err(crate::transport::TransportError::ServerStatus(409, _)) if !retry => continue,
+                Err(crate::transport::TransportError::ServerStatus(409, _)) if !retry => {
+                    attachment = req.attachment;
+                    continue;
+                }
                 Err(e) => return Err(e.into()),
             }
         }

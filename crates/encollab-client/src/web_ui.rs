@@ -2988,11 +2988,11 @@ struct DirectPost {
 async fn send_direct(State(st): State<WebUiState>, headers: HeaderMap, body: bytes::Bytes)
     -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // File requests have a big-endian metadata length, JSON metadata, then raw bytes.
-    let (p, data): (DirectPost, Option<Vec<u8>>) = if header_str(&headers, "content-type") == Some("application/octet-stream") {
+    let (p, data): (DirectPost, Option<bytes::Bytes>) = if header_str(&headers, "content-type") == Some("application/octet-stream") {
         let bad = || (StatusCode::BAD_REQUEST, "invalid direct attachment".to_string());
         let n = u32::from_be_bytes(body.get(..4).ok_or_else(bad)?.try_into().unwrap()) as usize;
         if n > 128*1024 || body.len() < 4+n || body.len()-4-n > 8*1024*1024 { return Err(bad()); }
-        (serde_json::from_slice(&body[4..4+n]).map_err(|_| bad())?, Some(body[4+n..].to_vec()))
+        (serde_json::from_slice(&body[4..4+n]).map_err(|_| bad())?, Some(body.slice(4+n..)))
     } else {
         use base64::Engine as _;
         if !header_str(&headers,"content-type").is_some_and(|v| v.split(';').next()==Some("application/json")) {
@@ -3000,7 +3000,7 @@ async fn send_direct(State(st): State<WebUiState>, headers: HeaderMap, body: byt
         }
         let mut p: DirectPost = serde_json::from_slice(&body).map_err(|e| (StatusCode::BAD_REQUEST,e.to_string()))?;
         let data = p.file.take().map(|s| base64::engine::general_purpose::STANDARD.decode(s)).transpose().map_err(internal_err)?;
-        (p,data)
+        (p,data.map(bytes::Bytes::from))
     };
     let peer = UserId::decode(&p.peer).map_err(internal_err)?;
     if peer != st.engine.user_id() && !st.engine.db.list_contacts().map_err(internal_err)?.iter()
