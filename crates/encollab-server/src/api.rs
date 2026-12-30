@@ -890,26 +890,17 @@ async fn direct_profiles(State(state): State<AppState>, Extension(peer): Extensi
     let (uid, _, _) = require_auth(&state, &peer)?;
     let peers: Vec<UserId> = decode_cbor(&body)?;
     if peers.len()>64 { return Err(ApiError(StoreError::BadRequest("too many profiles".into()))); }
-    let mut rows = Vec::new();
-    for peer in peers {
-        let q = encollab_proto::DirectQuery { peer, profile:true, after:0, attachment:None };
-        if let Some((id, m, _)) = state.store.direct_read(uid,q)?.pop() {
-            rows.push((id,encollab_proto::DirectHistoryRecord {
-                sender:m.sender, device:m.device, recipient:m.recipient, sealed:m.incoming, profile:true,
-            }));
-        }
-    }
-    cbor_resp(&rows)
+    cbor_resp(&state.store.direct_profiles(uid, &peers)?)
 }
 
 async fn direct_read(State(state): State<AppState>, Extension(peer): Extension<PeerCertIdentity>, body: Bytes)
     -> Result<Response, ApiError> {
     let (uid, _, _) = require_auth(&state, &peer)?;
     let rows = state.store.direct_read(uid, decode_cbor(&body)?)?;
-    let page: Vec<_> = rows.into_iter().map(|(id,m,file)| {
+    let page: Vec<_> = rows.into_iter().map(|(id,m,file,sender_head)| {
         let sealed = if m.recipient == uid { m.incoming } else { m.outgoing };
         (id, encollab_proto::DirectHistoryRecord {
-            sender:m.sender, recipient:m.recipient, device:m.device, profile:m.profile, sealed,
+            sender:m.sender, recipient:m.recipient, device:m.device, profile:m.profile, sealed, sender_head,
         }, file)
     }).collect();
     cbor_resp(&page)

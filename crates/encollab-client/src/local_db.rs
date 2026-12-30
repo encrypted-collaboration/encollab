@@ -1603,18 +1603,7 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
-        let mut grouped = std::collections::HashMap::<String, std::collections::BTreeMap<String, Vec<String>>>::new();
-        for batch in raw_rows.chunks(400) {
-            let placeholders = vec!["?"; batch.len()].join(",");
-            let sql = format!("SELECT message_id, emoji, user_id FROM chat_reactions
-                WHERE space_id=? AND message_id IN ({placeholders}) ORDER BY user_id");
-            let mut stmt = conn.prepare(&sql)?;
-            let ids = std::iter::once(&space_key).chain(batch.iter().map(|r| &r.0));
-            let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
-            while let Some(r) = rows.next()? {
-                grouped.entry(r.get(0)?).or_default().entry(r.get(1)?).or_default().push(r.get(2)?);
-            }
-        }
+        let mut grouped = load_chat_reactions(&conn, &space_key, raw_rows.iter().map(|r| r.0.as_str()))?;
         let mut out = Vec::with_capacity(raw_rows.len());
         for (
             message_id,
@@ -1691,6 +1680,7 @@ impl LocalDb {
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
+        let mut grouped = load_chat_reactions(&conn, &space_key, raw_rows.iter().map(|r| r.1.as_str()))?;
         let mut out = Vec::with_capacity(raw_rows.len());
         for (
             channel_id,
@@ -1706,7 +1696,7 @@ impl LocalDb {
         ) in raw_rows
         {
             let calendar_invite = inv_json.and_then(|s| serde_json::from_str(&s).ok());
-            let reactions = load_chat_reactions(&conn, &space_key, &message_id)?;
+            let reactions = grouped.remove(&message_id).unwrap_or_default().into_iter().collect();
             out.push(ChatMessageView {
                 space_id: space_key.clone(),
                 channel_id,
@@ -3713,25 +3703,27 @@ fn merge_contacts(conn: &Connection, owner: UserId, contacts: &[(UserId, String)
     Ok(())
 }
 
-fn load_chat_reactions(
+type ReactionGroups = std::collections::HashMap<String, std::collections::BTreeMap<String, Vec<String>>>;
+
+fn load_chat_reactions<'a>(
     conn: &Connection,
     space_key: &str,
-    message_id: &str,
-) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
-    let mut stmt = conn.prepare(
-        "SELECT emoji, user_id FROM chat_reactions WHERE space_id = ?1 AND message_id = ?2 ORDER BY emoji ASC, user_id ASC",
-    )?;
-    let rows: Vec<(String, String)> = stmt
-        .query_map(params![space_key, message_id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut map: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for (emoji, uid) in rows {
-        map.entry(emoji).or_default().push(uid);
+    messages: impl Iterator<Item = &'a str>,
+) -> rusqlite::Result<ReactionGroups> {
+    let message_ids: Vec<_> = messages.collect();
+    let mut grouped = ReactionGroups::new();
+    for batch in message_ids.chunks(400) {
+        let placeholders = vec!["?"; batch.len()].join(",");
+        let sql = format!("SELECT message_id, emoji, user_id FROM chat_reactions
+            WHERE space_id=? AND message_id IN ({placeholders}) ORDER BY user_id");
+        let mut stmt = conn.prepare(&sql)?;
+        let ids = std::iter::once(space_key).chain(batch.iter().copied());
+        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+        while let Some(r) = rows.next()? {
+            grouped.entry(r.get(0)?).or_default().entry(r.get(1)?).or_default().push(r.get(2)?);
+        }
     }
-    Ok(map.into_iter().collect())
+    Ok(grouped)
 }
 
 fn pr_state_to_str(s: PrState) -> &'static str {
