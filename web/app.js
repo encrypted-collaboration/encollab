@@ -213,11 +213,11 @@ function uiPresenterDelta(delta) {
 }
 function uiCalToday() {
   state.calDate = new Date();
-  render();
+  redrawCalendar();
 }
 function uiCalView(view) {
   state.calView = view;
-  render();
+  redrawCalendar();
 }
 function uiToggleBlobRaw() {
   state.gitBlobRaw = !state.gitBlobRaw;
@@ -335,8 +335,8 @@ let state = {
   ws: null,
 };
 
-async function api(path, opts = {}) {
-  const res = await fetch(accountBase+path, {
+async function api(path, opts = {}, base = accountBase) {
+  const res = await fetch(base+path, {
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
     ...opts,
@@ -734,7 +734,8 @@ function computeCurrentHash() {
     }
     return state.issueView === 'search' ? `#/${sp}/issues/search` : `#/${sp}/issues`;
   }
-  if (state.tab === 'calendar') return `#/${sp}/calendar/${state.calView}`;
+  if (state.tab === 'calendar') return `#/all/calendar/${state.calView}`;
+  if (['activity','search','manage'].includes(state.tab)) return '#/all/'+state.tab;
   if (state.tab === 'files') {
     const p = state.activeFile ? state.activeFile.path : state.activeFolder;
     return p ? `#/${sp}/folder/${encodeURIComponent(p)}` : `#/${sp}/folder`;
@@ -781,11 +782,14 @@ async function applyHashRoute(href) {
     }
     const parts = rest.split('/');
     if (parts.length < 2) { await render(); return; }
+    if (parts[0]==='all' && ['activity','search','manage','calendar'].includes(parts[1])) {
+      state.tab = parts[1];
+      if (state.tab==='calendar' && ['month','week','agenda'].includes(parts[2])) state.calView=parts[2];
+      return await render();
+    }
     const targetSpace = parts[0] === 'me' ? state.me.user_id : parts[0];
     if (targetSpace !== state.space) {
       state.space = targetSpace;
-      const sel = document.getElementById('spaceSelect');
-      if (sel) sel.value = state.space;
     }
     const kind = parts[1];
     if (kind === 'chat') {
@@ -832,7 +836,7 @@ async function applyHashRoute(href) {
         const ev = evs.find(x => x.event_id === evId && x.space_id === state.space);
         if (ev) state.calDate = new Date(ev.start_ms);
         await render();
-        if (ev) openCalEventDetail(`${ev.space_id}:${ev.event_id}`);
+        if (ev) openCalEventDetail(eventKey(ev));
       } else {
         await render();
       }
@@ -1389,8 +1393,6 @@ async function openChatNotification(notifId) {
     return openDirect(n.direct_peer);
   }
   state.space = n.space_id;
-  const sel = document.getElementById('spaceSelect');
-  if (sel) sel.value = n.space_id;
   state.tab = 'chat';
   state.channel = n.channel_id;
   state.chatQuery = '';
@@ -1485,6 +1487,7 @@ function acceptRefAc(idx) {
 document.addEventListener('input', (ev) => {
   const el = ev.target;
   if (!el || !(el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && (!el.type || el.type === 'text')))) return;
+  if (el.id==='ceDesc' && document.getElementById('ceSpace')?.selectedOptions[0]?.dataset.base!==accountBase) return;
   if (el.classList.contains('sheet-cell-input') || el.id === 'sheetFormulaBar' || el.id === 'iq' || el.id === 'chatSearchIn') return;
   const cur = el.selectionStart ?? el.value.length;
   const before = el.value.slice(0, cur);
@@ -1591,7 +1594,7 @@ async function init() {
   await refreshSpaces();
   // Subscribing can immediately replay queued events and trigger a render.
   connectLocalWs();
-  startAccounts().catch(console.warn);
+  await startAccounts().catch(console.warn);
   updateChatNotifBadges(false);
   updateContactsNavBadge();
   loadIssuePrefs();
@@ -1605,52 +1608,8 @@ async function refreshSpaces() {
   state.teams = await api('/api/teams');
   state.contacts = await api('/api/contacts');
   updateContactsNavBadge();
-  const sel = document.getElementById('spaceSelect');
-  sel.innerHTML =
-    `<option value="${esc(state.me.user_id)}">Personal (#/me)</option>` +
-    state.teams.map(t => `<option value="${esc(t.team_id)}">${esc(t.name || t.team_id.slice(0, 14) + '...')} [${esc(t.role)}]</option>`).join('');
   if (!state.space) state.space = state.teams[0]?.team_id || state.me.user_id;
-  sel.value = state.space;
-  renderAccountGroups();
-  sel.onchange = async () => {
-    const destination = sel.selectedOptions[0]?.dataset.account;
-    if (destination !== undefined) {
-      const target = sel.selectedOptions[0].dataset.space;
-      sel.value = state.space;
-      return visitAccount(destination,'/#/'+encodeURIComponent(target)+'/chat/general');
-    }
-    if (!(await flushPendingDocSave())) {
-      sel.value = state.space;
-      return;
-    }
-    chooseDirect(null);
-    state.space = sel.value;
-    state.channel = 'general';
-    state.activeThreadId = null;
-    state.threadDraft = '';
-    state.threadAttachments = [];
-    state.threadAlsoChannel = false;
-    state.activeIssueId = null;
-    state.activeIssueKey = null;
-    state.selectedIssues.clear();
-    loadIssuePrefs();
-    state.activeFolder = '';
-    state.activeFile = null;
-    state.docSavePending = null;
-    state.docDirty = false;
-    state.sheetMeta = null;
-    state.activeRepo = null;
-    const spSnap = state.space;
-    await render();
-    api(`/api/sync/${encodeURIComponent(spSnap)}`, { method: 'POST' })
-      .then(async (r) => {
-        if (r && r.applied > 0 && state.space === spSnap) {
-          await refreshSpaces();
-          if (!state.docDirty) render();
-        }
-      })
-      .catch(() => {});
-  };
+  drawAccounts();
   const alerts = await api('/api/alerts');
   const ab = document.getElementById('alertBadge');
   if (alerts.length) {
@@ -1734,14 +1693,14 @@ function showNewVersion(el, label) {
   btn.textContent = label;
 }
 
-async function applySpaceChange(space, d) {
+async function applySpaceChange(space, d, base = accountBase) {
   const el = document.getElementById('content');
   const v = currentView;
   const r = d.row;
   if (d.type === 'workspace' && r) {
     const team = state.teams.find(t => t.team_id === space);
     if (team) team.name = r.name;
-    if (space === state.space) {
+    if (space === state.space && !['calendar','activity','search','manage'].includes(state.tab)) {
       v.workspace = r;
       document.getElementById('headerTitle').textContent = state.tab.toUpperCase()+' — '+spaceLabel(space);
       if (state.tab === 'issues' && v.issues) await renderIssues(el,v.issues);
@@ -1755,8 +1714,8 @@ async function applySpaceChange(space, d) {
       title:r.title,status:r.status || r.state,repo_name:r.repo_name});
   }
   if (d.type === 'calendar' && state.tab === 'calendar' && v.calendar) {
-    const rows = v.calendar.filter(e => e.space_id !== space || e.event_id !== d.id);
-    if (r) rows.push(r);
+    const rows = v.calendar.filter(e => e.base !== base || e.space_id !== space || e.event_id !== d.id);
+    if (r) rows.push({...r, base});
     return renderCalendar(el,rows.sort((a,b) => a.start_ms-b.start_ms));
   }
   if (space !== state.space) return;
@@ -1874,11 +1833,18 @@ async function render() {
   syncHashFromState();
   document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === state.tab));
   const el = document.getElementById('content');
-  document.getElementById('headerTitle').textContent = `${state.tab.toUpperCase()} — ${spaceLabel(state.space)}`;
+  markWorkspace();
+  const shared = {activity:'Activity',search:'Search',manage:'Manage accounts',calendar:'Calendar'}[state.tab];
+  document.getElementById('headerTitle').textContent = shared ? shared+' · All accounts' :
+    `${state.tab.toUpperCase()} — ${spaceLabel(state.space)}`;
   try {
     if (state.tab === 'chat') { await renderChat(el); hydrateProfiles(el); }
     else if (state.tab === 'issues') await renderIssues(el);
     else if (state.tab === 'calendar') await renderCalendar(el);
+    else if (shared) {
+      el.innerHTML = '<section class="card" id="accountPanel"></section>';
+      await showAccountView(state.tab==='manage' ? 'Manage' : shared);
+    }
     else if (state.tab === 'files') await renderFiles(el);
     else if (state.tab === 'git') await renderGit(el);
     else if (state.tab === 'contacts') await renderContacts(el);
@@ -3117,7 +3083,7 @@ function navigateToIssueLink(kind, targetId, metaJson) {
       const ev = evs.find(x => x.event_id === targetId);
       if (ev) state.calDate = new Date(ev.start_ms);
       state.tab = 'calendar';
-      render().then(() => { if (ev) openCalEventDetail(`${ev.space_id}:${ev.event_id}`); });
+      render().then(() => { if (ev) openCalEventDetail(eventKey(ev)); });
     }).catch(e => toast(e.message, true));
   }
 }
@@ -3512,7 +3478,7 @@ function defaultIssuePrefix(name) {
 
 function layoutDayEvents(events, dayDate) {
   const dayStart = new Date(dayDate.getFullYear(), dayDate.getMonth(), dayDate.getDate(), 0, 0, 0, 0).getTime();
-  const dayEnd = dayStart + 86_400_000;
+  const dayEnd = new Date(dayDate.getFullYear(),dayDate.getMonth(),dayDate.getDate()+1).getTime();
   const items = [];
   for (const e of events) {
     if (e.end_ms <= dayStart || e.start_ms >= dayEnd) continue;
@@ -3570,17 +3536,56 @@ function expandRecurringEvents(events, rangeStartMs, rangeEndMs) {
   return expanded;
 }
 
+// Team and event IDs can be identical under two different local accounts.
+function calendarKey(base, space) { return base+'|'+space; }
+function eventKey(e) { return calendarKey(e.base ?? accountBase,e.space_id)+':'+e.event_id; }
+function calendarSources() {
+  return unlockedAccounts().flatMap(a=>accountSpaces(a).map(t=>({
+    account:a, space:t.team_id, name:t.name || t.team_id, key:calendarKey(a.base,t.team_id),
+    writable:t.team_id===a.user || ['write','admin'].includes(t.role)
+  })));
+}
+function redrawCalendar() {
+  if (state.tab!=='calendar') return;
+  syncHashFromState();
+  if (currentView.calendar) renderCalendar(document.getElementById('content'),currentView.calendar);
+  else render();
+}
+function calendarFilters(sources) {
+  return unlockedAccounts().map(a=>`<div class="calendar-group">
+    <strong title="${esc(accountLabel(a))}">${esc(a.name)} <small>${esc(a.server)}</small></strong>
+    ${sources.filter(c=>c.account.base===a.base).map(c=>`<label>
+      <input type="checkbox" class="u-w-auto" ${state.disabledCalendars.has(c.key)?'':'checked'}
+        data-ui-change="${esc(JSON.stringify(['toggleCalSpace',c.key,'$checked']))}" />
+      <span data-ui-bg="${spaceColor(c.key)}" class="u-space-dot"></span>${esc(c.name)}</label>`).join('')}
+    </div>`).join('');
+}
+
 async function renderCalendar(el, snapshot) {
-  const allSpaces = [state.me.user_id, ...state.teams.map(t => t.team_id)];
-  const evs = currentView.calendar = snapshot ?? await api('/api/calendar/merged');
-  const baseVisible = evs.filter(e => !state.disabledCalendars.has(e.space_id));
-  window._calEventsMap = new Map(baseVisible.map(e => [e.space_id + ':' + e.event_id, e]));
+  const view = currentView;
+  const online = unlockedAccounts();
+  if (!snapshot) {
+    const grouped = online.length>1 ? await accountQuery('agenda') :
+      {[accountBase]:await api('/api/calendar/merged')};
+    if (state.tab!=='calendar' || currentView!==view) return;
+    view.missingCalendars = online.filter(a=>!grouped[a.base]).map(a=>a.name);
+    snapshot = online.flatMap(a=>(grouped[a.base] || []).map(e=>({...e,base:a.base})));
+  }
+  const sources = calendarSources();
+  const byKey = new Map(sources.map(c=>[c.key,c]));
+  const source = e => byKey.get(calendarKey(e.base,e.space_id));
+  const label = e => source(e).account.name+' · '+source(e).name;
+  const detail = e => esc(JSON.stringify(['openCalEventDetail',eventKey(e)]));
+  const evs = view.calendar = snapshot.filter(source);
+  window._calEventsMap = new Map(evs.map(e=>[eventKey(e),e]));
+  const baseVisible = evs.filter(e => !state.disabledCalendars.has(source(e).key));
+  const scroll = document.getElementById('calWeekScroll')?.scrollTop;
 
   const cur = new Date(state.calDate);
   const rangeStartMs = new Date(cur.getFullYear(), cur.getMonth() - 1, 1).getTime();
   const rangeEndMs = new Date(cur.getFullYear(), cur.getMonth() + 2, 7).getTime();
-  const visible = expandRecurringEvents(baseVisible, rangeStartMs, rangeEndMs);
-  const titleLabel = state.calView === 'month'
+  const visible = expandRecurringEvents(baseVisible, rangeStartMs, rangeEndMs).sort((a,b)=>a.start_ms-b.start_ms);
+  const titleLabel = state.calView !== 'week'
     ? cur.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
     : (() => {
         const ws = new Date(cur); ws.setDate(ws.getDate() - ws.getDay());
@@ -3592,7 +3597,16 @@ async function renderCalendar(el, snapshot) {
   const today = new Date();
   const dows = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 
-  if (state.calView === 'month') {
+  if (state.calView === 'agenda') {
+    const start = new Date(cur.getFullYear(), cur.getMonth(), 1);
+    const end = new Date(cur.getFullYear(), cur.getMonth()+1, 1);
+    gridHtml = visible.filter(e=>e.end_ms>start && e.start_ms<end).map(e=>`
+      <button class="account-item agenda-event" data-ui-click="${detail(e)}">
+        <span class="u-space-dot" data-ui-bg="${spaceColor(source(e).key)}"></span>
+        <span>${esc(new Date(e.start_ms).toLocaleString())}</span>
+        <b>${esc(e.title)}</b><small>${esc(label(e))}</small>
+      </button>`).join('') || '<div class="muted">No visible events this month.</div>';
+  } else if (state.calView === 'month') {
     const firstOfMonth = new Date(cur.getFullYear(), cur.getMonth(), 1);
     const startCell = new Date(firstOfMonth);
     startCell.setDate(startCell.getDate() - firstOfMonth.getDay());
@@ -3601,7 +3615,7 @@ async function renderCalendar(el, snapshot) {
       const d = new Date(startCell);
       d.setDate(startCell.getDate() + i);
       const dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
-      const dayEnd = dayStart + 86_400_000;
+      const dayEnd = new Date(d.getFullYear(),d.getMonth(),d.getDate()+1).getTime();
       const dayEvs = visible.filter(e => e.end_ms > dayStart && e.start_ms < dayEnd);
       const isoDay = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
       const pastDay = isPastDay(d, today);
@@ -3613,8 +3627,8 @@ async function renderCalendar(el, snapshot) {
             const t = new Date(e.start_ms);
             const hm = `${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
             const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
-            return `<div class="cal-chip${pastEv}" data-ui-bg="${spaceColor(e.space_id)}"
-              data-ui-click="[&quot;openCalEventDetail&quot;,&quot;${esc(e.space_id + ':' + e.event_id)}&quot;]" data-ui-stop="1">${hm} ${esc(e.title)}</div>`;
+            return `<div class="cal-chip${pastEv}" data-ui-bg="${spaceColor(source(e).key)}"
+              data-ui-click="${detail(e)}" title="${esc(label(e)+' · '+e.title)}" data-ui-stop="1">${hm} ${esc(e.title)}${online.length>1?` · ${esc(source(e).account.name)}`:''}</div>`;
           }).join('')}
         </div>`);
     }
@@ -3647,11 +3661,11 @@ async function renderCalendar(el, snapshot) {
         const pastEv = e.end_ms <= today.getTime() ? ' past' : '';
         return `
           <div class="cal-week-event${pastEv}"
-            data-ui-box="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(e.space_id)}"
-            title="${esc(e.title)} (${timeRange})"
-            data-ui-click="[&quot;openCalEventDetail&quot;,&quot;${esc(e.space_id + ':' + e.event_id)}&quot;]" data-ui-stop="1">
+            data-ui-box="top:${topPx.toFixed(1)}px;height:${heightPx.toFixed(1)}px;left:calc(${leftPct}% + 2px);width:calc(${widthPct}% - 4px);background:${spaceColor(source(e).key)}"
+            title="${esc(label(e))} · ${esc(e.title)} (${timeRange})"
+            data-ui-click="${detail(e)}" data-ui-stop="1">
             <div class="cal-week-event-time">${timeRange}</div>
-            <div class="cal-week-event-title">${esc(e.title)}</div>
+            <div class="cal-week-event-title">${esc(e.title)}${online.length>1?` · ${esc(source(e).account.name)}`:''}</div>
           </div>`;
       }).join('');
       const nowLine = todayCol
@@ -3687,24 +3701,17 @@ async function renderCalendar(el, snapshot) {
         <div class="row">
           <button class="sm ${state.calView === 'month' ? 'primary' : ''}" data-ui-click="[&quot;uiCalView&quot;,&quot;month&quot;]">Month</button>
           <button class="sm ${state.calView === 'week' ? 'primary' : ''}" data-ui-click="[&quot;uiCalView&quot;,&quot;week&quot;]">Week</button>
+          <button class="sm ${state.calView === 'agenda' ? 'primary' : ''}" data-ui-click="[&quot;uiCalView&quot;,&quot;agenda&quot;]">Agenda</button>
           <button class="sm primary" data-ui-click="[&quot;openCalEventModal&quot;]">+ New Event</button>
         </div>
       </div>
-      <div class="row-wrap u-mt-10">
-        <span class="muted u-fs-12">Calendars:</span>
-        ${allSpaces.map(sid => `
-          <label class="u-bcd69d14">
-            <input type="checkbox" ${state.disabledCalendars.has(sid) ? '' : 'checked'}
-              data-ui-change="[&quot;toggleCalSpace&quot;,&quot;${esc(sid)}&quot;,&quot;$checked&quot;]" class="u-w-auto" />
-            <span data-ui-bg="${spaceColor(sid)}" class="u-space-dot"></span>
-            ${esc(spaceLabel(sid))}
-          </label>`).join('')}
-      </div>
+      <div class="calendar-filters">${calendarFilters(sources)}</div>
+      ${view.missingCalendars?.length ? `<p class="warn-text">Unavailable: ${esc(view.missingCalendars.join(', '))}</p>` : ''}
     </div>
     ${gridHtml}`;
 
   const scroller = document.getElementById('calWeekScroll');
-  if (scroller) scroller.scrollTop = 7 * HOUR_PX;
+  if (scroller) scroller.scrollTop = scroll ?? 7 * HOUR_PX;
   scheduleCalendarShadeRefresh();
 }
 
@@ -3712,20 +3719,20 @@ function scheduleCalendarShadeRefresh() {
   clearTimeout(window._calShadeTimer);
   if (state.tab !== 'calendar') return;
   window._calShadeTimer = setTimeout(() => {
-    if (state.tab === 'calendar') render();
+    if (state.tab === 'calendar') redrawCalendar();
   }, 60_000);
 }
 
 function shiftCal(delta) {
   const d = new Date(state.calDate);
-  if (state.calView === 'month') d.setMonth(d.getMonth() + delta);
+  if (state.calView !== 'week') d.setMonth(d.getMonth() + delta, 1);
   else d.setDate(d.getDate() + delta * 7);
   state.calDate = d;
-  render();
+  redrawCalendar();
 }
 function toggleCalSpace(sid, enabled) {
   if (enabled) state.disabledCalendars.delete(sid); else state.disabledCalendars.add(sid);
-  render();
+  redrawCalendar();
 }
 function openCalEventModal(isoDay = null, hour = 10, existing = null) {
   let startDate, endDate;
@@ -3737,14 +3744,18 @@ function openCalEventModal(isoDay = null, hour = 10, existing = null) {
   } else {
     startDate = new Date(Date.now() + 3600000); endDate = new Date(Date.now() + 7200000);
   }
-  const calOptions = writableSpaces();
-  const defaultSpace = existing ? existing.space_id : (calOptions.some(c => c.id === state.space) ? state.space : state.me.user_id);
+  const calOptions = calendarSources().filter(c=>existing ?
+    c.key===calendarKey(existing.base,existing.space_id) : c.writable);
+  if (!calOptions.length) return toast('Calendar unavailable',true);
+  const defaultSpace = calendarKey(accountBase,state.space);
+  const readOnly = existing && !calOptions[0].writable;
+  const local = !existing || existing.base===accountBase;
   openModal(`
-    <h3>${existing ? 'Edit Event' : 'New Calendar Event'}</h3>
+    <h3>${readOnly ? 'Event details · Read only' : existing ? 'Edit Event' : 'New Calendar Event'}</h3>
     <input type="hidden" id="ceId" value="${esc(existing?.event_id || '')}" />
     <label class="field-label">Calendar</label>
     <select id="ceSpace" ${existing ? 'disabled' : ''}>
-      ${calOptions.map(c => `<option value="${esc(c.id)}" ${c.id === defaultSpace ? 'selected' : ''}>${esc(c.label)}</option>`).join('')}
+      ${calOptions.map(c => `<option data-base="${c.account.base}" value="${esc(c.key)}" ${c.key === defaultSpace ? 'selected' : ''}>${esc(c.account.name+' · '+c.name+' · '+c.account.server)}</option>`).join('')}
     </select>
     <label class="field-label">Title</label>
     <input id="ceTitle" value="${esc(existing?.title || '')}" placeholder="Weekly Sync" autofocus />
@@ -3764,14 +3775,19 @@ function openCalEventModal(isoDay = null, hour = 10, existing = null) {
       </div>
     </div>
     <label class="field-label">Remind me</label>${reminderSelectHtml('ceRemind', existing ? existing.reminder_minutes : 30)}
-    <label class="field-label">Description (type # for Issues/PRs)</label><textarea id="ceDesc" rows="3">${esc(existing?.description || '')}</textarea>
-    ${existing?.description ? `<div class="msg-item u-90ef6d2b"><span class="muted">Links:</span> ${renderMarkdown(existing.description, '')}</div>` : ''}
-    ${existing?.rsvps?.length ? `<div class="u-mt-8"><span class="muted u-fs-12">RSVPs:</span> ${existing.rsvps.map(([u, st]) => `<span class="pill ${st === 'accepted' ? 'ok' : (st === 'declined' ? 'danger' : 'warn')}">${esc(resolveName(u))}: ${esc(st)}</span>`).join(' ')}</div>` : ''}
+    <label class="field-label">Description</label><textarea id="ceDesc" rows="3">${esc(existing?.description || '')}</textarea>
+    ${local && existing?.description ? `<div class="msg-item u-90ef6d2b"><span class="muted">Links:</span> ${renderMarkdown(existing.description, '')}</div>` : ''}
+    ${existing?.rsvps?.length ? `<div class="u-mt-8"><span class="muted u-fs-12">RSVPs:</span> ${existing.rsvps.map(([u, st]) => `<span class="pill ${st === 'accepted' ? 'ok' : (st === 'declined' ? 'danger' : 'warn')}">${esc(local ? resolveName(u) : u)}: ${esc(st)}</span>`).join(' ')}</div>` : ''}
     <div class="row u-mt-14">
-      <button class="primary" data-ui-click="[&quot;submitCalEvent&quot;]">Save Event</button>
-      ${existing ? `<button class="danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete Event&quot;,&quot;Delete ${esc(existing.title)}?&quot;,&quot;Delete Event&quot;,&quot;deleteCalEvent&quot;,&quot;${esc(existing.space_id)}&quot;,&quot;${esc(existing.event_id)}&quot;]">Delete</button>` : ''}
-      <button data-ui-click="[&quot;closeModal&quot;]">Cancel</button>
+      ${readOnly?'':'<button class="primary" data-ui-click="[&quot;submitCalEvent&quot;]">Save Event</button>'}
+      ${existing && !readOnly ? '<button class="danger" id="deleteEvent">Delete</button>' : ''}
+      <button data-ui-click="[&quot;closeModal&quot;]">${readOnly?'Close':'Cancel'}</button>
     </div>`);
+  if (readOnly) document.querySelectorAll('#modalBody input, #modalBody select, #modalBody textarea').forEach(el=>el.disabled=true);
+  const remove = document.getElementById('deleteEvent');
+  if (remove) remove.onclick = () => openConfirmModal('Delete Event',
+    'Delete '+existing.title+' from '+accountLabel(calOptions[0].account)+'?', 'Delete Event',
+    ()=>deleteCalEvent(calOptions[0].key,existing.event_id));
 }
 function openCalEventDetail(key) {
   const e = window._calEventsMap?.get(key);
@@ -3781,7 +3797,9 @@ async function submitCalEvent() {
   const title = document.getElementById('ceTitle').value.trim();
   if (!title) return;
   const event_id = document.getElementById('ceId').value || null;
-  const space = document.getElementById('ceSpace').value || state.me.user_id;
+  const source = calendarSources().find(c=>c.key===document.getElementById('ceSpace').value && c.writable);
+  if (!source) return toast('Calendar is no longer writable',true);
+  const space = source.space;
   try {
     await api(`/api/spaces/${encodeURIComponent(space)}/calendar`, {
       method: 'POST',
@@ -3795,13 +3813,17 @@ async function submitCalEvent() {
         location: document.getElementById('ceLoc').value,
         description: document.getElementById('ceDesc').value,
       })
-    });
-    closeModal(); render(); toast(`Saved to ${spaceLabel(space)}`);
+    },source.account.base);
+    state.disabledCalendars.delete(source.key);
+    closeModal(); render(); toast('Saved to '+source.account.name+' · '+source.name);
   } catch (e) { toast(e.message, true); }
 }
-async function deleteCalEvent(spaceId, eventId) {
+async function deleteCalEvent(key, eventId) {
+  const source = calendarSources().find(c=>c.key===key && c.writable);
+  if (!source) return toast('Calendar is no longer writable',true);
+  const spaceId = source.space;
   try {
-    await api(`/api/spaces/${encodeURIComponent(spaceId)}/calendar/${encodeURIComponent(eventId)}`, { method: 'DELETE' });
+    await api(`/api/spaces/${encodeURIComponent(spaceId)}/calendar/${encodeURIComponent(eventId)}`, { method: 'DELETE' },source.account.base);
     render(); toast('Calendar event deleted');
   } catch (e) { toast(e.message, true); }
 }
@@ -5930,10 +5952,14 @@ const accountSpaceLabel = (a,id) => accountSpaces(a).find(t=>t.team_id===id)?.na
 const activityLabels = {chat_message:'Message',calendar_reminder:'Calendar reminder',
   alert:'Security alert',inbox:'Inbox',team_revoked:'Team access revoked'};
 
-async function visitAccount(base, route='/') {
+function confirmLeaveWorkspace() {
   if ((state.chatDraft || state.threadDraft || state.editingMsgId || state.chatAttachments.length || state.threadAttachments.length ||
-      document.getElementById('chatIn')?.value) && !confirm('Leave this view and discard the unsent message?')) return;
-  if (state.call.active && !confirm('Leave this call to switch views?')) return;
+      document.getElementById('chatIn')?.value) && !confirm('Leave this view and discard the unsent message?')) return false;
+  return !state.call.active || confirm('Leave this call to switch views?');
+}
+
+async function visitAccount(base, route='/') {
+  if (!confirmLeaveWorkspace()) return;
   closeModal();
   if (!(await flushPendingDocSave())) return;
   if (base===accountBase && route.startsWith('/#/')) {
@@ -5956,48 +5982,104 @@ async function addLocalAccount() {
   catch(e) { toast(e.message,true); }
 }
 
-function renderAccountGroups() {
-  const select = document.getElementById('spaceSelect');
-  select.querySelectorAll('optgroup[data-account]').forEach(group=>group.remove());
-  for (const a of accounts) {
-    if (!a.unlocked || a.base===accountBase) continue;
-    const group = document.createElement('optgroup');
-    group.label = accountLabel(a);
-    group.dataset.account = a.base;
-    for (const t of accountSpaces(a)) {
-      // Unique even when two accounts belong to the same team.
-      const option = new Option(t.name || t.team_id, a.base+':'+t.team_id);
-      option.dataset.account = a.base;
-      option.dataset.space = t.team_id;
-      group.append(option);
-    }
-    select.append(group);
-  }
+function unlockedAccounts() {
+  if (accounts.length) return accounts.filter(a=>a.unlocked);
+  return [{base:accountBase, user:state.me.user_id, name:state.me.display_name,
+    server:location.host, teams:state.teams, unlocked:true, recent:[]}];
 }
 
+async function selectWorkspace(base, id) {
+  const routes = {issues:'issues', files:'folder', git:'git', chat:'chat/general'};
+  const tab = routes[state.tab] ? state.tab : 'chat';
+  if (base!==accountBase) return visitAccount(base,'/#/'+encodeURIComponent(id)+'/'+routes[tab]);
+  if (id===state.space) return switchTab(tab);
+  if (!confirmLeaveWorkspace() || !(await flushPendingDocSave())) return;
+  closeNav();
+  state.tab = tab;
+  chooseDirect(null);
+  state.space = id;
+  state.channel = 'general';
+  state.activeThreadId = null;
+  state.threadDraft = '';
+  state.threadAttachments = [];
+  state.threadAlsoChannel = false;
+  state.activeIssueId = null;
+  state.activeIssueKey = null;
+  state.selectedIssues.clear();
+  loadIssuePrefs();
+  state.activeFolder = '';
+  state.activeFile = null;
+  state.docSavePending = null;
+  state.docDirty = false;
+  state.sheetMeta = null;
+  state.activeRepo = null;
+  const spSnap = state.space;
+  await render();
+  api(`/api/sync/${encodeURIComponent(spSnap)}`, { method: 'POST' })
+    .then(async (r) => {
+      if (r && r.applied > 0 && state.space === spSnap) {
+        await refreshSpaces();
+        if (!state.docDirty) render();
+      }
+    })
+    .catch(() => {});
+}
+
+const foldedAccounts = new Set();
 function drawAccounts() {
   const list = document.getElementById('accountList');
   list.replaceChildren();
   let unread = 0;
-  for (const a of accounts) {
-    const button = document.createElement('button');
+  for (const a of accounts.length ? accounts : unlockedAccounts()) {
+    if (!a.unlocked) {
+      const unlock = document.createElement('button');
+      unlock.className = 'account-item';
+      unlock.textContent = accountLabel(a);
+      unlock.onclick = () => visitAccount(a.base);
+      list.append(unlock);
+      continue;
+    }
     const current = a.base===accountBase;
-    const count = current ? 0 : (a.recent||[]).filter(item=>
+    const count = current ? 0 : a.recent.filter(item=>
       item.time > Number(localStorage.getItem('activity.seen'+a.base)||0)).length;
     unread += count;
-    button.className = 'account-item';
-    button.disabled = current;
-    button.textContent = (current?'✓ ':'')+accountLabel(a)+(count?' ('+count+')':'');
-    button.onclick = () => visitAccount(a.base);
-    list.append(button);
+    const group = document.createElement('details');
+    group.className = 'workspace-group';
+    group.open = !foldedAccounts.has(a.base);
+    group.ontoggle = () => {
+      if (!group.isConnected) return;
+      if (group.open) foldedAccounts.delete(a.base); else foldedAccounts.add(a.base);
+    };
+    const summary = document.createElement('summary');
+    summary.innerHTML = `<b>${esc(a.name)}${count ? ' ('+count+')' : ''}</b><small>${esc(a.server)}</small>`;
+    group.append(summary);
+    for (const t of accountSpaces(a)) {
+      const btn = document.createElement('button');
+      btn.className = 'workspace-link';
+      btn.dataset.account = a.base;
+      btn.dataset.space = t.team_id;
+      btn.title = accountLabel(a);
+      btn.textContent = t.name || t.team_id;
+      btn.onclick = () => selectWorkspace(a.base,t.team_id);
+      group.append(btn);
+    }
+    list.append(group);
     if (current) {
-      document.getElementById('accountName').textContent = accountLabel(a);
+      document.getElementById('accountName').textContent = a.name;
       document.title = accountLabel(a)+' · Encollab';
       document.getElementById('accountIndicator').textContent = accounts.length>1 ? accountLabel(a) : '';
     }
   }
   document.getElementById('otherUnread').textContent = unread ? '('+unread+')' : '';
-  document.getElementById('allAccounts').classList.toggle('hidden',accounts.length<2);
+  markWorkspace();
+}
+
+function markWorkspace() {
+  document.getElementById('workLabel').textContent = spaceLabel(state.space);
+  for (const btn of document.querySelectorAll('.workspace-link')) {
+    const selected = btn.dataset.account===accountBase && btn.dataset.space===state.space;
+    btn.setAttribute('aria-current', selected?'true':'false');
+  }
 }
 
 async function refreshAccounts() {
@@ -6010,9 +6092,15 @@ async function refreshAccounts() {
   if (!current) { location.replace('/'); return false; }
   if (!current.unlocked || current.user!==state.me.user_id) { location.reload(); return false; }
   accounts = rows;
+  const form = document.getElementById('ceSpace');
+  if (form && !form.closest('.hidden') && !calendarSources().some(c=>c.key===form.value)) {
+    closeModal();
+    toast('That calendar is no longer available.',true);
+  }
+  if (state.tab==='calendar') render();
   localStorage.setItem('activity.seen'+accountBase,String(Date.now()));
   drawAccounts();
-  renderAccountGroups();
+
   const panel = document.getElementById('accountPanel');
   if (panel && !panel.closest('.hidden')) showAccountView(panel.dataset.view);
   return true;
@@ -6025,6 +6113,12 @@ function startAccountFeed() {
   ws.onmessage = ev => {
     const item = JSON.parse(ev.data);
     const account = accounts.find(a=>a.base===item.base);
+    if (item.calendar) {
+      // The selected account already streams this on its own UI socket.
+      if (item.base!==accountBase && account?.unlocked && state.tab==='calendar')
+        enqueueChange([item.space,item.calendar,item.base]);
+      return;
+    }
     if (item.refresh || !account?.unlocked) return refreshAccounts().catch(console.warn);
     if (account.recent.some(n=>n.id===item.id)) return;
     account.recent.unshift(item);
@@ -6042,26 +6136,10 @@ function startAccountFeed() {
 async function startAccounts() {
   if (!await refreshAccounts()) return;
   document.getElementById('addAccount').onclick = addLocalAccount;
-  document.getElementById('manageAccounts').onclick = () => openAccounts('Manage');
-  document.getElementById('allAccounts').onclick = () => openAccounts('Activity');
+  document.getElementById('manageAccounts').onclick = () => switchTab('manage');
   window.addEventListener('storage',e=>{ if (e.key?.startsWith('activity.seen')) drawAccounts(); });
   window.addEventListener('pageshow',e=>{ if (e.persisted) location.reload(); });
   startAccountFeed();
-}
-
-function openAccounts(view) {
-  closeNav();
-  document.getElementById('accountMenu').open = false;
-  openModal(`<div class="row u-row-between"><h3>All accounts</h3><button id="closeAccounts">Close</button></div>
-    <div class="row-wrap" id="accountViews"></div><div id="accountPanel"></div>`);
-  document.getElementById('closeAccounts').onclick = closeModal;
-  for (const name of ['Activity','Agenda','Search','Manage']) {
-    const b = document.createElement('button');
-    b.textContent = name;
-    b.onclick = () => showAccountView(name);
-    document.getElementById('accountViews').append(b);
-  }
-  showAccountView(view);
 }
 
 function accountResult(parent, account, title, detail, route) {
@@ -6114,11 +6192,9 @@ async function showAccountView(view) {
   const panel = document.getElementById('accountPanel');
   if (!panel || panel.closest('.hidden')) return;
   panel.dataset.view = view;
-  for (const b of document.querySelectorAll('#accountViews button'))
-    b.classList.toggle('primary',b.textContent===view);
   const body = document.createElement('div');
   panel.replaceChildren(body);
-  const online = accounts.filter(a=>a.unlocked);
+  const online = unlockedAccounts();
   if (view==='Manage') {
     for (const a of accounts) manageRow(body,a);
     const add = document.createElement('button');
@@ -6132,26 +6208,6 @@ async function showAccountView(view) {
     if (!recent.length) body.textContent = 'No recent notifications from unlocked accounts.';
     for (const {a,n} of recent) accountResult(body,a,activityLabels[n.kind]+' · '+accountSpaceLabel(a,n.space),
       new Date(n.time).toLocaleString(),n.route);
-    return;
-  }
-  if (view==='Agenda') {
-    const now = Date.now(), end = now+30*86400000;
-    body.textContent = 'Loading calendars…';
-    const missing = [];
-    let rows;
-    try { rows = await accountQuery('agenda'); }
-    catch(e) { body.textContent = e.message; return; }
-    const results = online.map(a=>{
-      if (!rows[a.base]) { missing.push(a.name); return []; }
-      return expandRecurringEvents(rows[a.base],now,end).filter(e=>e.end_ms>=now && e.start_ms<=end)
-        .map(e=>({a,e}));
-    });
-    body.textContent = 'Next 30 days · unlocked accounts'+(missing.length?' · Unavailable: '+missing.join(', '):'');
-    const agenda = results.flat().sort((x,y)=>x.e.start_ms-y.e.start_ms);
-    for (const {a,e} of agenda) accountResult(body,a,e.title,
-      new Date(e.start_ms).toLocaleString()+' · '+accountSpaceLabel(a,e.space_id),
-      '/#/'+encodeURIComponent(e.space_id)+'/calendar/'+encodeURIComponent(e.event_id));
-    if (!agenda.length) body.append(document.createElement('p'),'No upcoming events.');
     return;
   }
   body.innerHTML = `<form class="row"><input data-enter-custom="1" aria-label="Search accounts" placeholder="Channel messages, files, issues and PRs" required>

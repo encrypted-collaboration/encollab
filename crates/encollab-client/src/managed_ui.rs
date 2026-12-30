@@ -649,6 +649,14 @@ pub(crate) struct AccountFeed {
 }
 
 impl AccountFeed {
+    // Send only the committed calendar projection to merged views. Do not
+    // put calendar data in the activity history or notification queue.
+    pub(crate) fn calendar(&self, space: &str, row: &Value) {
+        if self.current() && self.events.receiver_count() > 0 {
+            let _ = self.events.send(json!({"base":self.base,"space":space,"calendar":row}).to_string());
+        }
+    }
+
     pub(crate) fn refresh(&self) {
         if self.current() {
             let _ = self.events.send(json!({"refresh":true}).to_string());
