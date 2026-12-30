@@ -244,6 +244,19 @@ pub fn build_server_tls_config(
     Ok(Arc::new(cfg))
 }
 
+/// QUIC/HTTP/3 variant of [`build_server_tls_config`]: same TLS 1.3 + mTLS policy, ALPN `h3`.
+/// 0-RTT is disabled so early data cannot bypass the handshake or mTLS identity checks.
+pub fn build_server_quic_tls_config(
+    ca_cert_pem: &str,
+    server_cert_pem: &str,
+    server_key_pem: &str,
+) -> Result<Arc<ServerConfig>> {
+    let mut cfg = (*build_server_tls_config(ca_cert_pem, server_cert_pem, server_key_pem)?).clone();
+    cfg.alpn_protocols = vec![b"h3".to_vec()];
+    cfg.max_early_data_size = 0;
+    Ok(Arc::new(cfg))
+}
+
 /// Server trust mode for client TLS 1.3 connections.
 pub enum ServerTrust<'a> {
     /// Traditional verification against an out-of-band CA certificate PEM.
@@ -422,6 +435,14 @@ pub fn build_client_tls_config_with_trust(
     };
     cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// QUIC/HTTP/3 variant of a TCP client TLS config: same pinning/mTLS policy, ALPN `h3`.
+pub fn quic_client_tls_config(base: &ClientConfig) -> Arc<ClientConfig> {
+    let mut cfg = base.clone();
+    cfg.alpn_protocols = vec![b"h3".to_vec()];
+    cfg.enable_early_data = false;
+    Arc::new(cfg)
 }
 
 pub fn pkcs8_from_der(der: Vec<u8>) -> PrivateKeyDer<'static> {
