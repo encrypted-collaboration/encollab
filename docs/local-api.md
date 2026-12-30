@@ -73,6 +73,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/ws` |
 | `GET` | `/api/spaces/{space_id}/git/{repo}/download` |
 | `GET` | `/api/direct/peers` |
+| `POST` | `/api/direct/profiles` |
 | `GET` | `/api/direct` |
 | `POST` | `/api/direct` |
 | `POST` | `/api/devices/pair/qr` |
@@ -183,10 +184,10 @@ The socket is a notification bus, not a content stream. The server sends JSON
 text frames:
 
 ```json
-{ "kind": "<kind>", "space_id": "<id>", "payload": "<optional string>" }
+{ "kind": "<kind>", "space_id": "<id>", "payload": {} }
 ```
 
-`payload` is omitted when empty. Kinds emitted in the client:
+`payload` is embedded JSON and is omitted when absent. `direct_offline` invalidates live DM cursors. Kinds emitted in the client:
 
 | kind | Meaning |
 |---|---|
@@ -238,9 +239,13 @@ Download original bytes by commit ID (`ref`) and `path`.
 
 Current account conversations as [peer ID, last record ID, last incoming ID], newest first.
 
+#### `POST` `/api/direct/profiles`
+
+Submit a JSON array of up to 64 user IDs. Returns verified profile rows addressed to this account.
+
 #### `GET`, `POST` `/api/direct`
 
-GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo.
+GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Binary uploads use `application/octet-stream` with a four-byte big-endian JSON metadata length, the UTF-8 metadata and raw attachment bytes. Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo.
 
 #### `POST` `/api/devices/pair/qr`
 

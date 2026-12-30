@@ -1016,9 +1016,10 @@ function connectLocalWs() {
   ws.onmessage = async (ev) => {
     try {
       const msg = JSON.parse(ev.data);
+      if (typeof msg.payload === 'string') msg.payload = JSON.parse(msg.payload);
       if (msg.kind === 'locked') { state.docDirty = false; location.reload(); return; }
       if (msg.kind === 'space_change' || msg.kind === 'chat_message') {
-        const data = JSON.parse(msg.payload);
+        const data = msg.payload;
         if (msg.kind === 'space_change' || data.type === 'message' || data.type === 'ephemeral') {
           if (msg.kind === 'chat_message') handleIncomingChatNotification(msg.space_id, data);
           if (data.notification_only) return;
@@ -1029,7 +1030,7 @@ function connectLocalWs() {
         }
       }
       if (msg.kind === 'webrtc_signal' && msg.payload) {
-        await handleInboundWebRtcSignal(msg.space_id, JSON.parse(msg.payload));
+        await handleInboundWebRtcSignal(msg.space_id, msg.payload);
         return;
       }
       if (msg.kind === 'contacts_changed') {
@@ -1040,6 +1041,7 @@ function connectLocalWs() {
         if (state.tab === 'contacts') await render();
         return;
       }
+      if (msg.kind === 'direct_offline') { directReady=false; ++directGeneration; return; }
       if (msg.kind === 'direct_resync') {
         profileCache.clear();
         hydrateProfiles(document);
@@ -1047,7 +1049,7 @@ function connectLocalWs() {
         if (state.tab !== 'chat' || !state.dm) return;
       }
       if (msg.kind === 'profile_changed' && msg.payload) {
-        const row = JSON.parse(msg.payload);
+        const row = msg.payload;
         const uid = msg.space_id;
         if ((profileCache.get(uid)?.id || 0) >= row.id) return;
         profileCache.set(uid, {id:row.id, at:Date.now(), value:Promise.resolve(row)});
@@ -1059,7 +1061,7 @@ function connectLocalWs() {
         return;
       }
       if ((msg.kind === 'direct_changed' || msg.kind === 'chat_message') && msg.payload) {
-        const data = JSON.parse(msg.payload);
+        const data = msg.payload;
         if (data.direct_peer && data.row) {
           if (msg.kind === 'chat_message') handleIncomingChatNotification(msg.space_id, data);
           await acceptDirect(data.direct_peer, data);
@@ -1076,7 +1078,7 @@ function connectLocalWs() {
         if (state.tab !== 'chat' || state.dm !== msg.space_id) return;
       }
       if (msg.kind === 'chat_message' && msg.payload) {
-        const data = JSON.parse(msg.payload);
+        const data = msg.payload;
         handleIncomingChatNotification(msg.space_id, data);
         if (data.direct_peer) {
           const id = Number(data.message_id.slice(3));
@@ -1087,7 +1089,7 @@ function connectLocalWs() {
         }
       }
       if (msg.kind === 'calendar_reminder' && msg.payload) {
-        handleCalendarReminder(msg.space_id, JSON.parse(msg.payload));
+        handleCalendarReminder(msg.space_id, msg.payload);
         return;
       }
       if (msg.kind === 'alert') {
@@ -5647,6 +5649,24 @@ async function hydrateProfiles(el, cachedOnly = false) {
     profileFor(peer).then(p=>{ if (status.isConnected && state.dm===peer) status.textContent=p.text; }).catch(()=>{});
   }
   const avatars = [...el.querySelectorAll('[data-profile]'), document.getElementById('myAvatar')];
+  if (!cachedOnly) {
+    const ids = [...new Set(avatars.map(node=>node.dataset.profile || state.me.user_id))]
+      .filter(uid=>allowed.has(uid) && !(Date.now()-profileCache.get(uid)?.at < 60000));
+    for (let i=0; i<ids.length; i+=64) {
+      const batch = ids.slice(i,i+64);
+      if (batch.length===1) continue;
+      const rows = api('/api/direct/profiles',{method:'POST',body:JSON.stringify(batch)})
+        .then(list=>new Map(list.map(row=>[row.sender,row])));
+      for (const uid of batch) {
+        const entry = {at:Date.now()};
+        entry.value = rows.then(map=>map.get(uid) || {text:'',name:''}).catch(()=>{
+          if (profileCache.get(uid)===entry) profileCache.delete(uid);
+          return {text:'',name:''};
+        });
+        profileCache.set(uid,entry);
+      }
+    }
+  }
   for (const avatar of avatars) {
     const uid = avatar.dataset.profile || state.me.user_id;
     if (!allowed.has(uid) || !avatar.isConnected) continue;

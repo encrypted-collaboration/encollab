@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
 
 use encollab_crypto::{Hash32, TeamId, UserId};
 use encollab_proto::SpaceId;
@@ -146,49 +147,47 @@ impl FileChunkCache {
 
     /// A corrupted, missing or inaccessible cache file is a cache miss. Limit
     /// reads even if a stale or corrupt local file claims an enormous length.
-    pub(crate) fn get(&mut self, key: ChunkKey) -> Option<Vec<u8>> {
-        if self.invalidated.contains(&key.0) {
-            return None;
-        }
-        let path = self.path(key);
-        let mut data = Vec::new();
-        let result = (|| -> std::io::Result<()> {
-            fs::File::open(&path)?
-                .take(self.max_chunk_bytes as u64 + 1)
-                .read_to_end(&mut data)?;
-            Ok(())
-        })();
-        if result.is_err()
-            || data.len() > self.max_chunk_bytes
-            || Hash32(*blake3::hash(&data).as_bytes()) != key.1
-        {
-            self.forget(key);
-            if result.is_ok() {
-                let _ = fs::remove_file(&path);
-            }
-            return None;
-        }
-        // Updating mtime is best effort; it does not change ciphertext.
-        if let Ok(file) = fs::File::open(&path) {
+    pub(crate) fn read(cache: &Mutex<Self>, key: ChunkKey) -> Option<Vec<u8>> {
+        let (path, limit, generation) = {
+            let guard = cache.lock().unwrap();
+            if guard.invalidated.contains(&key.0) { return None; }
+            (guard.path(key), guard.max_chunk_bytes, guard.generation)
+        };
+        let mut file = fs::File::open(&path).ok()?;
+        let metadata = file.metadata().ok()?;
+        let mut data = Vec::with_capacity((metadata.len() as usize).min(limit)+1);
+        (&mut file).take(limit as u64 + 1).read_to_end(&mut data).ok()?;
+        let valid = data.len()<=limit && Hash32(*blake3::hash(&data).as_bytes())==key.1;
+        if valid && metadata.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs()>60) {
             let _ = file.set_modified(SystemTime::now());
         }
-        self.touch(key, data.len() as u64);
+        drop(file);
+        let mut guard = cache.lock().unwrap();
+        if guard.generation != generation || guard.invalidated.contains(&key.0) { return None; }
+        if !valid {
+            guard.forget(key);
+            let _ = fs::remove_file(path);
+            return None;
+        }
+        if path.exists() { guard.touch(key, data.len() as u64); }
         Some(data)
     }
 
     /// Cache writes never fail a successful upload/download. Use atomic rename
     /// to ensure other readers see a full immutable chunk or a cache miss.
     /// Ignore fills begun before a revocation invalidated the cache.
-    pub(crate) fn insert(&mut self, generation: u64, key: ChunkKey, data: &[u8]) {
-        if generation != self.generation
-            || self.invalidated.contains(&key.0)
-            || data.len() as u64 > self.max_bytes
-            || data.len() > self.max_chunk_bytes
-            || self.max_entries == 0
+    pub(crate) fn write(cache: &Mutex<Self>, generation: u64, key: ChunkKey, data: &[u8]) {
+        let guard = cache.lock().unwrap();
+        if generation != guard.generation
+            || guard.invalidated.contains(&key.0)
+            || data.len() as u64 > guard.max_bytes
+            || data.len() > guard.max_chunk_bytes
+            || guard.max_entries == 0
         {
             return;
         }
-        let path = self.path(key);
+        let path = guard.path(key);
+        drop(guard);
         let Some(dir) = path.parent() else { return };
         let temp = dir.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
         let result = (|| -> std::io::Result<()> {
@@ -210,7 +209,13 @@ impl FileChunkCache {
             let mut file = options.open(&temp)?;
             file.write_all(data)?;
             drop(file);
+            let mut guard = cache.lock().unwrap();
+            if guard.generation != generation || guard.invalidated.contains(&key.0) {
+                let _ = fs::remove_file(&temp);
+                return Ok(());
+            }
             fs::rename(&temp, &path)?;
+            guard.touch(key, data.len() as u64);
             Ok(())
         })();
         if let Err(err) = result {
@@ -218,7 +223,6 @@ impl FileChunkCache {
             tracing::debug!("could not write encrypted chunk cache: {err}");
             return;
         }
-        self.touch(key, data.len() as u64);
     }
 
     pub(crate) fn invalidate_space(&mut self, space: SpaceId) {
@@ -274,25 +278,25 @@ mod tests {
     #[test]
     fn cache_limits_bytes_and_entries_and_promotes_hits() {
         let dir = TempDir::new();
-        let mut cache = FileChunkCache::new(dir.0.clone(), 5, 2, 10);
+        let cache = std::sync::Mutex::new(FileChunkCache::new(dir.0.clone(), 5, 2, 10));
         let space = SpaceId::Personal(UserId::from_bytes([1; 32]));
         for data in [b"11", b"22"] {
-            cache.insert(0, key(space, data), data);
+            FileChunkCache::write(&cache, 0, key(space, data), data);
         }
-        assert_eq!(cache.get(key(space, b"11")).unwrap(), b"11");
-        cache.insert(0, key(space, b"33"), b"33");
-        assert!(cache.get(key(space, b"22")).is_none());
-        assert_eq!(cache.bytes, 4);
-        cache.insert(0, key(space, b"44444"), b"44444");
-        assert_eq!(cache.entries.len(), 1);
-        assert_eq!(cache.bytes, 5);
-        cache.insert(0, key(space, b"555555"), b"555555");
-        assert!(cache.get(key(space, b"555555")).is_none());
-        assert!(cache.get(key(space, b"44444")).is_some());
-        cache.insert(0, key(space, b""), b"");
-        cache.insert(0, key(space, b"6"), b"6");
-        assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.bytes, 1);
+        assert_eq!(FileChunkCache::read(&cache, key(space, b"11")).unwrap(), b"11");
+        FileChunkCache::write(&cache, 0, key(space, b"33"), b"33");
+        assert!(FileChunkCache::read(&cache, key(space, b"22")).is_none());
+        assert_eq!(cache.lock().unwrap().bytes, 4);
+        FileChunkCache::write(&cache, 0, key(space, b"44444"), b"44444");
+        assert_eq!(cache.lock().unwrap().entries.len(), 1);
+        assert_eq!(cache.lock().unwrap().bytes, 5);
+        FileChunkCache::write(&cache, 0, key(space, b"555555"), b"555555");
+        assert!(FileChunkCache::read(&cache, key(space, b"555555")).is_none());
+        assert!(FileChunkCache::read(&cache, key(space, b"44444")).is_some());
+        FileChunkCache::write(&cache, 0, key(space, b""), b"");
+        FileChunkCache::write(&cache, 0, key(space, b"6"), b"6");
+        assert_eq!(cache.lock().unwrap().entries.len(), 2);
+        assert_eq!(cache.lock().unwrap().bytes, 1);
     }
 
     #[test]
@@ -302,31 +306,32 @@ mod tests {
         let data = b"ciphertext";
         let key = key(space, data);
         {
-            let mut cache = FileChunkCache::new(dir.0.clone(), 100, 10, 32);
-            cache.insert(0, key, data);
+            let cache = std::sync::Mutex::new(FileChunkCache::new(dir.0.clone(), 100, 10, 32));
+            FileChunkCache::write(&cache, 0, key, data);
         }
-        let mut reopened = FileChunkCache::new(dir.0.clone(), 100, 10, 32);
-        assert_eq!(reopened.get(key).unwrap(), data);
-        fs::write(reopened.path(key), b"tampered").unwrap();
-        assert!(reopened.get(key).is_none());
-        assert!(!reopened.path(key).exists());
+        let reopened = std::sync::Mutex::new(FileChunkCache::new(dir.0.clone(), 100, 10, 32));
+        assert_eq!(FileChunkCache::read(&reopened, key).unwrap(), data);
+        fs::write(reopened.lock().unwrap().path(key), b"tampered").unwrap();
+        assert!(FileChunkCache::read(&reopened, key).is_none());
+        assert!(!reopened.lock().unwrap().path(key).exists());
     }
 
     #[test]
     fn invalidation_is_space_scoped_and_rejects_late_fills() {
         let dir = TempDir::new();
-        let mut cache = FileChunkCache::new(dir.0.clone(), 10, 10, 10);
+        let cache = std::sync::Mutex::new(FileChunkCache::new(dir.0.clone(), 10, 10, 10));
         let a = SpaceId::Personal(UserId::from_bytes([1; 32]));
         let b = SpaceId::Personal(UserId::from_bytes([2; 32]));
-        let generation = cache.generation();
-        cache.insert(generation, key(a, b"1"), b"1");
-        cache.insert(generation, key(b, b"1"), b"1");
-        cache.invalidate_space(a);
-        assert!(cache.get(key(a, b"1")).is_none());
-        assert!(cache.get(key(b, b"1")).is_some());
-        cache.insert(generation, key(a, b"1"), b"1");
-        assert!(cache.get(key(a, b"1")).is_none());
-        cache.insert(cache.generation(), key(a, b"1"), b"1");
-        assert!(cache.get(key(a, b"1")).is_none());
+        let generation = cache.lock().unwrap().generation();
+        FileChunkCache::write(&cache, generation, key(a, b"1"), b"1");
+        FileChunkCache::write(&cache, generation, key(b, b"1"), b"1");
+        cache.lock().unwrap().invalidate_space(a);
+        assert!(FileChunkCache::read(&cache, key(a, b"1")).is_none());
+        assert!(FileChunkCache::read(&cache, key(b, b"1")).is_some());
+        FileChunkCache::write(&cache, generation, key(a, b"1"), b"1");
+        assert!(FileChunkCache::read(&cache, key(a, b"1")).is_none());
+        let current = cache.lock().unwrap().generation();
+        FileChunkCache::write(&cache, current, key(a, b"1"), b"1");
+        assert!(FileChunkCache::read(&cache, key(a, b"1")).is_none());
     }
 }

@@ -3819,7 +3819,7 @@ impl ClientEngine {
 
     async fn cached_file_chunk(&self, key: ChunkKey) -> Option<Vec<u8>> {
         let cache = Arc::clone(&self.file_chunk_cache);
-        tokio::task::spawn_blocking(move || cache.lock().unwrap().get(key))
+        tokio::task::spawn_blocking(move || FileChunkCache::read(&cache, key))
             .await
             .ok()
             .flatten()
@@ -3829,7 +3829,7 @@ impl ClientEngine {
         let Some(generation) = generation else { return };
         let cache = Arc::clone(&self.file_chunk_cache);
         let _ = tokio::task::spawn_blocking(move || {
-            cache.lock().unwrap().insert(generation, key, &ciphertext);
+            FileChunkCache::write(&cache, generation, key, &ciphertext);
         })
         .await;
     }
@@ -4829,6 +4829,23 @@ impl ClientEngine {
         self.open_direct(&author, d.device, d.recipient, d.profile, &d.sealed)
     }
 
+    pub(crate) async fn read_profiles(&self, peers: Vec<UserId>) -> anyhow::Result<Vec<serde_json::Value>> {
+        anyhow::ensure!(peers.len()<=64, "too many profiles");
+        let rows: Vec<(u64,encollab_proto::DirectHistoryRecord)> =
+            self.transport.post_cbor("/v1/direct/profiles",&peers).await?;
+        let mut result = Vec::new();
+        let mut expected: HashSet<_> = peers.into_iter().collect();
+        for (id,m) in rows {
+            anyhow::ensure!(m.profile && m.recipient==self.user_id() && expected.remove(&m.sender), "unexpected profile");
+            if let Ok(author) = self.direct_user(m.sender,None,false).await {
+                if let Ok(body) = self.open_direct(&author,m.device,m.recipient,true,&m.sealed) {
+                    result.push(body.ui_row(id,m.sender));
+                }
+            }
+        }
+        Ok(result)
+    }
+
     pub async fn read_direct(&self, q: encollab_proto::DirectQuery)
         -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
         type Page = Vec<(u64, encollab_proto::DirectHistoryRecord, Option<EncryptedEnvelope>)>;
@@ -4844,7 +4861,7 @@ impl ClientEngine {
             None => self.transport.post_cbor("/v1/direct/read", &q).await?,
         };
         // Partial pages may grow. Never persist their tail as a complete page.
-        let fill = if cacheable && miss && rows.len()==32 && rows.iter().all(|r| r.2.is_none()) {
+        let mut fill = if cacheable && miss && rows.len()==32 && rows.iter().all(|r| r.2.is_none()) {
             Some(to_cbor(&rows)?)
         } else { None };
         let mut cursor = q.after;
@@ -4862,6 +4879,7 @@ impl ClientEngine {
             }
             // An unreadable or revoked-device entry must not block later messages.
             let verified = self.open_direct(&authors[&m.sender], m.device, m.recipient, m.profile, sealed);
+            if verified.is_err() { fill = None; }
             let body = match verified {
                 Ok(body) => body,
                 Err(e) if q.profile || q.attachment.is_some() => return Err(e),
