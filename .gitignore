@@ -30,3 +30,9 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+/target-rebuild.*/
+/dist/
+/dist-client/
+/dist-server/
+!scripts/build-linux.sh

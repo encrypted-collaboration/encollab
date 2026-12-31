@@ -19,7 +19,7 @@ permissions:
   contents: read
 jobs:
   apk:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -32,15 +32,16 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install pinned Android Rust toolchain
+        run: |
+          rustup toolchain install 1.101.0 --profile minimal --target aarch64-linux-android,x86_64-linux-android
+          echo RUSTUP_TOOLCHAIN=1.101.0 >> "$GITHUB_ENV"
       - name: Install Android build tools
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
-          cargo install cargo-ndk --locked
+          cargo install cargo-ndk --version =4.1.2 --locked
       - name: Build universal debug APK
         if: ${{ !inputs.release_label }}
         run: gradle -p android :app:assembleDebug --stacktrace
@@ -57,11 +58,29 @@ jobs:
         run: |
           LABEL=${LABEL:-ci}
           [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "Invalid release label"; exit 1; }
-          gradle -p android :app:assembleRelease -PcompactApks --stacktrace \
-            "-PencollabVersionName=$LABEL" "-PencollabVersionCode=$((GITHUB_RUN_NUMBER + 1))"
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          export SOURCE_DATE_EPOCH
+          export TZ=UTC LC_ALL=C CARGO_INCREMENTAL=0
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/source --remap-path-prefix=$HOME/.cargo=/cargo"
+          version_code=$((SOURCE_DATE_EPOCH - 1000000000))
+          apks=android/app/build/outputs/apk/release
+          for pass in first second; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/native-$pass"
+            gradle -p android :app:clean :app:assembleRelease --no-build-cache --rerun-tasks \
+              -PcompactApks --stacktrace "-PencollabVersionName=$LABEL" "-PencollabVersionCode=$version_code"
+            for abi in arm64-v8a x86_64; do
+              apk="app-$abi-release-unsigned.apk"
+              if [[ $pass == first ]]; then
+                cp "$apks/$apk" "$RUNNER_TEMP/$apk"
+              else
+                cmp "$RUNNER_TEMP/$apk" "$apks/$apk"
+              fi
+            done
+          done
 
       - name: Check release architectures, compression and download sizes
         run: |
+          sha256sum android/app/build/outputs/apk/release/*-unsigned.apk | tee -a "$GITHUB_STEP_SUMMARY"
           python3 - <<'PY'
           import os, pathlib, zipfile
           root = pathlib.Path('android/app/build/outputs/apk/release')

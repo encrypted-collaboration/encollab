@@ -8,250 +8,52 @@ on:
 permissions:
   contents: write
 
-env:
-  CARGO_TERM_COLOR: always
-  # Fat LTO release optimizations applied only in this workflow (keeps local release builds fast)
-  CARGO_PROFILE_RELEASE_LTO: fat
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
-  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
-  CARGO_PROFILE_RELEASE_STRIP: symbols
-
 jobs:
-  build-linux-musl:
-    name: Build Linux x64 (static musl)
-    runs-on: ubuntu-latest
-
+  desktop:
+    name: Rebuild and compare ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            os: ubuntu-24.04
+            suffix: linux-musl
+          - platform: windows
+            os: windows-2025
+            suffix: windows
+          - platform: macos
+            os: macos-15
+            suffix: macos-arm
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Determine version label
-        id: ver
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Cache Cargo registry and target artifacts
-        uses: actions/cache@v5
+      - uses: actions/checkout@v7
         with:
-          path: |
-            .docker-cargo/registry/index
-            .docker-cargo/registry/cache
-            .docker-cargo/git/db
-            target
-          key: release-linux-musl-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock') }}
-          restore-keys: |
-            release-linux-musl-
-
-      - name: Build static musl binaries in rust:alpine
-        run: |
-          # Mount only Cargo registry/git caches. Overlaying the whole
-          # /usr/local/cargo directory hides rustup and cargo, which live in
-          # /usr/local/cargo/bin in the official rust:alpine image.
-          mkdir -p .docker-cargo/registry .docker-cargo/git target
-          docker run --rm \
-            -v "$PWD:/src" \
-            -v "$PWD/.docker-cargo/registry:/usr/local/cargo/registry" \
-            -v "$PWD/.docker-cargo/git:/usr/local/cargo/git" \
-            -w /src \
-            -e CARGO_TERM_COLOR \
-            -e CARGO_PROFILE_RELEASE_LTO \
-            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
-            -e CARGO_PROFILE_RELEASE_OPT_LEVEL \
-            -e CARGO_PROFILE_RELEASE_STRIP \
-            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
-            rust:alpine \
-            sh -euxc '
-              apk add --no-cache musl-dev linux-headers cmake perl pkgconfig make gcc g++ git
-              export PATH="/usr/local/cargo/bin:$PATH"
-              command -v rustup
-              command -v cargo
-              rustup --version
-              cargo --version
-              rustup target add x86_64-unknown-linux-musl
-              cargo build --release --target x86_64-unknown-linux-musl --bins
-            '
-          sudo chown -R "$(id -u):$(id -g)" target .docker-cargo
-
-      - name: Verify binaries are statically linked
-        run: |
-          file target/x86_64-unknown-linux-musl/release/encollab-server
-          file target/x86_64-unknown-linux-musl/release/encollab-client
-          ! ldd target/x86_64-unknown-linux-musl/release/encollab-server 2>&1 | grep -q '=>'
-          ! ldd target/x86_64-unknown-linux-musl/release/encollab-client 2>&1 | grep -q '=>'
-
-      - name: Package split server and client tarballs
-        run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          mkdir -p dist-server dist-client stage-server stage-client
-
-          cp target/x86_64-unknown-linux-musl/release/encollab-server stage-server/
-          cp README.md LICENSE stage-server/
-          cp deploy/encollab-server.service stage-server/
-          cp deploy/install-server.sh stage-server/
-          chmod +x stage-server/install-server.sh
-          tar -C stage-server -czf "dist-server/encollab-server-${TAG}-x86_64-linux-musl.tar.gz" .
-
-          cp target/x86_64-unknown-linux-musl/release/encollab-client stage-client/
-          cp README.md LICENSE stage-client/
-          tar -C stage-client -czf "dist-client/encollab-client-${TAG}-x86_64-linux-musl.tar.gz" .
-
-      - name: Upload Linux server artifact
-        uses: actions/upload-artifact@v7
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
-          name: encollab-server-linux-musl
-          path: dist-server/*
-
-      - name: Upload Linux client artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: encollab-client-linux-musl
-          path: dist-client/*
-
-  build-windows:
-    name: Build Windows x64 (MSVC)
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Determine version label
-        id: ver
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install NASM (required by aws-lc-rs on Windows x64)
+          python-version: '3.12.10'
+      - if: matrix.platform != 'linux'
+        run: rustup toolchain install 1.101.0 --profile minimal
+      - if: matrix.platform == 'windows'
         shell: pwsh
         run: |
-          choco install nasm -y --no-progress
+          choco install nasm --version=2.16.03 -y --no-progress --allow-downgrade
           echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: release-windows-msvc
-
-      - name: Build Windows release binaries
+      - name: Verify two clean desktop builds
         shell: bash
-        run: cargo build --release --target x86_64-pc-windows-msvc --bins
-
-      - name: Package split server and client zip archives
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          New-Item -ItemType Directory -Force -Path dist-server, dist-client, stage-server, stage-client | Out-Null
-
-          Copy-Item target/x86_64-pc-windows-msvc/release/encollab-server.exe stage-server/
-          Copy-Item README.md, LICENSE stage-server/
-          Compress-Archive -Path stage-server/* -DestinationPath "dist-server/encollab-server-$tag-x86_64-windows.zip" -Force
-
-          Copy-Item target/x86_64-pc-windows-msvc/release/encollab-client.exe stage-client/
-          Copy-Item README.md, LICENSE stage-client/
-          Compress-Archive -Path stage-client/* -DestinationPath "dist-client/encollab-client-$tag-x86_64-windows.zip" -Force
-
-      - name: Upload Windows server artifact
-        uses: actions/upload-artifact@v4
+        run: bash scripts/reproduce "${{ matrix.platform }}" "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v7
         with:
-          name: encollab-server-windows
+          name: encollab-server-${{ matrix.suffix }}
           path: dist-server/*
-
-      - name: Upload Windows client artifact
-        uses: actions/upload-artifact@v4
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
         with:
-          name: encollab-client-windows
+          name: encollab-client-${{ matrix.suffix }}
           path: dist-client/*
-
-  build-macos-arm:
-    name: Build macOS ARM64 (Apple Silicon)
-    runs-on: macos-15
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Determine version label
-        id: ver
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
-            echo "tag=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Verify Apple Silicon runner
-        run: |
-          uname -a
-          test "$(uname -s)" = "Darwin"
-          test "$(uname -m)" = "arm64"
-
-      - name: Install build dependencies
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-          cmake --version
-          perl --version | head -n 1
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Cache Cargo dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: release-macos-arm
-
-      - name: Build macOS ARM release binaries
-        run: cargo build --release --target aarch64-apple-darwin --bins
-
-      - name: Verify ARM64 Mach-O binaries
-        run: |
-          file target/aarch64-apple-darwin/release/encollab-server
-          file target/aarch64-apple-darwin/release/encollab-client
-          file target/aarch64-apple-darwin/release/encollab-server | grep -q 'arm64'
-          file target/aarch64-apple-darwin/release/encollab-client | grep -q 'arm64'
-          target/aarch64-apple-darwin/release/encollab-server --help >/dev/null
-          target/aarch64-apple-darwin/release/encollab-client --help >/dev/null
-
-      - name: Package split server and client tarballs
-        run: |
-          TAG="${{ steps.ver.outputs.tag }}"
-          mkdir -p dist-server dist-client stage-server stage-client
-
-          cp target/aarch64-apple-darwin/release/encollab-server stage-server/
-          cp README.md LICENSE stage-server/
-          tar -C stage-server -czf "dist-server/encollab-server-${TAG}-aarch64-apple-darwin.tar.gz" .
-
-          cp target/aarch64-apple-darwin/release/encollab-client stage-client/
-          cp README.md LICENSE stage-client/
-          tar -C stage-client -czf "dist-client/encollab-client-${TAG}-aarch64-apple-darwin.tar.gz" .
-
-      - name: Upload macOS server artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: encollab-server-macos-arm
-          path: dist-server/*
-
-      - name: Upload macOS client artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: encollab-client-macos-arm
-          path: dist-client/*
+          if-no-files-found: error
 
   build-android:
     name: Build Android client
@@ -259,14 +61,14 @@ jobs:
       contents: read
     uses: ./.github/workflows/android.yml
     with:
-      release_label: ${{ inputs.version || github.ref_name }}
+      release_label: ${{ github.ref_name }}
     secrets:
       ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
       ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
 
   publish:
     name: Publish GitHub Release
-    needs: [build-linux-musl, build-windows, build-macos-arm, build-android]
+    needs: [desktop, build-android]
     runs-on: ubuntu-latest
 
     steps:
@@ -286,6 +88,7 @@ jobs:
 
       - name: Generate split checksums
         run: |
+          export LC_ALL=C
           for abi in arm64-v8a x86_64; do
             test -s "$(find dist-client -maxdepth 1 -name "encollab-client-*-android-$abi*.apk" -print -quit)"
           done

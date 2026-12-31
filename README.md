@@ -7,6 +7,8 @@
 
 ---
 
+See [reproducible release builds](REPRODUCIBLE.md) to rebuild and compare the desktop archives and unsigned Android APKs.
+
 ## Running with Docker
 
 Use the official images, server:

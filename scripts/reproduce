@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Run from the checkout root. Use two fresh target trees, never a previous build.
+set -euo pipefail
+export LC_ALL=C TZ=UTC CARGO_INCREMENTAL=0 SOURCE_DATE_EPOCH=315532800
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+umask 022
+platform=${1:?expected linux, windows or macos}
+work=$(mktemp -d "$PWD/target-rebuild.XXXXXXXX")
+case "$platform" in
+  linux)
+    triple=x86_64-unknown-linux-musl
+    image=rust@sha256:70509d3a25850783bcb068ad253beecda2c08c9f9cedfcb7a7afa584d70d96e0
+    mkdir -p target "$work/registry"
+    ;;
+  windows)
+    triple=x86_64-pc-windows-msvc
+    link_flag=-Clink-arg=/Brepro
+    export CL=/Brepro
+    ;;
+  macos)
+    triple=aarch64-apple-darwin
+    export MACOSX_DEPLOYMENT_TARGET=11.0 ZERO_AR_DATE=1
+    link_flag=-Clink-arg=-Wl,-no_uuid
+    ;;
+  *) exit 2 ;;
+esac
+tag=${2:?expected release tag}
+export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+for pass in first second; do
+  out="$work/$pass"
+  mkdir -p "$out/target"
+  if [[ $platform == linux ]]; then
+    docker run --rm --platform linux/amd64 \
+      -v "$PWD:/src:ro" -v "$out/target:/src/target" \
+      -v "$work/registry:/usr/local/cargo/registry" \
+      -w /src "$image" sh scripts/build-linux.sh
+  else
+    # Rust paths use native separators on Windows.
+    build=$out/target
+    root=$PWD
+    registry=${CARGO_HOME:-$HOME/.cargo}
+    if [[ $platform == windows ]]; then
+      build=$(cygpath -w "$build")
+      root=$(cygpath -w "$root")
+      registry=$(cygpath -w "$registry")
+    fi
+    # rustc uses the last matching mapping. Encode arguments separately for spaces.
+    printf -v flags '%s\037%s\037%s\037%s' "$link_flag" \
+      "--remap-path-prefix=$root=/source" "--remap-path-prefix=$registry=/cargo" \
+      "--remap-path-prefix=$build=/target"
+    CARGO_ENCODED_RUSTFLAGS="$flags" cargo +1.101.0 build --release --locked --bins --target "$triple" --target-dir "$out/target"
+  fi
+  binaries="$out/target/$triple/release"
+  if [[ $platform == linux ]]; then
+    for binary in "$binaries"/encollab-{client,server}; do
+      file "$binary"
+      if readelf -d "$binary" | grep NEEDED; then exit 1; fi
+    done
+  elif [[ $platform == macos ]]; then
+    for binary in "$binaries"/encollab-{client,server}; do
+      file "$binary" | grep arm64
+      "$binary" --help >/dev/null
+    done
+  fi
+  python3 scripts/package.py "$binaries" "$platform" "$tag" "$out/artifacts"
+done
+diff -qr "$work/first/artifacts" "$work/second/artifacts"
+cp -R "$work/first/artifacts/." .
+echo "Both builds match. Build trees retained in $work"

@@ -4,13 +4,13 @@ One Android Activity loads the existing managed UI from an in-process Rust clien
 
 ## Build from the repository root
 
-Use JDK 17, Gradle 8.9, the Android SDK (platform 35, build tools 35.0.0 and platform-tools), NDK r27c, stable Rust, CMake, Ninja, Perl and a C compiler. Set ANDROID_HOME and put Gradle, sdkmanager and adb on PATH. On Linux or macOS:
+Use JDK 17, Gradle 8.9, the Android SDK (platform 35, build tools 35.0.0 and platform-tools), NDK r27c, Rust 1.101.0, CMake, Ninja, Perl and a C compiler. Set ANDROID_HOME and put Gradle, sdkmanager and adb on PATH. On Linux or macOS:
 
 ```sh
 sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "platform-tools"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 rustup target add aarch64-linux-android x86_64-linux-android
-cargo install cargo-ndk --locked
+cargo install cargo-ndk --version =4.1.2 --locked
 gradle -p android :app:assembleDebug
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -19,7 +19,7 @@ The first build compiles the crypto dependencies for both ABIs. Android Studio c
 
 ## GitHub releases
 
-The Release workflow builds separate ARM64 and x86_64 APKs for `v*` tags and manual runs. The tag or manual label becomes the version name. The Release run number plus one becomes the version code. Both APKs are in the `encollab-client-android` and combined client artifacts, and on tagged releases with the client and combined checksums.
+The Release workflow builds separate ARM64 and x86_64 APKs for `v*` tags and manual runs. The tag or manual label becomes the version name. The version code is the commit timestamp in Unix seconds minus 1,000,000,000. Release commits must have increasing timestamps. CI compares two clean builds of each unsigned APK before signing. Both APKs are in the `encollab-client-android` and combined client artifacts, and on tagged releases with the client and combined checksums.
 
 Choose `-android-arm64-v8a.apk` for most phones or `-android-x86_64.apk` for x86_64 devices. Check with `adb shell getprop ro.product.cpu.abi`. Each APK installs independently. Android extracts the compressed native library on installation, which trades some installed storage for a smaller download. Build both locally with `gradle -p android :app:assembleRelease -PcompactApks`.
 

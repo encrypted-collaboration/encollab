@@ -8,3 +8,4 @@ test_instance_*
 config.yaml
 startclaude.sh
 .codex/
+target-rebuild.*/
