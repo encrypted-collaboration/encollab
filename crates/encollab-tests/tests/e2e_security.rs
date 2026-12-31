@@ -9,7 +9,7 @@ use encollab_proto::{
     CalendarInviteDetails, EventPayload, HlcTimestamp, IssueScalarField, RsvpStatus,
     SignedEncryptedEvent, SpaceId,
 };
-use encollab_server::{spawn_server, ServerStore};
+use encollab_server::{spawn_server, spawn_server_on, ServerStore};
 
 /// Recursively scan every byte on the server's data directory to guarantee ZERO plaintext leakage.
 fn assert_no_plaintext_on_server(server_dir: &Path, sentinels: &[&str]) {
@@ -4414,6 +4414,50 @@ async fn dual_stack_quic_first_and_tcp_http2() -> anyhow::Result<()> {
     let health_tcp = tcp.get_bytes("/v1/health").await?;
     assert_eq!(health_tcp, b"ok");
     assert_eq!(tcp.active_transport(), Some(HttpTransport::Http2));
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_ipv4_and_ipv6_bind_listens_on_both() -> anyhow::Result<()> {
+    use encollab_client::MtlsClient;
+
+    let tmp = TempDir::new()?;
+    let store = ServerStore::open(
+        &tmp.path().join("server"),
+        &[
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let running = spawn_server_on(
+        &[
+            "0.0.0.0:0".parse::<SocketAddr>()?,
+            "[::]:0".parse::<SocketAddr>()?,
+        ],
+        store,
+    )
+    .await?;
+    let port = running.local_addr.port();
+
+    assert!(
+        running.listen_addrs.iter().any(|a| a.is_ipv4() && a.port() == port),
+        "explicit dual bind must listen on IPv4, got {:?}",
+        running.listen_addrs
+    );
+    assert!(
+        running.listen_addrs.iter().any(|a| a.is_ipv6() && a.port() == port),
+        "explicit dual bind must listen on IPv6, got {:?}",
+        running.listen_addrs
+    );
+
+    let v4 = MtlsClient::new(&format!("https://127.0.0.1:{port}"), &ca_pem, None)?;
+    assert_eq!(v4.get_bytes("/v1/health").await?, b"ok");
+    let v6 = MtlsClient::new(&format!("https://[::1]:{port}"), &ca_pem, None)?;
+    assert_eq!(v6.get_bytes("/v1/health").await?, b"ok");
 
     running.shutdown();
     Ok(())

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 use encollab_crypto::ServerRole;
-use encollab_server::{spawn_server, ServerStore};
+use encollab_server::{spawn_server_on, ServerStore};
 
 #[derive(Parser)]
 #[command(
@@ -24,8 +24,11 @@ enum Commands {
     Serve {
         #[arg(long, default_value = "./data/server")]
         data_dir: PathBuf,
-        #[arg(long, default_value = "[::]:8443")]
-        bind: SocketAddr,
+        /// Listen address. Repeat or comma-separate to bind more than one socket,
+        /// for example `--bind 0.0.0.0:443,[::]:443`. Unspecified addresses also
+        /// listen on the other IP family.
+        #[arg(long, value_delimiter = ',', default_value = "[::]:8443")]
+        bind: Vec<SocketAddr>,
         #[arg(long, value_delimiter = ',', default_value = "localhost,127.0.0.1")]
         dns_names: Vec<String>,
     },
@@ -98,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
             dns_names,
         } => {
             let store = ServerStore::open(&data_dir, &dns_names)?;
-            let running = spawn_server(bind, store).await?;
+            let running = spawn_server_on(&bind, store).await?;
             println!("encollab-server running on https://{}", running.local_addr);
             for addr in &running.listen_addrs {
                 println!("  listening on {addr} (TCP HTTP/2 + QUIC/HTTP/3)");

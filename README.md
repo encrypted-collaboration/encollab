@@ -33,13 +33,15 @@ Download only the **client** or **server** archive for your platform from the **
 ```bash
 tar -xzf encollab-server-<tag>-x86_64-linux-musl.tar.gz
 sudo ./install-server.sh --dns-names your.server.example,localhost --bind [::]:8443
+# Dual-stack on HTTPS port 443:
+# sudo ./install-server.sh --dns-names your.server.example,localhost --bind 0.0.0.0:443,[::]:443
 
 # Create the initial Owner invite (run as 'encollab' to keep data permissions intact)
 sudo -u encollab /usr/local/bin/encollab-server admin \
   --data-dir /var/lib/encollab invite-create --role owner --uses 1
 ```
 
-The installer sets up a static binary at `/usr/local/bin/encollab-server`, unprivileged user `encollab`, data directory `/var/lib/encollab` (`0700`), and a hardened `encollab-server.service` (auto-adding `CAP_NET_BIND_SERVICE` if binding to port `< 1024`, e.g. `0.0.0.0:443`). On upgrade, it preserves your existing systemd unit unless you pass `--overwrite-unit`.
+The installer sets up a static binary at `/usr/local/bin/encollab-server`, unprivileged user `encollab`, data directory `/var/lib/encollab` (`0700`), and a hardened `encollab-server.service` (auto-adding `CAP_NET_BIND_SERVICE` if binding to port `< 1024`, e.g. `--bind 0.0.0.0:443,[::]:443`). On upgrade, it preserves your existing systemd unit unless you pass `--overwrite-unit`.
 
 - Status / logs: `sudo systemctl status encollab-server` · `sudo journalctl -u encollab-server -f`
 - Firewall: open TCP and UDP `8443` (or `443`). TCP carries HTTP/2 (and HTTP/1.1 WebSockets); UDP carries QUIC/HTTP/3. Do **not** terminate TLS at a reverse proxy in front of `encollab-server`; it handles TLS 1.3 + mTLS directly.
@@ -53,7 +55,7 @@ Extract `encollab-server-<tag>-x86_64-windows.zip`, then in PowerShell:
 #    (open TCP and UDP 8443 in Windows Defender Firewall if serving remote clients)
 .\encollab-server.exe serve `
   --data-dir C:\encollab\server `
-  --bind [::]:8443 `
+  --bind 0.0.0.0:8443,[::]:8443 `
   --dns-names your.server.example,localhost,127.0.0.1,::1
 
 # 2. In a second terminal, create the initial Owner invite (plaintext code printed ONCE)
@@ -241,6 +243,15 @@ Binaries are written to `target/debug/` (or `target/release/`): `encollab-server
   --data-dir ./data/server \
   --bind [::]:8443 \
   --dns-names localhost,127.0.0.1,::1
+```
+
+`--bind [::]:8443` listens on both IPv6 (`[::]:8443`) and IPv4 (`0.0.0.0:8443`). `--bind 0.0.0.0:8443` does the same. To name both sockets explicitly, including on port 443:
+
+```bash
+./target/debug/encollab-server serve \
+  --data-dir ./data/server \
+  --bind 0.0.0.0:443,[::]:443 \
+  --dns-names your.server.example,localhost,127.0.0.1,::1
 ```
 
 On first run, the server generates its OPRF secret key, internal certificate authority, and server TLS certificate inside `--data-dir`. Include your real server hostname(s) or IP(s) in `--dns-names` (comma-separated).
