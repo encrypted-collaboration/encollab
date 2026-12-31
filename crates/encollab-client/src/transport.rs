@@ -9,7 +9,7 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use tracing::{debug, trace};
+use tracing::{info, debug, trace};
 
 use encollab_crypto::tls::{
     build_client_tls_config_with_trust, parse_certs_pem, quic_client_tls_config, ServerTrust,
@@ -314,9 +314,11 @@ impl MtlsClient {
         let server_name = self.host.clone();
         let mut last_err = TransportError::Http("quic unavailable".into());
         for addr in self.resolve_addrs().await? {
+            debug!("Trying to connect via quic to {}", addr);
             let connecting = match endpoint.connect(addr, &server_name) {
                 Ok(c) => c,
                 Err(e) => {
+                    info!("Failure to connect via quic to {}: {}", addr, e);
                     last_err = TransportError::Http(format!("quic connect {addr}: {e}"));
                     continue;
                 }
@@ -330,16 +332,18 @@ impl MtlsClient {
                     tokio::spawn(async move {
                         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
                     });
-                    trace!("opened persistent h3 connection");
+                    trace!("opened persistent h3 connection to {}", addr);
                     return Ok(CachedSender::H3(H3Sender {
                         send,
                         _endpoint: endpoint,
                     }));
                 }
                 Ok(Err(e)) => {
+                    info!("Failure in quic handshake to {}: {}", addr, e);
                     last_err = TransportError::Http(format!("quic handshake {addr}: {e}"));
                 }
                 Err(_) => {
+                    info!("Timeout in quic handshake to {}", addr);
                     last_err = TransportError::Http(format!("quic handshake {addr} timed out"));
                 }
             }
