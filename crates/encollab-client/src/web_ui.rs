@@ -35,11 +35,11 @@ use crate::realtime_client::RealtimeHandle;
 const EMBED_INDEX_HTML: &str = include_str!("../../../web/index.html");
 const EMBED_ONBOARDING_HTML: &str = include_str!("../../../web/onboarding.html");
 const EMBED_APP_CSS: &str = include_str!("../../../web/app.css");
-const EMBED_APP_JS: &str = include_str!("../../../web/app.js");
-const EMBED_SHEET_JS: &str = include_str!("../../../web/sheet.js");
-const EMBED_CSP_JS: &str = include_str!("../../../web/csp.js");
+const EMBED_APP_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/web/app.js"));
+const EMBED_SHEET_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/web/sheet.js"));
+const EMBED_CSP_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/web/csp.js"));
 const EMBED_ONBOARDING_CSS: &str = include_str!("../../../web/onboarding.css");
-const EMBED_ONBOARDING_JS: &str = include_str!("../../../web/onboarding.js");
+const EMBED_ONBOARDING_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/web/onboarding.js"));
 const EMBED_FAVICON_SVG: &str = include_str!("../../../web/favicon.svg");
 
 /// Strict CSP for HTML, static assets, API, Git, setup, and error responses.

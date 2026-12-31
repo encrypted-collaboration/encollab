@@ -12,6 +12,8 @@ on:
       - .github/workflows/desktop.yml
       - scripts/reproduce
       - scripts/package.py
+      - scripts/collect_maps.py
+      - crates/encollab-client/build.rs
       - scripts/build-linux.sh
 permissions:
   contents: read
@@ -63,4 +65,9 @@ jobs:
         with:
           name: encollab-client-${{ matrix.suffix }}
           path: dist-client/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source-maps-${{ matrix.platform }}
+          path: dist-maps/*.js.map
           if-no-files-found: error
