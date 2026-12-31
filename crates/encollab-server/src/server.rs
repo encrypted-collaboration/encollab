@@ -62,6 +62,18 @@ fn bind_targets(bind_addr: SocketAddr) -> Vec<SocketAddr> {
     }
 }
 
+fn collect_bind_targets(bind_addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut targets = Vec::new();
+    for bind_addr in bind_addrs {
+        for target in bind_targets(*bind_addr) {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    targets
+}
+
 fn bind_tcp_listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
@@ -108,6 +120,17 @@ pub async fn spawn_server(
     bind_addr: SocketAddr,
     store: Arc<ServerStore>,
 ) -> anyhow::Result<RunningServer> {
+    spawn_server_on(&[bind_addr], store).await
+}
+
+/// Start the server on one or more bind addresses, for example `0.0.0.0:443` and `[::]:443`.
+pub async fn spawn_server_on(
+    bind_addrs: &[SocketAddr],
+    store: Arc<ServerStore>,
+) -> anyhow::Result<RunningServer> {
+    if bind_addrs.is_empty() {
+        anyhow::bail!("at least one bind address is required");
+    }
     let tls_cfg = build_server_tls_config(
         store.ca_cert_pem(),
         store.server_cert_pem(),
@@ -121,13 +144,19 @@ pub async fn spawn_server(
     let acceptor = TlsAcceptor::from(tls_cfg);
     let quic_server_config = quinn_server_config(quic_tls_cfg)?;
 
-    let mut targets = bind_targets(bind_addr);
+    let mut targets = collect_bind_targets(bind_addrs);
     let mut tcp_listeners = Vec::new();
     let mut listen_addrs = Vec::new();
-    let mut bound_port = bind_addr.port();
+    let mut bound_port = bind_addrs
+        .iter()
+        .map(SocketAddr::port)
+        .find(|port| *port != 0)
+        .unwrap_or(0);
+    let allow_partial =
+        targets.len() > 1 || bind_addrs.iter().any(|addr| addr.ip().is_unspecified());
 
     for mut target in targets.drain(..) {
-        if bound_port != 0 {
+        if target.port() == 0 && bound_port != 0 {
             target.set_port(bound_port);
         }
         match bind_tcp_listener(target) {
@@ -139,7 +168,7 @@ pub async fn spawn_server(
                 listen_addrs.push(local);
                 tcp_listeners.push(listener);
             }
-            Err(e) if bind_addr.ip().is_unspecified() => {
+            Err(e) if allow_partial => {
                 warn!(
                     "skipping {} listener on {}: {}",
                     if target.is_ipv6() { "IPv6" } else { "IPv4" },
@@ -152,7 +181,7 @@ pub async fn spawn_server(
     }
 
     if tcp_listeners.is_empty() {
-        anyhow::bail!("failed to bind any TCP listen address for {bind_addr}");
+        anyhow::bail!("failed to bind any TCP listen address for {bind_addrs:?}");
     }
 
     let local_addr = listen_addrs[0];
