@@ -63,7 +63,7 @@ pub struct GitCompareSummary {
     pub diff: String,
 }
 
-fn bare_repo_path(engine: &ClientEngine, team_id: &TeamId, repo_name: &str) -> PathBuf {
+pub(crate) fn bare_repo_path(engine: &ClientEngine, team_id: &TeamId, repo_name: &str) -> PathBuf {
     let clean = repo_name.trim_end_matches(".git");
     engine
         .data_dir
@@ -91,6 +91,8 @@ async fn ensure_bare_repo(path: &Path) -> anyhow::Result<()> {
 }
 
 mod pending;
+use maintenance::validate_repo_name;
+pub(crate) mod maintenance;
 use pending::{baseline, store_base, Baseline};
 pub(crate) use pending::retry_git;
 
@@ -110,7 +112,17 @@ async fn hydrate_locked(
     team_id: TeamId,
     repo_name: &str,
 ) -> anyhow::Result<(PathBuf, u64)> {
+    hydrate_mode(engine, team_id, repo_name, true).await
+}
+
+async fn hydrate_mode(
+    engine: &ClientEngine,
+    team_id: TeamId,
+    repo_name: &str,
+    allow_offline: bool,
+) -> anyhow::Result<(PathBuf, u64)> {
     let clean = repo_name.trim_end_matches(".git");
+    validate_repo_name(clean)?;
     let repo_dir = bare_repo_path(engine, &team_id, clean);
     ensure_bare_repo(&repo_dir).await?;
 
@@ -127,7 +139,7 @@ async fn hydrate_locked(
     }
     let refs = match engine.fetch_decrypted_git_refs(team_id).await {
         Ok(rows) => rows,
-        Err(e) if crate::engine::outbox::unavailable(&e) => {
+        Err(e) if allow_offline && crate::engine::outbox::unavailable(&e) => {
             anyhow::ensure!(
                 engine
                     .db
@@ -320,13 +332,24 @@ async fn flush_git(
             );
         }
 
-        // Generate a self-contained packfile for this ref
-        let rev_list = Command::new("git")
-            .arg("--git-dir")
-            .arg(repo_dir)
-            .args(["rev-list", "--objects", oid])
-            .output()
-            .await?;
+        // Each ref has its own base. Exclude only objects a fresh clone
+        // can reconstruct from this exact chain. Bound replay to 16 packs.
+        let (epoch, _) = engine.get_space_current_key(SpaceId::Team(team_id)).await?;
+        let incremental = remote_refs
+            .iter()
+            .find(|(_, s)| s.repo_name == clean && s.ref_name == ref_name)
+            .filter(|(head, s)| {
+                head.epoch == epoch && !s.pack_blobs.is_empty() && s.pack_blobs.len() < 16
+            });
+        let mut revisions = format!("{oid}\n");
+        if let Some((_, prior)) = incremental {
+            anyhow::ensure!(
+                prior.target_oid.len() == oid.len()
+                    && prior.target_oid.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid git base"
+            );
+            revisions.push_str(&format!("^{}\n", prior.target_oid));
+        }
         let mut pack_child = Command::new("git")
             .arg("--git-dir")
             .arg(repo_dir)
@@ -336,10 +359,9 @@ async fn flush_git(
             .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = pack_child.stdin.take() {
-            let _ = stdin.write_all(format!("{oid}\n").as_bytes()).await;
+            stdin.write_all(revisions.as_bytes()).await?;
         }
         let pack_out = pack_child.wait_with_output().await?;
-        let _ = rev_list;
         if !pack_out.status.success() {
             anyhow::bail!(
                 "git pack-objects failed: {}",
@@ -373,7 +395,7 @@ async fn flush_git(
             .collect();
 
         let cas = engine
-            .push_encrypted_git_pack_with_commits(
+            .publish_pack(
                 team_id,
                 clean,
                 ref_name,
@@ -381,6 +403,7 @@ async fn flush_git(
                 &pack_out.stdout,
                 &commit_entries,
                 expected_ver,
+                incremental.map(|(h, _)| h.epoch),
             )
             .await?;
         if !cas.accepted {

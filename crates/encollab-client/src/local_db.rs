@@ -213,7 +213,7 @@ impl LocalDb {
         }
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;",
         )?;
@@ -1200,6 +1200,10 @@ impl LocalDb {
             }
             EventPayload::FileDelete { path } => {
                 conn.execute(
+                    "DELETE FROM offline_pins WHERE space=? AND kind='file' AND name=?",
+                    params![space_key, path],
+                )?;
+                conn.execute(
                     "DELETE FROM live_doc_crdt WHERE space_id = ?1 AND doc_path = ?2",
                     params![space_key, path],
                 )?;
@@ -1461,7 +1465,11 @@ impl LocalDb {
                 stmt.execute(params![team_id, role, *epoch as i64])?;
             }
         }
-        tx.execute("DELETE FROM offline_keys WHERE team NOT IN (SELECT team_id FROM team_memberships)", [])?;
+        tx.execute("DELETE FROM offline_pins WHERE space LIKE 't1%' AND space NOT IN (SELECT team_id FROM team_memberships)", [])?;
+        tx.execute(
+            "DELETE FROM offline_keys WHERE team NOT IN (SELECT team_id FROM team_memberships)",
+            [],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -3682,6 +3690,17 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             server_id INTEGER, body BLOB NOT NULL, file BLOB, request BLOB,
             UNIQUE(peer,server_id));
         CREATE INDEX IF NOT EXISTS dm_pending ON dm_local(peer,local_id) WHERE server_id IS NULL;
+        CREATE TABLE IF NOT EXISTS storage_policy(id INTEGER PRIMARY KEY,cache_mib INTEGER,dm_days INTEGER);
+        INSERT OR IGNORE INTO storage_policy VALUES(1,1024,365);
+        CREATE TABLE IF NOT EXISTS offline_pins(space TEXT,kind TEXT,name TEXT,PRIMARY KEY(space,kind,name));
+        CREATE TABLE IF NOT EXISTS dm_age(id INTEGER PRIMARY KEY,saved INTEGER NOT NULL);
+        INSERT OR IGNORE INTO dm_age SELECT local_id,unixepoch() FROM dm_local WHERE server_id IS NOT NULL;
+        CREATE TRIGGER IF NOT EXISTS dm_insert_age AFTER INSERT ON dm_local WHEN NEW.server_id IS NOT NULL
+            BEGIN INSERT INTO dm_age VALUES(NEW.local_id,unixepoch()); END;
+        CREATE TRIGGER IF NOT EXISTS dm_update_age AFTER UPDATE OF server_id ON dm_local WHEN NEW.server_id IS NOT NULL
+            BEGIN INSERT OR REPLACE INTO dm_age VALUES(NEW.local_id,unixepoch()); END;
+        CREATE TRIGGER IF NOT EXISTS dm_remove_age AFTER DELETE ON dm_local
+            BEGIN DELETE FROM dm_age WHERE id=OLD.local_id; END;
         CREATE TABLE IF NOT EXISTS offline_keys (team TEXT PRIMARY KEY, sealed BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS git_outbox (
             team TEXT NOT NULL, repo TEXT NOT NULL, base BLOB NOT NULL, dirty INTEGER NOT NULL,

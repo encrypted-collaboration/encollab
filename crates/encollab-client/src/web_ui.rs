@@ -139,6 +139,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/direct/profiles", post(direct_profiles))
         .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
         .route("/api/devices/pair/qr", post(pair_qr))
+        .route("/api/storage", get(api_storage).post(api_storage_change))
         .route("/api/me", get(api_me))
         .route("/api/server-version", get(api_server_version))
         .route("/api/devices", get(api_devices))
@@ -335,6 +336,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         // Owner Admin endpoints
         .route("/api/admin/users", get(api_admin_users))
         .route("/api/admin/teams", get(api_admin_teams))
+        .route("/api/admin/storage", post(api_admin_storage))
         .route("/api/admin/role", post(api_admin_set_role))
         .route("/api/admin/user/{user_id}", delete(api_admin_delete_user))
         .route("/api/admin/team/{team_id}", delete(api_admin_delete_team))
@@ -3360,4 +3362,39 @@ async fn pair_qr(State(st): State<WebUiState>, Json(q): Json<QrAction>)
     let bytes = base64::engine::general_purpose::STANDARD.decode(&request).map_err(internal_err)?;
     let sas = encollab_crypto::Hash32::hash_domain("encollab-v1-pair-sas", &bytes).to_hex()[..8].to_uppercase();
     Ok(Json(serde_json::json!({"request":request,"sas":sas})))
+}
+
+async fn api_storage(
+    State(st): State<WebUiState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let engine = st.engine.clone();
+    Ok(Json(
+        tokio::task::spawn_blocking(move || engine.storage_report())
+            .await
+            .map_err(internal_err)?
+            .map_err(internal_err)?,
+    ))
+}
+async fn api_storage_change(
+    State(st): State<WebUiState>,
+    Json(action): Json<crate::engine::storage::StorageAction>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    st.engine
+        .change_storage(action)
+        .await
+        .map_err(internal_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_admin_storage(
+    State(st): State<WebUiState>,
+    Json(action): Json<encollab_proto::StorageAdmin>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    Ok(Json(
+        st.engine
+            .transport
+            .post_cbor("/v1/admin/storage", &action)
+            .await
+            .map_err(internal_err)?,
+    ))
 }

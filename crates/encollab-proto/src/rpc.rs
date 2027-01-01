@@ -361,6 +361,9 @@ pub struct GitRefsResponse {
 pub struct GitCasRefRequest {
     pub expected_version: u64,
     pub new_head: SignedGitRefHead,
+    /// Opaque pack hashes for reachability accounting. Legacy clients omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_chain: Option<Vec<Hash32>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -443,4 +446,15 @@ pub struct DirectSend {
     pub attachment: Option<EncryptedEnvelope>,
     pub sender_head: Hash32,
     pub recipient_head: Hash32,
+}
+
+/// Owner-only storage operations. Byte values use zero for unlimited/disabled.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StorageAdmin {
+    Report,
+    Quota { space: String, bytes: u64 },
+    Policy { grace_days: u32, warn_bytes: u64 },
+    Preview,
+    Collect,
 }

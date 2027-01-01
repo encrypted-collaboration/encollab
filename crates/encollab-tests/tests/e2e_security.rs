@@ -807,7 +807,7 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
-    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
     let (alice, _) = ClientEngine::register_with_invite(
@@ -963,6 +963,83 @@ async fn test_git_smart_http_bridge_real_git_push_and_clone() -> anyhow::Result<
 
     let cloned_content = std::fs::read_to_string(work_bob.join("secret.rs"))?;
     assert!(cloned_content.contains("GitSentinelCode99"));
+
+    let team = team_id.encode();
+    let heads = alice.fetch_decrypted_git_refs(team_id).await?;
+    assert_eq!(heads[0].1.pack_blobs.len(), 2);
+    let db = rusqlite::Connection::open(server_dir.join("server.sqlite"))?;
+    let usage = || {
+        db.query_row(
+            "SELECT bytes_used FROM teams WHERE team_id=?",
+            [&team],
+            |r| r.get::<_, u64>(0),
+        )
+    };
+    let before = usage()?;
+    store.set_storage_quota(&team, before)?;
+    let bytes = b"abc";
+    let hash = encollab_crypto::Hash32::from_hex(
+        "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
+    )?;
+    let space = SpaceId::Team(team_id);
+    assert!(store
+        .put_blob(&alice.user_id(), &space, &hash, bytes)
+        .is_err());
+    assert!(store.get_blob(&bob.user_id(), &space, &hash).is_err());
+    assert_eq!(usage()?, before);
+    store.set_storage_quota(&team, 0)?;
+    store.put_blob(&alice.user_id(), &space, &hash, bytes)?;
+    for i in 3..=17 {
+        run_git(
+            &work_alice,
+            &["commit", "--allow-empty", "-m", &format!("commit {i}")],
+        )
+        .await?;
+        run_git(&work_alice, &["push", "origin", "main"]).await?;
+    }
+    let heads = alice.fetch_decrypted_git_refs(team_id).await?;
+    assert_eq!(heads[0].1.pack_blobs.len(), 1);
+    assert_eq!(store.cleanup_packs(false)?["eligible_packs"], 0);
+    db.execute(
+        "UPDATE managed_packs SET retired=0 WHERE retired IS NOT NULL",
+        [],
+    )?;
+    let preview = store.cleanup_packs(false)?;
+    assert_eq!(preview["eligible_packs"], 16);
+    let before = usage()?;
+    let report = store.storage_report()?;
+    assert!(report["managed_git_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(store.cleanup_packs(true)?["eligible_packs"], 16);
+    assert_eq!(
+        usage()? + preview["logical_bytes"].as_u64().unwrap(),
+        before
+    );
+    assert_eq!(store.cleanup_packs(true)?["eligible_packs"], 0);
+    assert_eq!(store.get_blob(&bob.user_id(), &space, &hash)?, bytes);
+    bob.sync_space(space).await?;
+    let repo_action = |op: &str| {
+        format!(r#"{{"op":"{op}","kind":"git","space":"{team}","name":"top-secret-repo"}}"#)
+    };
+    assert!(storage_action(&bob, &repo_action("pin")).await?);
+    assert!(!storage_action(&bob, &repo_action("clear")).await?);
+    assert!(storage_action(&bob, &repo_action("rebuild")).await?);
+    assert!(storage_action(&bob, &repo_action("unpin")).await?);
+    assert!(storage_action(&bob, &repo_action("clear")).await?);
+    let action = encollab_proto::StorageAdmin::Report;
+    alice
+        .transport
+        .post_cbor_empty("/v1/admin/storage", &action)
+        .await?;
+    assert!(bob
+        .transport
+        .post_cbor_empty("/v1/admin/storage", &action)
+        .await
+        .is_err());
+    run_git(tmp.path(), &["clone", &bob_remote, "after-gc"]).await?;
+    let fresh = tmp.path().join("after-gc");
+    run_git(&fresh, &["fsck", "--full"]).await?;
+    run_git(&fresh, &["rev-parse", "--verify", "HEAD~16"]).await?;
+    assert!(fresh.join("src/nested.rs").is_file());
 
     // Verify zero plaintext code, commit message, or repo name leaked to server disk!
     alice_srv.abort();
@@ -4606,6 +4683,19 @@ async fn offline_recovery() -> anyhow::Result<()> {
     run_git(&work_alice, &["push", "-u", "origin", "main"]).await?;
 
     assert_eq!(alice.pending_count()?, 4);
+    assert!(
+        !storage_action(
+            &alice,
+            &format!(
+                r#"{{"op":"clear","kind":"git","space":"{}","name":"top-secret-repo"}}"#,
+                team_id.encode()
+            )
+        )
+        .await?
+    );
+    assert!(storage_action(&alice, r#"{"op":"compact"}"#).await?);
+    assert!(storage_action(&alice, r#"{"op":"clear_downloads"}"#).await?);
+    assert_eq!(alice.pending_count()?, 4);
     alice_srv.abort();
     let _ = alice_srv.await;
     drop(alice);
@@ -4643,6 +4733,26 @@ async fn offline_recovery() -> anyhow::Result<()> {
         "local edits"
     );
     assert_eq!(bob.download_file(space, "offline.bin").await?.1, bytes);
+    let file_action = |op: &str| {
+        format!(
+            r#"{{"op":"{op}","kind":"file","space":"{}","name":"offline.bin"}}"#,
+            team_id.encode()
+        )
+    };
+    assert!(storage_action(&bob, &file_action("pin")).await?);
+    assert!(storage_action(&bob, r#"{"op":"settings","cache_mib":0,"dm_days":30}"#).await?);
+    assert!(storage_action(&bob, r#"{"op":"clear_downloads"}"#).await?);
+    {
+        let mut reopened = ClientEngine::open_existing(&bob.data_dir, "p", String::new())?;
+        reopened.transport = offline()?;
+        assert_eq!(reopened.storage_report()?["cache_mib"], 0);
+        assert_eq!(reopened.storage_report()?["dm_days"], 30);
+        assert_eq!(reopened.download_file(space, "offline.bin").await?.1, bytes);
+    }
+    let cache = bob.data_dir.join("file-chunk-cache").join(team_id.encode());
+    assert!(cache.read_dir()?.count() > 0);
+    assert!(storage_action(&bob, &file_action("unpin")).await?);
+    assert_eq!(cache.read_dir()?.count(), 0);
     let refs = bob.fetch_decrypted_git_refs(team_id).await?;
     assert_eq!(refs.len(), 1);
     assert_eq!(refs[0].0.version, 1);
@@ -4790,6 +4900,10 @@ async fn offline_direct_restart_and_lost_receipt() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(alice.pending_count()?, 3);
+    rusqlite::Connection::open(dir.join("local.sqlite"))?
+        .execute("UPDATE dm_age SET saved=0", [])?;
+    assert!(storage_action(&alice, r#"{"op":"settings","cache_mib":5,"dm_days":1}"#).await?);
+    assert_eq!(alice.read_direct(history(b, None)).await?.len(), 4);
     drop(alice);
 
     // Deliver the saved request without recording its response on the sender.
@@ -4806,6 +4920,13 @@ async fn offline_direct_restart_and_lost_receipt() -> anyhow::Result<()> {
     alice.retry_outbox().await?;
     alice.retry_outbox().await?;
     assert_eq!(alice.pending_count()?, 0);
+    assert!(storage_action(&alice, r#"{"op":"compact"}"#).await?);
+    let cached: u64 = rusqlite::Connection::open(dir.join("local.sqlite"))?.query_row(
+        "SELECT count(*) FROM dm_local",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(cached, 3);
     let received = bob.read_direct(history(a, None)).await?;
     assert_eq!(received.len(), 4);
     assert_eq!(received[1].0, receipt.id);
@@ -4826,4 +4947,16 @@ async fn offline_direct_restart_and_lost_receipt() -> anyhow::Result<()> {
     );
     running.shutdown();
     Ok(())
+}
+
+async fn storage_action(client: &ClientEngine, body: &str) -> anyhow::Result<bool> {
+    use tower::ServiceExt;
+    let response = encollab_client::build_web_ui_router(client.clone())
+        .oneshot(
+            axum::http::Request::post("/api/storage")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_owned()))?,
+        )
+        .await?;
+    Ok(response.status().is_success())
 }

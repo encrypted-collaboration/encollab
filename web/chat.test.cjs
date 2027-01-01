@@ -47,6 +47,10 @@ const assert = require('node:assert/strict');
     }));
     let calendarQueries = 0;
     let multiple = false, workLocked = false;
+    const storage = {cache_mib:1024,dm_days:365,pending:1,directory:4096,database:2048,reusable:64,
+      dm:30,pending_dm:12,spaces:[{space:'t1team',label:'Home team',chunks:1000,git:2000,pending_bytes:50,
+      items:[{kind:'git',name:'waiting',pending:true,bytes:2000},{kind:'file',name:'travel.txt',bytes:600}]}]};
+    const adminOps=[];
     await page.route('**/*', async r => {
       const req = r.request(),
         u = new URL(req.url()),
@@ -81,6 +85,19 @@ const assert = require('node:assert/strict');
         return r.fulfill({json:{'':results('Home'),[second]:results('Work')}});
       }
       if (p.startsWith('/api/')) requests.push(req.method() + ' ' + p);
+      if (p === '/api/storage') {
+        if(req.method()==='GET') return r.fulfill({json:storage});
+        const x=req.postDataJSON();
+        if(x.op==='settings') storage.cache_mib=x.cache_mib;
+        if(x.op==='pin') storage.spaces[0].items[1].pinned=true;
+        return r.fulfill({status:204,body:''});
+      }
+      if (p === '/api/admin/storage') {
+        const x=req.postDataJSON();
+        adminOps.push(x);
+        return r.fulfill({json:{grace_days:7,warn_below_bytes:1024,eligible_packs:2,logical_bytes:1024,
+          spaces:[{space:'t1team',logical_bytes:2000,quota:0}]}});
+      }
       if (p === '/') return r.fulfill({
         path: 'web/' + (mode ? 'onboarding' : 'index') + '.html'
       });
@@ -161,13 +178,13 @@ const assert = require('node:assert/strict');
     });
     await page.goto('http://localhost:8050/');
     await page.waitForSelector('.brand-ver:has-text("Client v")');
-    assert.equal(await page.locator('#serverVersion, #wsStatus').count(), 0);
-    assert.equal(await page.locator('.sidebar-footer').count(), 1);
+    assert.equal(await page.locator('#serverVersion, #wsStatus, .sidebar-footer').count(), 0);
     assert(await page.isHidden('#outboxStatus'));
     assert.equal((await page.locator('.brand-ver').textContent()).includes('Server'), false);
-    await page.waitForSelector('.workspace-group small:has-text("v1.2.3")');
+    await page.waitForSelector('.workspace-group small:has-text("home.example · v1.2.3")');
     await page.waitForSelector('.workspace-group small:has-text("Connected")');
     await page.waitForSelector('#accountLink:has-text("Connected")');
+    await page.waitForFunction(() => typeof window.sock?.onmessage === 'function');
     const outbox = (payload, attention = false) => page.evaluate(frame =>
       sock.onmessage({data: JSON.stringify(frame)}), {kind:'outbox', payload, attention});
     await outbox(2);
@@ -542,10 +559,31 @@ const assert = require('node:assert/strict');
     assert.equal(await page.inputValue('#sheetFormulaBar'),"=SUM('Quarter One'!A1:A2)");
     await page.evaluate(() => clearDocDirty());
     console.log('Sheet file menu and rename passed');
+    await page.click('[data-tab=storage]');
+    await page.waitForSelector('#storagePanel');
+    await page.fill('#storageSearch','waiting');
+    assert(await page.locator('.storage-item button:has-text("Clear cache")').isDisabled());
+    await page.fill('#storageSearch','travel');
+    await page.click('.storage-item button:has-text("Pin offline")');
+    await page.waitForFunction(()=>!document.querySelector('#storagePanel').inert);
+    await page.fill('#storageSearch','travel');
+    await page.waitForSelector('.storage-item button:has-text("Unpin")');
+    await page.fill('[name=cache_mib]','256');
+    await page.click('#cacheSettings button');
+    await page.waitForFunction(()=>document.querySelector('[name=cache_mib]').defaultValue==='256');
+    await page.click('#inspectDisk');
+    await page.click('#previewCleanup');
+    await page.waitForSelector('#modalBody:has-text("2 eligible packs")');
+    await page.click('#modalBody button:has-text("Cancel")');
+    assert.deepEqual(adminOps.map(x=>x.op),['report','preview']);
+    await page.fill('input[name=quota]','10');
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/admin/storage')),page.click('button:has-text("Set quota")')]);
+    assert.deepEqual(adminOps[2],{op:'quota',space:'t1team',bytes:10485760});
+    console.log('Storage settings, protected Git cache, pins, dry run and quota passed');
     multiple = true;
     await page.goto('http://localhost:8050/');
     await page.waitForSelector('.workspace-group:has-text("Work team")');
-    await page.waitForSelector('.workspace-group:has-text("Home") small:has-text("v1.2.3")');
+    await page.waitForSelector('.workspace-group:has-text("Home") small:has-text("home.example · v1.2.3")');
     await page.waitForSelector('.workspace-group:has-text("Work") small:has-text("unavailable")');
     await page.waitForSelector('.workspace-group:has-text("Work") small:has-text("Offline")');
     await page.waitForSelector('#accountLink:has-text("Connected")');

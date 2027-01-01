@@ -142,6 +142,14 @@ ROUTE_DOCS = {
         "group": "Identity and devices",
         "doc": "Returns the active account server's version as a JSON string, or null if unavailable. The version in `/api/me` identifies the local client.",
     },
+    "/api/storage": {
+        "methods":["GET","POST"],"group":"Identity and devices",
+        "doc":"GET local account sizes, pending work, settings and space items. POST `{op: settings, cache_mib, dm_days}`, `{op: compact}`, `{op: clear_downloads}`, or `{op, space, kind, name}` for pin/unpin (file or git) and clear/rebuild (git). Zero means no unpinned downloads or indefinite DM retention. Pending pushes block Git eviction. Returns 204.",
+    },
+    "/api/admin/storage": {
+        "methods":["POST"],"group":"Owner admin",
+        "doc":"Owner only. POST `{op: report}`, `{op: quota, space, bytes}`, `{op: policy, grace_days, warn_bytes}`, `{op: preview}` or `{op: collect}`. Zero disables quotas or warnings. Collection rechecks eligible Git packs and removes them permanently.",
+    },
     "/api/me": {
         "methods": ["GET"],
         "group": "Identity and devices",

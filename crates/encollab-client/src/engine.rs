@@ -12,6 +12,7 @@ use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 mod projection;
 mod direct;
 pub(crate) mod outbox;
+pub(crate) mod storage;
 use outbox::unavailable;
 
 // Scoped to one local HTTP write. Never included in the signed event or replay.
@@ -497,6 +498,7 @@ impl ClientEngine {
             Some((&ks.client_cert_pem, &ks.client_key_pem)),
         )?);
         let db = Arc::new(LocalDb::open(&data_dir.join("local.sqlite"))?);
+        let (limit, pins) = storage::cache_config(&db)?;
         let (ui_tx, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
@@ -516,6 +518,8 @@ impl ClientEngine {
             file_chunk_cache: Arc::new(Mutex::new(FileChunkCache::open(
                 data_dir,
                 FILE_CHUNK_SIZE + FILE_CHUNK_TAG_SIZE,
+                limit,
+                pins,
             ))),
             ui_tx,
             account_feed: None,
@@ -3590,13 +3594,31 @@ impl ClientEngine {
     {
         let engine = self.clone();
         tokio::spawn(async move {
+            let mut maintenance: Option<tokio::task::JoinHandle<()>> = None;
+            let mut next_maintenance = Instant::now();
             let mut retry: Option<tokio::task::JoinHandle<()>> = None;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tick.tick().await;
                 if !still_active() {
-                    if let Some(task) = retry { task.abort(); }
+                    if let Some(task) = retry {
+                        task.abort();
+                    }
+                    if let Some(task) = maintenance {
+                        task.abort();
+                    }
                     break;
+                }
+                if Instant::now() >= next_maintenance
+                    && maintenance.as_ref().is_none_or(|t| t.is_finished())
+                {
+                    next_maintenance = Instant::now() + Duration::from_secs(3600);
+                    let client = engine.clone();
+                    maintenance = Some(tokio::spawn(async move {
+                        if let Err(e) = client.maintain_storage().await {
+                            tracing::warn!("local storage maintenance: {e}");
+                        }
+                    }));
                 }
                 if retry.as_ref().is_none_or(|task| task.is_finished()) {
                     let client = engine.clone();
@@ -4325,8 +4347,36 @@ impl ClientEngine {
         commit_entries: &[(String, String)],
         expected_version: u64,
     ) -> anyhow::Result<GitCasRefResponse> {
+        self.publish_pack(
+            team_id,
+            repo_name,
+            ref_name,
+            target_oid,
+            pack_bytes,
+            commit_entries,
+            expected_version,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_pack(
+        &self,
+        team_id: TeamId,
+        repo_name: &str,
+        ref_name: &str,
+        target_oid: &str,
+        pack_bytes: &[u8],
+        commit_entries: &[(String, String)],
+        expected_version: u64,
+        base_epoch: Option<u32>,
+    ) -> anyhow::Result<GitCasRefResponse> {
         self.refresh_team(&team_id).await?;
         let (epoch, ptk) = self.get_space_current_key(SpaceId::Team(team_id)).await?;
+        anyhow::ensure!(
+            base_epoch.is_none_or(|e| e == epoch),
+            "team epoch changed during packing, retry"
+        );
         let git_wrap_key = ptk.derive_subkey("encollab-v1-git-wrap");
         let git_name_key = self
             .get_space_key_for_epoch(SpaceId::Team(team_id), 1)
@@ -4342,7 +4392,11 @@ impl ClientEngine {
 
         self.transport
             .put_bytes(
-                &format!("/v1/blob/{}/{}", team_id.encode(), blob_hash.to_hex()),
+                &format!(
+                    "/v1/blob/{}/{}?git=true",
+                    team_id.encode(),
+                    blob_hash.to_hex()
+                ),
                 pack_cbor.clone(),
             )
             .await?;
@@ -4358,15 +4412,26 @@ impl ClientEngine {
         let ref_name_hash =
             Hash32(*blake3::keyed_hash(git_name_key.as_bytes(), ref_name.as_bytes()).as_bytes());
 
-        // Preserve prior packs for this ref so clones receive full object history
+        // Incremental packs depend on the verified predecessor chain.
         let refs = self.fetch_decrypted_git_refs(team_id).await?;
         let floor = refs.iter()
             .filter(|(head, _)| head.author_device_id == self.device_id())
-            .map(|(head, _)| head.author_seq).max().unwrap_or(0);
-        let mut pack_blobs = refs.into_iter()
-            .find(|(_, st)| st.repo_name == repo_name && st.ref_name == ref_name)
-            .map(|(_, st)| st.pack_blobs)
-            .unwrap_or_default();
+            .map(|(head, _)| head.author_seq)
+            .max()
+            .unwrap_or(0);
+        let mut pack_blobs = if base_epoch.is_some() {
+            let (head, state) = refs
+                .into_iter()
+                .find(|(_, s)| s.repo_name == repo_name && s.ref_name == ref_name)
+                .ok_or_else(|| anyhow::anyhow!("missing Git base"))?;
+            anyhow::ensure!(
+                head.version == expected_version && head.epoch == epoch,
+                "Git base changed"
+            );
+            state.pack_blobs
+        } else {
+            Vec::new()
+        };
 
         pack_blobs.push(EncryptedPackRef {
             blob_hash,
@@ -4422,6 +4487,7 @@ impl ClientEngine {
                 &GitCasRefRequest {
                     expected_version,
                     new_head: head,
+                    pack_chain: Some(ref_state.pack_blobs.iter().map(|p| p.blob_hash).collect()),
                 },
             )
             .await?;

@@ -884,6 +884,7 @@ function computeCurrentHash() {
     return `#/${sp}/git/${encodeURIComponent(state.activeRepo)}/tree/${encodeURIComponent(state.activeGitBranch || 'HEAD')}${tp}`;
   }
   if (state.tab === 'contacts') return `#/${sp}/contacts`;
+  if (state.tab === 'storage') return `#/${sp}/storage`;
   if (state.tab === 'security') return `#/${sp}/security`;
   return `#/${sp}/chat/general`;
 }
@@ -1034,7 +1035,7 @@ async function applyHashRoute(href) {
         }
       }
       await render();
-    } else if (kind === 'contacts' || kind === 'security') {
+    } else if (kind === 'contacts' || kind === 'security' || kind === 'storage') {
       state.tab = kind;
       await render();
     } else {
@@ -2147,6 +2148,7 @@ async function render() {
     else if (state.tab === 'files') await renderFiles(el);
     else if (state.tab === 'git') await renderGit(el);
     else if (state.tab === 'contacts') await renderContacts(el);
+    else if (state.tab === 'storage') await renderStorage(el);
     else if (state.tab === 'security') await renderSecurity(el);
     else if (state.tab === 'admin') await renderAdmin(el);
   } catch (e) {
@@ -7381,3 +7383,150 @@ async function showAccountView(view) {
 }
 
 init();
+
+const storageBytes = n => n == null ? 'Unknown' : n >= 2**30 ? (n/2**30).toFixed(2)+' GiB' : formatTransferBytes(n);
+function storageMetrics(rows) {
+  return '<div class="storage-metrics">'+rows.map(([label,value])=>
+    `<div><span class="muted">${esc(label)}</span><strong>${esc(storageBytes(value))}</strong></div>`).join('')+'</div>';
+}
+
+async function renderStorage(el, focusSpace) {
+  const version = viewVersion;
+  const data = await api('/api/storage');
+  if (version !== viewVersion || state.tab !== 'storage') return;
+  const total = key => data.spaces.reduce((n,s)=>n+s[key],0);
+  const owner = state.me.server_role==='owner';
+  el.innerHTML = `<div id="storagePanel">
+    <section class="card">
+      <div class="row-wrap"><h4>On this device · ${esc(state.me.display_name)}</h4>
+      <span class="pill ${data.pending?'warn':'ok'}">${data.pending?data.pending+' pending sync':'Up to date locally'}</span>
+      <button class="sm" id="storageRefresh">Refresh</button></div>
+      ${storageMetrics([['Account folder',data.directory],['SQLite database',data.database],['Reusable in database',data.reusable],['File cache',total('chunks')],['Git caches',total('git')],['Saved DMs',data.dm]])}
+      <p class="muted">DMs and ${storageBytes(total('pending_bytes')+data.pending_dm)} of queued data are inside the database. Pending Git pushes stay in the Git cache.</p>
+      <div class="row-wrap"><button id="clearDownloads">Clear unpinned downloads</button><button id="compactDb">Compact database</button></div>
+    </section>
+    <section class="card">
+      <h4>Offline storage</h4>
+      <form class="storage-settings" id="cacheSettings">
+        <label>File cache (MiB)<input required type="number" min="0" max="1048576" name="cache_mib" value="${data.cache_mib}"></label>
+        <label>Keep DMs locally (days)<input required type="number" min="0" max="36500" name="dm_days" value="${data.dm_days}"></label>
+        <button class="primary">Save settings</button>
+      </form>
+      <p class="muted">Zero disables unpinned file caching or keeps DMs indefinitely. Pinned files can exceed the cache limit. Expired messages can be fetched again online.</p>
+    </section>
+    <section class="card"><h4>Files and repositories</h4>
+      <p class="muted">Pin to keep a local copy. File sizes show the full document size. Repository sizes show local disk use.</p>
+      <input id="storageSearch" type="search" placeholder="Filter by file or repository name" aria-label="Filter storage items">
+      <div id="storageSpaces"></div>
+    </section>
+    ${owner?'<section class="card"><h4>Server storage</h4><div id="serverStorage"><button id="inspectDisk">Load server usage and quotas</button></div></section>':''}
+  </div>`;
+  const panel=el.querySelector('#storagePanel');
+  const refresh = space => renderStorage(el,space).catch(e=>toast(e.message,true));
+  const change = async body => {
+    if (!panel.isConnected || panel.inert) return;
+    panel.inert=true;
+    try {
+      await api('/api/storage',{method:'POST',body:JSON.stringify(body)});
+      if (panel.isConnected) await refresh(body.space);
+      toast('Storage updated');
+    } catch(e) { toast(e.message,true); }
+    finally { panel.inert=false; }
+  };
+  panel.querySelector('#storageRefresh').onclick=()=>refresh();
+  panel.querySelector('#cacheSettings').onsubmit=e=>{
+    e.preventDefault();
+    const fields=new FormData(e.target);
+    const action={op:'settings',cache_mib:Number(fields.get('cache_mib')),dm_days:Number(fields.get('dm_days'))};
+    if (action.dm_days && (!data.dm_days || action.dm_days<data.dm_days))
+      openConfirmModal('Shorten local retention?', 'Older cached DMs will be removed from this device. Conversations with pending sends are protected.', 'Save settings',()=>change(action));
+    else change(action);
+  };
+  panel.querySelector('#clearDownloads').onclick=()=>openConfirmModal('Clear downloads?', 'Unpinned files will need to be downloaded again. Pending uploads are preserved.', 'Clear downloads',()=>change({op:'clear_downloads'}));
+  panel.querySelector('#compactDb').onclick=()=>openConfirmModal('Compact the local database?', 'This can temporarily pause local writes and requires free disk space. Pending changes are preserved.', 'Compact',()=>change({op:'compact'}));
+  const search=panel.querySelector('#storageSearch');
+  function draw() {
+    const q=search.value.toLowerCase();
+    const list=panel.querySelector('#storageSpaces');
+    list.replaceChildren();
+    for (const s of data.spaces) {
+      const items=s.items.filter(i=>i.name.toLowerCase().includes(q));
+      if (q && !items.length) continue;
+      const group=document.createElement('details');
+      group.open=!!q || s.space===(focusSpace||state.space);
+      group.innerHTML=`<summary>${esc(s.label)} <span class="muted"> · ${storageBytes(s.chunks)} cached · ${storageBytes(s.git)} Git · ${storageBytes(s.pending_bytes)} queued</span></summary>`;
+      list.append(group);
+      if (!items.length) group.append('No files or repositories');
+      for (const item of items) {
+        const row=document.createElement('div');
+        row.className='storage-item';
+        row.innerHTML=`<div><b>${esc(item.name)}</b><br><span class="muted">${item.kind==='git'?'Git':'File'} · ${storageBytes(item.bytes)}${item.pending?' · Pending push':''}${item.pinned?' · Pinned':''}</span></div>`;
+        function action(op,label,confirm) {
+          const btn=document.createElement('button');
+          btn.className='sm';
+          btn.type='button';
+          btn.textContent=label;
+          btn.disabled=item.pending && op!=='unpin';
+          const run=()=>change({op,space:s.space,name:item.name,kind:item.kind});
+          btn.onclick=()=>confirm ? openConfirmModal(label+'?',confirm,label,run) : run();
+          row.append(btn);
+        }
+        if (item.pinned) action('unpin','Unpin');
+        else action('pin','Pin offline');
+        if (item.kind==='git') {
+          if (!item.pinned) action('clear','Clear cache','The next checkout will need a server connection.');
+          action('rebuild','Rebuild','Download a fresh local copy from the server. This may require extra space.');
+        }
+        group.append(row);
+      }
+    }
+    if (!list.childElementCount) list.textContent='No matching files or repositories';
+  }
+  search.oninput=draw;
+  draw();
+  if (owner) panel.querySelector('#inspectDisk').onclick=()=>serverStorage(panel.querySelector('#serverStorage'));
+}
+
+async function serverStorage(root) {
+  const request = data => api('/api/admin/storage',{method:'POST',body:JSON.stringify(data)});
+  root.textContent='Reading server storage…';
+  try {
+    const d=await request({op:'report'});
+    if (!root.isConnected) return;
+    root.innerHTML=`
+      ${d.low_disk?'<div class="alert-banner">Free space is below the server warning threshold.</div>':''}
+      ${storageMetrics([['Data directory',d.directory_bytes],['Free on disk',d.free_bytes],['Blob files',d.blob_files_bytes],['Database',d.database_bytes],['Managed Git packs',d.managed_git_bytes],['Snapshot blobs',d.snapshot_blob_bytes],['Encrypted events',d.encrypted_event_bytes],['Direct messages',d.dm_bytes],['Inbox',d.inbox_bytes]])}
+      <p class="muted">Git and snapshots are included in blob storage. Events include channel messages. Older Git packs may be unclassified.</p>
+      <form class="storage-settings"><label>Keep old Git packs (days)<input name="days" required type="number" min="1" max="36500" value="${d.git_grace_days}"></label>
+      <label>Low disk warning (MiB)<input name="warn" required type="number" min="0" max="1073741824" value="${Math.ceil(d.warn_below_bytes/2**20)}"></label>
+      <button>Save server policy</button></form>
+      <p><button id="previewCleanup">Preview Git cleanup</button></p>
+      <h4>Logical quotas</h4><p class="muted">Set a limit per user or team in MiB. Zero removes the limit. Lowering a limit blocks new storage without removing existing content.</p>
+      <div id="quotaRows"></div>`;
+    const save=async body=>{
+      try {await request(body); toast('Server storage updated'); if(root.isConnected) await serverStorage(root);}
+      catch(e){toast(e.message,true);}
+    };
+    root.querySelector('form').onsubmit=e=>{
+      e.preventDefault();
+      const form=new FormData(e.target);
+      save({op:'policy',grace_days:Number(form.get('days')),warn_bytes:Number(form.get('warn'))*2**20});
+    };
+    root.querySelector('#previewCleanup').onclick=async()=>{
+      try {
+        const p=await request({op:'preview'});
+        if (!p.eligible_packs) return toast('No Git packs eligible for cleanup');
+        openConfirmModal('Collect unused Git packs?',`${p.eligible_packs} eligible packs · ${storageBytes(p.logical_bytes)} logical storage. Shared bytes may remain on disk. Eligibility is checked again when cleanup runs.`,'Collect packs',()=>save({op:'collect'}));
+      } catch(e){toast(e.message,true);}
+    };
+    for (const row of d.spaces) {
+      const form=document.createElement('form');
+      form.className='storage-item';
+      form.innerHTML=`<div class="mono">${esc(row.space)}<br>${storageBytes(row.logical_bytes)} used · ${row.quota?storageBytes(row.quota):'Unlimited'}</div>
+        <input name="quota" aria-label="Quota in MiB for ${esc(row.space)}" type="number" min="0" max="1073741824" required value="${Math.ceil((row.quota||0)/2**20)}">
+        <button class="sm">Set quota</button>`;
+      form.onsubmit=e=>{e.preventDefault(); save({op:'quota',space:row.space,bytes:Number(new FormData(form).get('quota'))*2**20});};
+      root.querySelector('#quotaRows').append(form);
+    }
+  } catch(e){root.textContent='Server storage unavailable. '+e.message;}
+}

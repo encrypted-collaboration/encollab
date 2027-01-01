@@ -77,6 +77,8 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/direct` |
 | `POST` | `/api/direct` |
 | `POST` | `/api/devices/pair/qr` |
+| `GET` | `/api/storage` |
+| `POST` | `/api/storage` |
 | `GET` | `/api/me` |
 | `GET` | `/api/server-version` |
 | `GET` | `/api/devices` |
@@ -166,6 +168,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/spaces/{space_id}/prs/{pr_id}/close` |
 | `GET` | `/api/admin/users` |
 | `GET` | `/api/admin/teams` |
+| `POST` | `/api/admin/storage` |
 | `POST` | `/api/admin/role` |
 | `DELETE` | `/api/admin/user/{user_id}` |
 | `DELETE` | `/api/admin/team/{team_id}` |
@@ -254,6 +257,10 @@ GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profil
 #### `POST` `/api/devices/pair/qr`
 
 POST `{op: create}` for a 180-second QR matrix. Poll with `{op: peek, token}`. Compare the SAS before submitting `{op: approve, token, request}`. Treat token and sealed approval as sensitive.
+
+#### `GET`, `POST` `/api/storage`
+
+GET local account sizes, pending work, settings and space items. POST `{op: settings, cache_mib, dm_days}`, `{op: compact}`, `{op: clear_downloads}`, or `{op, space, kind, name}` for pin/unpin (file or git) and clear/rebuild (git). Zero means no unpinned downloads or indefinite DM retention. Pending pushes block Git eviction. Returns 204.
 
 #### `GET` `/api/me`
 
@@ -593,6 +600,10 @@ Owner-only. Lists server users.
 #### `GET` `/api/admin/teams`
 
 Owner-only. Lists server teams.
+
+#### `POST` `/api/admin/storage`
+
+Owner only. POST `{op: report}`, `{op: quota, space, bytes}`, `{op: policy, grace_days, warn_bytes}`, `{op: preview}` or `{op: collect}`. Zero disables quotas or warnings. Collection rechecks eligible Git packs and removes them permanently.
 
 #### `POST` `/api/admin/role`
 

@@ -43,6 +43,22 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum AdminCommands {
+    /// Report disk usage, logical charges, quotas and available bytes.
+    Storage,
+    /// Set a user or team quota, in bytes. Zero removes the quota.
+    Quota { space: String, bytes: u64 },
+    /// Configure pack retention and the low disk space warning.
+    StoragePolicy {
+        #[arg(long)]
+        grace_days: Option<u32>,
+        #[arg(long)]
+        warn_bytes: Option<u64>,
+    },
+    /// Preview collection of unused Git packs. Specify --apply to reclaim space.
+    StorageCleanup {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Generate a new OPRF-backed invite code (plaintext printed once and discarded).
     InviteCreate {
         #[arg(long, value_enum, default_value = "ordinary")]
@@ -101,6 +117,19 @@ async fn main() -> anyhow::Result<()> {
             dns_names,
         } => {
             let store = ServerStore::open(&data_dir, &dns_names)?;
+            let maintenance = store.clone();
+            tokio::spawn(async move {
+                loop {
+                    let s = maintenance.clone();
+                    if let Err(e) = tokio::task::spawn_blocking(move || s.storage_maintenance())
+                        .await
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e).into()))
+                    {
+                        tracing::warn!("storage maintenance failed: {e}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                }
+            });
             let running = spawn_server_on(&bind, store).await?;
             println!("encollab-server running on https://{}", running.local_addr);
             for addr in &running.listen_addrs {
@@ -113,6 +142,18 @@ async fn main() -> anyhow::Result<()> {
             let dns = vec!["localhost".to_string(), "127.0.0.1".to_string()];
             let store = ServerStore::open(&data_dir, &dns)?;
             match action {
+                AdminCommands::Storage => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&store.storage_report()?)?
+                ),
+                AdminCommands::Quota { space, bytes } => store.set_storage_quota(&space, bytes)?,
+                AdminCommands::StoragePolicy {
+                    grace_days,
+                    warn_bytes,
+                } => store.storage_policy(grace_days, warn_bytes)?,
+                AdminCommands::StorageCleanup { apply } => {
+                    println!("{}", store.cleanup_packs(apply)?)
+                }
                 AdminCommands::InviteCreate {
                     role,
                     uses,
@@ -144,7 +185,10 @@ async fn main() -> anyhow::Result<()> {
                     println!("Deleted {} invite(s).", store.admin_delete_invite(&id)?);
                 }
                 AdminCommands::InviteDeleteExpired => {
-                    println!("Deleted {} expired invite(s).", store.admin_delete_expired_invites()?);
+                    println!(
+                        "Deleted {} expired invite(s).",
+                        store.admin_delete_expired_invites()?
+                    );
                 }
                 AdminCommands::CaCert => {
                     print!("{}", store.ca_cert_pem());
