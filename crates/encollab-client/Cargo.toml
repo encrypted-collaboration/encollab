@@ -53,3 +53,6 @@ rqrr = { version = "0.10", default-features = false }
 [dev-dependencies]
 encollab-server = { path = "../encollab-server" }
 tempfile = "3"
+
+[build-dependencies]
+oxc = { version = "=0.165.1", features = ["codegen", "mangler"] }

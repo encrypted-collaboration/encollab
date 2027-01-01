@@ -25,12 +25,13 @@ case "$platform" in
   *) exit 2 ;;
 esac
 tag=${2:?expected release tag}
+export ENCOLLAB_RELEASE_TAG="$tag"
 export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 for pass in first second; do
   out="$work/$pass"
   mkdir -p "$out/target"
   if [[ $platform == linux ]]; then
-    docker run --rm --platform linux/amd64 \
+    docker run --rm --platform linux/amd64 -e ENCOLLAB_RELEASE_TAG \
       -v "$PWD:/src:ro" -v "$out/target:/src/target" \
       -v "$work/registry:/usr/local/cargo/registry" \
       -w /src "$image" sh scripts/build-linux.sh
@@ -62,6 +63,9 @@ for pass in first second; do
       "$binary" --help >/dev/null
     done
   fi
+  client="$binaries/encollab-client"
+  if [[ $platform == windows ]]; then client+=.exe; fi
+  python3 scripts/collect_maps.py "$out/target" "$tag" "$out/artifacts/dist-maps" "$client"
   python3 scripts/package.py "$binaries" "$platform" "$tag" "$out/artifacts"
 done
 diff -qr "$work/first/artifacts" "$work/second/artifacts"

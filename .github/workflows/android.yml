@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - 'android/**'
+      - 'crates/encollab-client/build.rs'
       - '.github/workflows/android.yml'
   workflow_dispatch:
   workflow_call:
@@ -57,6 +58,7 @@ jobs:
           LABEL: ${{ inputs.release_label }}
         run: |
           LABEL=${LABEL:-ci}
+          export ENCOLLAB_RELEASE_TAG="$LABEL"
           [[ "$LABEL" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]] || { echo "Invalid release label"; exit 1; }
           SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
           export SOURCE_DATE_EPOCH
@@ -68,6 +70,7 @@ jobs:
             export CARGO_TARGET_DIR="$RUNNER_TEMP/native-$pass"
             gradle -p android :app:clean :app:assembleRelease --no-build-cache --rerun-tasks \
               -PcompactApks --stacktrace "-PencollabVersionName=$LABEL" "-PencollabVersionCode=$version_code"
+            python3 scripts/collect_maps.py "$CARGO_TARGET_DIR" "$LABEL" dist-maps
             for abi in arm64-v8a x86_64; do
               apk="app-$abi-release-unsigned.apk"
               if [[ $pass == first ]]; then
@@ -77,6 +80,12 @@ jobs:
               fi
             done
           done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: source-maps-android
+          path: dist-maps/*.js.map
+          if-no-files-found: error
 
       - name: Check release architectures, compression and download sizes
         run: |

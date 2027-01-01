@@ -89,6 +89,10 @@ const assert = require('node:assert/strict');
       }
       let json = [];
       if (p.endsWith('/channel_notifications')) json = req.postDataJSON().mode;
+      if (p === '/api/server-version') return r.fulfill({
+        contentType: 'application/json',
+        body: JSON.stringify(other ? '2.0.0-rc.1' : multiple ? null : '1.2.3')
+      });
       if (p === '/api/me') json = {
         user_id: other?'u1work':'u1me',
         display_name: 'Me',
@@ -138,6 +142,7 @@ const assert = require('node:assert/strict');
       });
     });
     await page.goto('http://localhost:8050/');
+    await page.waitForSelector('#serverVersion:has-text("Server v1.2.3")');
     await page.waitForSelector('#chatIn');
     await page.fill('#chatIn', 'Hi @bo');
     await page.waitForSelector('#refAcPopup .active');
@@ -447,6 +452,7 @@ const assert = require('node:assert/strict');
     console.log('Sheet file menu and rename passed');
     multiple = true;
     await page.goto('http://localhost:8050/');
+    await page.waitForSelector('#serverVersion:has-text("Server version unavailable")');
     await page.waitForSelector('.workspace-group:has-text("Work team")');
     assert.equal(await page.locator('.workspace-link:visible').count(),4);
     await page.evaluate(base=>accountSocket.onmessage({data:JSON.stringify({
@@ -522,6 +528,8 @@ const assert = require('node:assert/strict');
     await page.waitForURL('**'+second+'/#/t1team/chat/general');
     await page.waitForSelector('#accountIndicator:has-text("work.example")');
     await page.waitForSelector('#chatIn');
+    await page.waitForSelector('#serverVersion:has-text("Server v2.0.0-rc.1")');
+    assert(scoped.includes(second+'/api/server-version'));
     assert(scoped.includes(second+'/api/me'));
     assert(scoped.every(p=>p.startsWith(second+'/api/')),JSON.stringify(scoped));
     assert((await page.evaluate(()=>gitCloneUrlFor('repo'))).includes(second+'/git/t1team/'));

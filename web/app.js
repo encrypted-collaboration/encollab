@@ -1125,6 +1125,7 @@ function connectLocalWs() {
   const badge = document.getElementById('wsStatus');
   ws.onopen = () => {
     if (localConnectedOnce) {
+      refreshServerVersion();
       refreshAllRefs();
       if (!state.docDirty && !state.editingMsgId) render();
     }
@@ -1833,9 +1834,17 @@ function bindChrome() {
   });
 }
 
+async function refreshServerVersion() {
+  const label = document.getElementById('serverVersion');
+  const version = await api('/api/server-version').catch(() => null);
+  label.textContent = typeof version === 'string' && version
+    ? 'Server v' + version : 'Server version unavailable';
+}
+
 async function init() {
   bindChrome();
   state.me = await api('/api/me');
+  refreshServerVersion();
   const title = state.me.server_role === 'ordinary' ? "You are an ordinary user on this server; you cannot create teams" : "You have elevated rights on this server and can create teams";
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +

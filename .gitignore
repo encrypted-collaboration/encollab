@@ -36,3 +36,4 @@ Thumbs.db
 /dist-client/
 /dist-server/
 !scripts/build-linux.sh
+/dist-maps/

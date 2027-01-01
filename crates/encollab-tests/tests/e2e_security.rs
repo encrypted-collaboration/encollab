@@ -1712,6 +1712,20 @@ async fn test_local_api_csrf_auth_enforcement() -> anyhow::Result<()> {
         .await?;
     assert_eq!(r2.status(), StatusCode::OK);
 
+    // An authenticated local session can read its remote server version over mTLS.
+    let version = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/server-version")
+                .header(header::COOKIE, format!("encollab_session={token}"))
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(version.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(version.into_body(), 256).await?;
+    assert_eq!(std::str::from_utf8(&body)?, format!("{:?}", env!("CARGO_PKG_VERSION")));
+
     // Valid Bearer token MUST succeed
     let r3 = app
         .oneshot(

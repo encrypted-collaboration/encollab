@@ -47,6 +47,19 @@ jobs:
           path: dist-client
           merge-multiple: true
 
+      - name: Download source maps from each build
+        uses: actions/download-artifact@v8
+        with:
+          pattern: source-maps-*
+          path: maps
+
+      - name: Verify one set of maps works for every client
+        run: |
+          for platform in windows macos android; do
+            diff -qr maps/source-maps-linux "maps/source-maps-$platform"
+          done
+          cp maps/source-maps-linux/{app,sheet,csp,onboarding}.js.map dist-client/
+
       - name: Generate split checksums
         run: |
           export LC_ALL=C
@@ -55,9 +68,9 @@ jobs:
           done
           mkdir -p dist-release
           (cd dist-server && sha256sum encollab-server-* > SHA256SUMS-server.txt && cat SHA256SUMS-server.txt)
-          (cd dist-client && sha256sum encollab-client-* > SHA256SUMS-client.txt && cat SHA256SUMS-client.txt)
+          (cd dist-client && sha256sum encollab-client-* *.js.map > SHA256SUMS-client.txt && cat SHA256SUMS-client.txt)
           cp dist-server/* dist-client/* dist-release/
-          (cd dist-release && sha256sum encollab-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          (cd dist-release && sha256sum encollab-* *.js.map > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload server checksums and archives
         uses: actions/upload-artifact@v4
@@ -85,6 +98,8 @@ jobs:
             - **Client:** `encollab-client-<tag>-x86_64-linux-musl.tar.gz`, `encollab-client-<tag>-x86_64-windows.zip`, or `encollab-client-<tag>-aarch64-apple-darwin.tar.gz`
 
             - **Android 8+:** Choose `encollab-client-<tag>-android-arm64-v8a.apk` for most phones or `encollab-client-<tag>-android-x86_64.apk` for x86_64 devices and emulators. If the filename ends in `-unsigned.apk`, you must sign it before installation.
+
+            **JavaScript debugging:** The four `*.js.map` files contain the original sources. Load the matching map manually in DevTools if automatic retrieval is blocked.
 
             Workflow artifacts are also split: download `encollab-client` or `encollab-server` without the other binary.
 
