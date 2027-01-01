@@ -157,7 +157,7 @@ chmod +x encollab-server
   - P2P WebRTC audio/video calling with SFrame key derivation (requires `localhost` or HTTPS).
 - **Task Tracker**
   - Drag-and-drop Kanban board with customizable columns per team. Choose a saved list view to filter the cards and column counts, or select **All issues** to remove the saved filter. Quick search narrows the board further. The board remembers its selection independently of the list.
-  - **Quick search** matches case-insensitive text fragments in titles, descriptions, tags, issue keys and field values, including hidden custom fields. Punctuation is literal.
+  - **Quick search** matches case-insensitive text fragments in titles, descriptions, tags, issue keys and field values, including hidden custom fields. Punctuation is literal. Use **Any field** in an advanced filter to combine the same search with other rules and save it in a view.
   - **List view** combines Quick search with nested AND/OR groups. For example, choose OR, add an AND group for Updated < 30 days ago and Status <> Done, then add Assignee = Me outside that group. Dates compare local calendar days. Weeks begin on Monday. Relative dates and Me are evaluated when the view runs.
   - Choose **Columns**, click a column heading to sort, then name and save the view. Filters, columns, sort and saved views are local to this browser, user and workspace. Bulk actions apply only to selected visible issues.
   - Add comma-separated field names in **Team Settings** to show text inputs on new issues. Removing a field from the template keeps existing values available for filtering and sorting.

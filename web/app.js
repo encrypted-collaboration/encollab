@@ -1770,6 +1770,10 @@ function issueMatches(i, node, now) {
     return node.join === 'AND' ? node.children.every(match) : node.children.some(match);
   }
   const {field,op,values} = node;
+  if (field==='any') {
+    const hit = values.some(({value})=>issueQuickMatch(i,value.trim().toLowerCase()));
+    return op==='does not contain' ? !hit : hit;
+  }
   const raw = issueValue(i,field);
   const items = Array.isArray(raw) ? raw : [raw];
   const hit = items.some(item => values.some(({mode,value}) => {
@@ -3104,13 +3108,19 @@ function mountIssueTools(el, fields, statuses, rows) {
       ...state.spaceMembers.map(m=>[m.user_id,m.display_name])] :
       field==='status' ? statuses.map(s=>[s,s]) :
       field==='priority' ? ['Low','Medium','High'].map(p=>[p,p]) : null;
-    select(row,'Field',fields.map(k=>[k,issueLabel(k)]),field,k=>{
+    const filterFields = [['any','Any field'], ...fields.map(k=>[k,issueLabel(k)])];
+    select(row,'Field',filterFields,field,k=>{
+      if (k==='any') return Object.assign(node,issueRule(k,'contains'));
       Object.assign(node,issueRule(k,'=',ISSUE_PEOPLE.includes(k)?'me':
         k==='status'?statuses[0]:k==='priority'?'Medium':''));
     });
     const ops = ['=','<>','one of'];
-    if (!people) ops.push('>','<','>=','<=');
-    if (!choices && !date) ops.push('contains');
+    if (field==='any') {
+      ops.splice(0,2,'contains','does not contain');
+    } else {
+      if (!people) ops.push('>','<','>=','<=');
+      if (!choices && !date) ops.push('contains');
+    }
     select(row,'Comparison',ops.map(o=>[o,o]),op,v=>{
       node.op=v;
       if (v!=='one of') values.splice(1);
@@ -3131,7 +3141,8 @@ function mountIssueTools(el, fields, statuses, rows) {
         const input = document.createElement('input');
         input.type = !date?'text':entry.mode==='days'?'number':'date';
         if (input.type==='number') { input.min=0; input.max=365000; }
-        input.required = date;
+        input.required = date || field==='any';
+        if (field==='any') input.pattern = '.*\\S.*';
         input.placeholder = 'Value';
         if (field==='tags' || field.startsWith('cf:')) suggest(field,input);
         input.setAttribute('aria-label',entry.mode==='days'?'Days ago':'Value');

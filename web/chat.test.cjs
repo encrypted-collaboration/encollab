@@ -437,9 +437,19 @@ const assert = require('node:assert/strict');
     assert.deepEqual(await titles.allTextContents(),['Mine']);
     await page.click('#clearRules');
     await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
-    for (const [query,title] of [['pLeTe','Complete'], ['c++ bu','Complete'],
-      ['follow-up','Recent'], ['berl','Mine'], ['ENG-0','Older']]) {
+    const searches = [['pLeTe','Complete'], ['c++ bu','Complete'],
+      ['follow-up','Recent'], ['berl','Mine'], ['ENG-0','Older']];
+    for (const [query,title] of searches) {
       await quickSearch(query);
+      assert.deepEqual(await titles.allTextContents(),[title]);
+    }
+    await quickSearch('');
+    await page.locator('#rootGroup button').first().click();
+    await page.selectOption('[aria-label="Field"]',{label:'Any field'});
+    for (const [query,title] of searches) {
+      await page.fill('#issueRules input',query);
+      await page.click('button:has-text("Apply filters")');
+      await page.waitForFunction(()=>!loadingView);
       assert.deepEqual(await titles.allTextContents(),[title]);
     }
     await page.unroute('**/issues');
