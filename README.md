@@ -196,6 +196,7 @@ chmod +x encollab-server
 ## Architecture & Security Model
 
 ### Storage & Sync
+
 Each client keeps a **local SQLite database** (`local.sqlite`) as a deterministic materialized view of signed, epoch-encrypted immutable events and content-addressed blobs fetched from the untrusted server over TLS 1.3 (`X25519MLKEM768`) + zero-PII mTLS.
 
 - **Offline-ready & lock-free:** Concurrent edits converge deterministically via Hybrid Logical Clocks (`HlcTimestamp`) for scalar fields and `yrs` CRDTs for collaborative text.
@@ -203,11 +204,13 @@ Each client keeps a **local SQLite database** (`local.sqlite`) as a deterministi
 - **Automatic team sync:** Newly added team members receive live `TeamMembershipChanged` notifications over WebSocket when online and automatically sync team history (name, files, calendar, issues, chat, Git repos) on startup, team discovery, and calendar load.
 
 ### Threat Model & Security Invariants
+
 **What the server can see:** Bech32m IDs (`u1...` users, `d1...` devices, `t1...` teams), PQ public keys and SigChain role/membership structure, encrypted object sizes, event counts, timestamps, connection timing, and per-user/per-team byte totals.
 
 **What the server never sees:** Display names, team names, channel names, file names/paths, issue titles/descriptions/fields, calendar details, Git repo/branch names, commit messages, chat content, or plaintext invite codes.
 
 Hard invariants:
+
 1. **Zero plaintext on server:** All application content and metadata are encrypted client-side before upload.
 2. **Cryptographic write authorization:** Honest clients verify every event's author device key and Team SigChain role (`write` / `admin`) at the referenced epoch *before* decrypting or applying it.
 3. **O(1) post-removal confidentiality:** Removing a member rotates the Per-Team Key (`PTK_g -> PTK_{g+1}`), wraps `PTK_{g+1}` only to remaining members' current PUKs, wraps `PTK_g` under `PTK_{g+1}` for history, and immediately evicts the removed member's live WebSocket subscriptions and ephemeral rooms. No historical data needs re-encryption.
@@ -215,6 +218,7 @@ Hard invariants:
 5. **Local Web UI & preview isolation:** Local API routes require an `HttpOnly; SameSite=Strict` session cookie (or Bearer/Basic token for Git CLI). Uploaded `.svg` / `.html` and untrusted files are forced to `application/octet-stream` + `Content-Disposition: attachment` + `CSP: sandbox; default-src 'none'`; safe images, PDFs, and videos render inline with `X-Content-Type-Options: nosniff`.
 
 ### Cryptographic Primitives (PQ-Hybrid Suite v1)
+
 - **Hybrid KEM:** `X25519` + `ML-KEM-768` (FIPS 203), combined with `BLAKE3-KDF`.
 - **Hybrid Signatures:** `Ed25519` + `ML-DSA-65` (FIPS 204) — verification requires **both** signatures to succeed.
 - **Symmetric AEAD:** `XChaCha20-Poly1305` (256-bit key, 192-bit nonce) with AAD binding space, epoch, object type, and author.
@@ -263,6 +267,7 @@ Binaries are written to `target/debug/` (or `target/release/`): `encollab-server
 On first run, the server generates its OPRF secret key, internal certificate authority, and server TLS certificate inside `--data-dir`. Include your real server hostname(s) or IP(s) in `--dns-names` (comma-separated).
 
 #### Server Admin CLI
+
 ```bash
 # Create the initial Owner invite code (plaintext printed ONCE, never stored)
 ./target/debug/encollab-server admin --data-dir ./data/server invite-create --role owner --uses 1
@@ -297,15 +302,15 @@ On first run, the server generates its OPRF secret key, internal certificate aut
 
 Running `encollab-client` with no subcommand is the same as `serve`. The local UI opens in your browser unless you pass `--no-open`.
 
-| Flag | Env Var | Default | Description |
-|---|---|---|---|
-| `--data-dir` | — | `~/.encollab_client` | Local keystore, SQLite DB, Git cache, and encrypted file chunk cache |
-| `--bind` | — | `127.0.0.1:8080` | Bind address for Web UI & Git Smart HTTP bridge |
-| `--server-url` | `ENCOLLAB_SERVER_URL` | — | Default server URL pre-filled in onboarding UI |
-| `--ca-cert-file` | `ENCOLLAB_CA_CERT_FILE` | — | Optional CA certificate PEM for explicit CA pinning |
-| `--passphrase` | `ENCOLLAB_PASSPHRASE` | — | Optional passphrase to auto-unlock at startup |
-| `--web-dir` | `ENCOLLAB_WEB_DIR` | embedded | Serve `web/` from disk for zero-rebuild UI development |
-| `--no-open` | — | off | Do not open a browser after the local UI starts |
+| Flag             | Env Var                 | Default              | Description                                                          |
+| ---------------- | ----------------------- | -------------------- | -------------------------------------------------------------------- |
+| `--data-dir`     | —                       | `~/.encollab_client` | Local keystore, SQLite DB, Git cache, and encrypted file chunk cache |
+| `--bind`         | —                       | `127.0.0.1:8080`     | Bind address for Web UI & Git Smart HTTP bridge                      |
+| `--server-url`   | `ENCOLLAB_SERVER_URL`   | —                    | Default server URL pre-filled in onboarding UI                       |
+| `--ca-cert-file` | `ENCOLLAB_CA_CERT_FILE` | —                    | Optional CA certificate PEM for explicit CA pinning                  |
+| `--passphrase`   | `ENCOLLAB_PASSPHRASE`   | —                    | Optional passphrase to auto-unlock at startup                        |
+| `--web-dir`      | `ENCOLLAB_WEB_DIR`      | embedded             | Serve `web/` from disk for zero-rebuild UI development               |
+| `--no-open`      | —                       | off                  | Do not open a browser after the local UI starts                      |
 
 File uploads and downloads pipeline up to 16 encrypted 1 MiB chunks over the existing HTTP/3 or HTTP/2 connection. Successfully transferred ciphertext is cached in `<data-dir>/file-chunk-cache/`, keyed by space and BLAKE3 hash. The cache survives restarts and is limited to 1 GiB and 4096 entries (least recently used first); it can be deleted safely while the client is stopped. Cache reads still verify the hash and authenticate/decrypt each chunk. Decrypted file contents are not saved in this cache, and file responses instruct the browser not to store them.
 
@@ -334,34 +339,16 @@ Existing passphrase-protected clients can also enable/disable **Endpoint Auto-Un
 
 ## Working offline
 
-Open the account and sync your teams before disconnecting. Fetch files and
-Git history you need ahead of time. The client can only read content already
-available on the device, and the normal file cache can evict older downloads.
+Open the account and sync your teams before disconnecting. Fetch files and Git history you need ahead of time. The client can only read content already available on the device, and the normal file cache can evict older downloads.
 
-While the account is unlocked, you can edit documents and issues, post to
-persistent channels, upload files and push branches through the local Git
-bridge. The sidebar shows the number of pending events and Git repositories.
-A successful local save or push can still be waiting for server delivery.
-Offline team issues keep a long random numeric issue number so references
-stay valid when the server is unreachable.
+While the account is unlocked, you can edit documents and issues, post to persistent channels, upload files and push branches through the local Git bridge. The sidebar shows the number of pending events and Git repositories. A successful local save or push can still be waiting for server delivery. Offline team issues keep a long random numeric issue number so references stay valid when the server is unreachable.
 
-The client stores signed events and staged encrypted chunks in the account's
-SQLite database. It seals the last verified team keys with a key derived from
-the local keystore. Local projections and bare Git repositories contain
-plaintext, so protect the device and keep the whole account directory,
-including `git_cache`, intact. Pending work survives restart. Unlock the same
-account to resume automatic retries. Leaving the client closed pauses sync.
+The client stores signed events and staged encrypted chunks in the account's SQLite database. It seals the last verified team keys with a key derived from the local keystore. Local projections and bare Git repositories contain
+plaintext, so protect the device and keep the whole account directory, including `git_cache`, intact. Pending work survives restart. Unlock the same account to resume automatic retries. Leaving the client closed pauses sync.
 
-The client checks the remote log before resending and uploads chunks before
-publishing their file manifest. A changed team signing context, permission
-loss or a competing push can leave work pending. Check the client log for
-the affected operation. Preserve local changes before resolving conflicts.
-A Git push uses the previously observed remote version and never silently
-replaces a branch that advanced elsewhere.
+The client checks the remote log before resending and uploads chunks before publishing their file manifest. A changed team signing context, permission loss or a competing push can leave work pending. Check the client log for the affected operation. Preserve local changes before resolving conflicts. A Git push uses the previously observed remote version and never silently replaces a branch that advanced elsewhere.
 
-Direct messages, temporary chat, administration, membership changes, device
-pairing and new pull request numbers require a connection. Temporary chat
-is never written to the queue.
+Direct messages, temporary chat, administration, membership changes, device pairing and new pull request numbers require a connection. Temporary chat is never written to the queue.
 
 ## Multiple accounts and servers
 
@@ -459,18 +446,18 @@ ssh -L 8080:127.0.0.1:8080 user@client-vm
 
 ## Workspace Layout
 
-| Path | Description |
-|---|---|
-| `crates/encollab-crypto` | PQ-hybrid KEM/signatures, AEAD, Bech32m IDs, RFC 9497 OPRF (+ TLS cert channel binding), SigChains, Merkle log, TLS 1.3 / leaf-pinning / mTLS |
-| `crates/encollab-proto` | Wire RPC types, signed encrypted event payloads, HLC timestamps, universal `#/...` link parser, issue key & closing-keyword extraction |
-| `crates/encollab-server` | Zero-knowledge SQLite + blob store, OPRF invite verifier, Merkle log, Owner Admin API, RAM-only WebSocket relay & eviction |
+| Path                     | Description                                                                                                                                                                                           |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `crates/encollab-crypto` | PQ-hybrid KEM/signatures, AEAD, Bech32m IDs, RFC 9497 OPRF (+ TLS cert channel binding), SigChains, Merkle log, TLS 1.3 / leaf-pinning / mTLS                                                         |
+| `crates/encollab-proto`  | Wire RPC types, signed encrypted event payloads, HLC timestamps, universal `#/...` link parser, issue key & closing-keyword extraction                                                                |
+| `crates/encollab-server` | Zero-knowledge SQLite + blob store, OPRF invite verifier, Merkle log, Owner Admin API, RAM-only WebSocket relay & eviction                                                                            |
 | `crates/encollab-client` | Keystore (Argon2id or unlocked `0600` keyfile), TLS transport, realtime client, deterministic SQLite reducer + `yrs` CRDTs, Git Smart HTTP bridge, managed onboarding/unlock router, local Web UI API |
-| `crates/encollab-tests` | End-to-end security and collaboration integration tests |
-| `web/` | Single-page Web UI (`index.html`, `onboarding.html`, `onboarding.css`, `onboarding.js`, `app.css`, `app.js`, `sheet.js`, `csp.js`) |
-| `docs/local-api.md` | Generated unlocked-client HTTP API (`/api`, `/api/ws`, `/git`) used by the Web UI and local tools |
-| `deploy/` | Linux systemd unit (`encollab-server.service`) and install/upgrade script (`install-server.sh`) |
-| `docker/` | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client` |
-| `LICENSE` | BSD 3-Clause license |
+| `crates/encollab-tests`  | End-to-end security and collaboration integration tests                                                                                                                                               |
+| `web/`                   | Single-page Web UI (`index.html`, `onboarding.html`, `onboarding.css`, `onboarding.js`, `app.css`, `app.js`, `sheet.js`, `csp.js`)                                                                    |
+| `docs/local-api.md`      | Generated unlocked-client HTTP API (`/api`, `/api/ws`, `/git`) used by the Web UI and local tools                                                                                                     |
+| `deploy/`                | Linux systemd unit (`encollab-server.service`) and install/upgrade script (`install-server.sh`)                                                                                                       |
+| `docker/`                | Multi-stage unprivileged `Dockerfile.server` and `Dockerfile.client`                                                                                                                                  |
+| `LICENSE`                | BSD 3-Clause license                                                                                                                                                                                  |
 
 ---
 
