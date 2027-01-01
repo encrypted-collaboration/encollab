@@ -6982,15 +6982,15 @@ function accountLinkState(a) {
 }
 
 function accountLinkLabel(state) {
-  return state==='connected' ? 'Connected' : state==='offline' ? 'Offline' : 'Checking';
+  return state==='connected' ? 'Connected' : state==='offline' ? 'Offline' : '...';
 }
 
 function accountVersionLabel(a) {
-  if (a.server_version_state==='known' && a.server_version) return 'Server v'+a.server_version;
+  if (a.server_version_state==='known' && a.server_version) return 'v'+a.server_version;
   if (a.server_version_state==='unknown') return 'unknown';
   if (a.server_version_state==='unavailable') return 'unavailable';
-  if (typeof a.server_version==='string' && a.server_version) return 'Server v'+a.server_version;
-  return a.connected===false ? 'unavailable' : 'Checking';
+  if (typeof a.server_version==='string' && a.server_version) return 'v'+a.server_version;
+  return a.connected===false ? 'unavailable' : 'Connecting';
 }
 
 function accountVersionProblem(a, unlocked) {
@@ -7001,7 +7001,8 @@ function accountVersionProblem(a, unlocked) {
 }
 
 function accountStatusText(a) {
-  return `${a.server} · ${accountVersionLabel(a)} · ${accountLinkLabel(accountLinkState(a))}`;
+  const server = a.server.replace(/^https:\/\//,'');
+  return `${server} · ${accountVersionLabel(a)} · ${accountLinkLabel(accountLinkState(a))}`;
 }
 
 function drawAccountLink(a) {
