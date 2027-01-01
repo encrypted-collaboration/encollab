@@ -48,9 +48,9 @@ const assert = require('node:assert/strict');
     let calendarQueries = 0;
     let multiple = false, workLocked = false;
     const storage = {cache_mib:1024,dm_days:365,pending:1,directory:4096,database:2048,reusable:64,
-      dm:30,pending_dm:12,spaces:[{space:'t1team',label:'Home team',chunks:1000,git:2000,pending_bytes:50,
+      dm:30,pending_dm:12,spaces:[{manage:true,space:'t1team',label:'Home team',chunks:1000,git:2000,pending_bytes:50,
       items:[{kind:'git',name:'waiting',pending:true,bytes:2000},{kind:'file',name:'travel.txt',bytes:600}]}]};
-    const adminOps=[];
+    const adminOps=[], historyOps=[];
     await page.route('**/*', async r => {
       const req = r.request(),
         u = new URL(req.url()),
@@ -85,6 +85,11 @@ const assert = require('node:assert/strict');
         return r.fulfill({json:{'':results('Home'),[second]:results('Work')}});
       }
       if (p.startsWith('/api/')) requests.push(req.method() + ' ' + p);
+      if (p === '/api/storage/history') {
+        const reqBody=req.postDataJSON();
+        historyOps.push(reqBody);
+        return r.fulfill({json:{token:'confirm-me',applied:!!reqBody.confirmation,chunks:3,snapshots:1,events:4,bytes:2048,body_bytes:100}});
+      }
       if (p === '/api/storage') {
         if(req.method()==='GET') return r.fulfill({json:storage});
         const x=req.postDataJSON();
@@ -570,6 +575,15 @@ const assert = require('node:assert/strict');
     await page.fill('[name=cache_mib]','256');
     await page.click('#cacheSettings button');
     await page.waitForFunction(()=>document.querySelector('[name=cache_mib]').defaultValue==='256');
+    await page.check('input[name=history]');
+    await page.click('#historyForm button');
+    await page.waitForSelector('#modalBody:has-text("3 file chunks")');
+    await page.click('#modalBody button:has-text("Cancel")');
+    assert.deepEqual(historyOps,[{space:'t1team',days:30,history:true}]);
+    await page.click('#historyForm button');
+    await page.click('#modalBody button:has-text("Remove permanently")');
+    await page.waitForSelector('#historyResult:has-text("Cleanup completed")');
+    assert.equal(historyOps[2].confirmation,'confirm-me');
     await page.click('#inspectDisk');
     await page.click('#previewCleanup');
     await page.waitForSelector('#modalBody:has-text("2 eligible packs")');

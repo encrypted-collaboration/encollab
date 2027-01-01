@@ -142,6 +142,10 @@ ROUTE_DOCS = {
         "group": "Identity and devices",
         "doc": "Returns the active account server's version as a JSON string, or null if unavailable. The version in `/api/me` identifies the local client.",
     },
+    "/api/storage/history": {
+        "methods":["POST"],"group":"Identity and devices",
+        "doc":"Personal owner or team admin only. Preview with `{space, days, history}` using 1–36500 days. Include `history: true` to erase deleted event bodies and old snapshots as well as obsolete file chunks. Check the counts and logical byte estimates, then repeat with `confirmation` set to the returned token to apply permanently. Changes require a fresh preview.",
+    },
     "/api/storage": {
         "methods":["GET","POST"],"group":"Identity and devices",
         "doc":"GET local account sizes, pending work, settings and space items. POST `{op: settings, cache_mib, dm_days}`, `{op: compact}`, `{op: clear_downloads}`, or `{op, space, kind, name}` for pin/unpin (file or git) and clear/rebuild (git). Zero means no unpinned downloads or indefinite DM retention. Pending pushes block Git eviction. Returns 204.",

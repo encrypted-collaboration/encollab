@@ -77,6 +77,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `GET` | `/api/direct` |
 | `POST` | `/api/direct` |
 | `POST` | `/api/devices/pair/qr` |
+| `POST` | `/api/storage/history` |
 | `GET` | `/api/storage` |
 | `POST` | `/api/storage` |
 | `GET` | `/api/me` |
@@ -257,6 +258,10 @@ GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profil
 #### `POST` `/api/devices/pair/qr`
 
 POST `{op: create}` for a 180-second QR matrix. Poll with `{op: peek, token}`. Compare the SAS before submitting `{op: approve, token, request}`. Treat token and sealed approval as sensitive.
+
+#### `POST` `/api/storage/history`
+
+Personal owner or team admin only. Preview with `{space, days, history}` using 1–36500 days. Include `history: true` to erase deleted event bodies and old snapshots as well as obsolete file chunks. Check the counts and logical byte estimates, then repeat with `confirmation` set to the returned token to apply permanently. Changes require a fresh preview.
 
 #### `GET`, `POST` `/api/storage`
 

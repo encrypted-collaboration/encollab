@@ -139,6 +139,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/direct/profiles", post(direct_profiles))
         .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
         .route("/api/devices/pair/qr", post(pair_qr))
+        .route("/api/storage/history", post(api_history))
         .route("/api/storage", get(api_storage).post(api_storage_change))
         .route("/api/me", get(api_me))
         .route("/api/server-version", get(api_server_version))
@@ -3394,6 +3395,32 @@ async fn api_admin_storage(
         st.engine
             .transport
             .post_cbor("/v1/admin/storage", &action)
+            .await
+            .map_err(internal_err)?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct HistoryAction {
+    space: String,
+    days: u32,
+    history: bool,
+    confirmation: Option<String>,
+}
+
+async fn api_history(
+    State(st): State<WebUiState>,
+    Json(action): Json<HistoryAction>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = crate::engine::storage::space(&action.space).map_err(internal_err)?;
+    Ok(Json(
+        st.engine
+            .clean_history(
+                space,
+                action.days,
+                action.history,
+                action.confirmation.as_deref(),
+            )
             .await
             .map_err(internal_err)?,
     ))

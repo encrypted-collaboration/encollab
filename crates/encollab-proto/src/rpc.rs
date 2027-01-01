@@ -194,6 +194,8 @@ pub struct AppendEventsResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FetchEventsRequest {
+    #[serde(default)]
+    pub accept_erased: bool,
     pub space_id: SpaceId,
     pub after_seq: u64,
     pub limit: u32,
@@ -201,6 +203,8 @@ pub struct FetchEventsRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FetchEventsResponse {
+    #[serde(default)]
+    pub erasures: Vec<SignedErasure>,
     pub events: Vec<SignedEncryptedEvent>,
     pub head_seq: u64,
     /// Hash of the event at `head_seq`, or zero when the log is empty.
@@ -457,4 +461,46 @@ pub enum StorageAdmin {
     Policy { grace_days: u32, warn_bytes: u64 },
     Preview,
     Collect,
+}
+
+pub const ERASE_DOMAIN: &str = "encollab-v1-history-erasure";
+
+/// A separate authorization for replacing encrypted bodies with signed headers.
+/// Neither entity identifiers nor plaintext are disclosed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Erasure {
+    pub space: SpaceId,
+    pub user: UserId,
+    pub device: DeviceId,
+    pub team_seq: u64,
+    pub head: u64,
+    pub through: u64,
+    pub days: u32,
+    pub events: Vec<(u64, Hash32)>,
+    pub files: Vec<Hash32>,
+    pub snapshots: Vec<Hash32>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SignedErasure {
+    pub plan: Erasure,
+    pub signature: HybridSignature,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum HistoryRequest {
+    Inspect { space: SpaceId, days: u32 },
+    Preview(Erasure),
+    Apply(SignedErasure),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct HistoryReport {
+    pub head: u64,
+    pub through: u64,
+    pub snapshots: Vec<Hash32>,
+    pub eligible_files: Vec<Hash32>,
+    pub chunks: u64,
+    pub bytes: u64,
+    pub events: u64,
+    pub bodies: u64,
 }

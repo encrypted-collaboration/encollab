@@ -59,6 +59,11 @@ enum AdminCommands {
         #[arg(long)]
         apply: bool,
     },
+    /// Preview database compaction. --apply runs VACUUM and may need twice the database size free.
+    StorageCompact {
+        #[arg(long)]
+        apply: bool,
+    },
     /// Generate a new OPRF-backed invite code (plaintext printed once and discarded).
     InviteCreate {
         #[arg(long, value_enum, default_value = "ordinary")]
@@ -151,6 +156,9 @@ async fn main() -> anyhow::Result<()> {
                     grace_days,
                     warn_bytes,
                 } => store.storage_policy(grace_days, warn_bytes)?,
+                AdminCommands::StorageCompact { apply } => {
+                    println!("{}", store.compact_storage(apply)?)
+                }
                 AdminCommands::StorageCleanup { apply } => {
                     println!("{}", store.cleanup_packs(apply)?)
                 }

@@ -239,6 +239,10 @@ impl SignedEncryptedEvent {
                 "event envelope_hash mismatch".into(),
             ));
         }
+        self.verify_header(author_device_sign_pk)
+    }
+
+    pub fn verify_header(&self, author_device_sign_pk: &HybridSignPublicKey) -> Result<(), CryptoError> {
         let header_cbor = to_cbor(&self.header)?;
         let computed_event_hash = Hash32::hash_domain(SIGNED_EVENT_DOMAIN, &header_cbor);
         if computed_event_hash != self.event_hash {
@@ -403,6 +407,9 @@ pub enum ChannelNotificationMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventPayload {
+    /// Local replay marker for an independently authorized erasure.
+    #[serde(skip)]
+    Erased,
     /// Encrypted in the owner's personal log, even for team channels.
     ChannelNotifications {
         target_space: SpaceId,

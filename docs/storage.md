@@ -36,3 +36,34 @@ Each ref starts with a full encrypted pack. Subsequent pushes exclude objects re
 The server checks at startup and hourly. Newly uploaded Git packs that never attach to a ref and replaced packs with no remaining ref are eligible after seven days by default (minimum one day). Preview cleanup before using `--apply`. Preview reports eligible logical bytes. The physical file remains if another space still uses it. The grace period allows in-flight readers to finish. Refresh refs if a stale download fails after collection.
 
 Only explicit Git uploads are managed. Legacy unclassified packs and general blobs are retained. This cleanup does not purge deleted documents, issues, messages, event history or backups.
+
+## Clean up server history
+
+Upgrade the server and all clients before the first history cleanup. Older clients receive an upgrade error if they need to replay an erased event. Back up the server before applying irreversible changes.
+
+Open **Storage → Clean up server history** on a synced client. Select your personal space or a team you administer. A server owner needs the relevant space keys and permissions too. Choose the minimum age in days (30 initially, minimum 1). Each run is manual.
+
+1. Leave the checkbox clear to collect obsolete encrypted file chunks. The client replays signed file operations through the age boundary, preserving conflict copies, files still present at that boundary and chunks referenced since then. This protects a file deleted yesterday even if the upload is years old.
+2. Optionally include deleted content and old snapshots. This removes eligible event bodies for deleted issues, channel messages, calendar events and live documents. The planner checks deletion at the cutoff and in the current view. A newer operation on the same item defers cleanup. Old snapshots can be discarded because the signed log remains the source of truth.
+3. Choose **Preview cleanup**. Review the space, age, counts and logical size. The client downloads and verifies the log and builds a temporary in-memory projection. Large histories can require substantial memory, time and network traffic.
+4. Choose **Remove permanently** to repeat the checks and sign the plan. A changed log, membership, or candidate set can require another preview. A failed or interrupted request may already have committed. Preview again to see what remains.
+
+The cutoff uses the server's event receipt times. The server checks current permissions, the signing device, the minimum age and the log position in the same database transaction as cleanup. The client identifies obsolete data because the server cannot read encrypted payloads. Treat team admins as trusted to make this decision. The server learns upload types, the affected event positions and ciphertext hashes. The plan contains no document names or message text.
+
+A new client verifies both the original signed header and the signed authorization for a missing body. It keeps sequence numbers, author counters and event hashes intact. If a required signature or authorization cannot be verified, replay stops. Keep signing devices available when planning device revocation. New readers need the signing keys to remain verifiable through the user and team chains.
+
+### What remains
+
+- File manifests and deletion events remain for deterministic conflict handling. Signed headers, erasure receipts, identifiers, links and some merge metadata also remain. Live issues, live chat history, DMs and Git history are outside this operation.
+- Only explicitly typed file and snapshot uploads can have their blob files removed. Unclassified legacy data and abandoned uploads without a committed manifest are retained. Shared ciphertext stays on disk until its last space releases it.
+- Clients clean up local deleted content and obsolete cached chunks at startup, hourly while unlocked and during database compaction. Spaces with queued events or unresolved appends are skipped. Local removal follows the synced deletion independently of the server's minimum age.
+- Copies in backups, exports, working directories and disconnected devices may persist. This feature cannot guarantee secure erasure. Preview sizes measure removed logical content. Signed records take space, and SQLite can reuse freed pages without shrinking its file.
+
+## Reclaim server database space
+
+New databases use incremental reclamation during hourly maintenance. For older installations or substantial cleanup, schedule a maintenance window and allow up to twice the database size in additional free space. The first command reports usage. The second runs a full vacuum, enables incremental reclamation and requests a WAL checkpoint.
+
+```sh
+encollab-server admin --data-dir ./data/server storage-compact
+encollab-server admin --data-dir ./data/server storage-compact --apply
+```

@@ -1,4 +1,5 @@
 mod storage;
+mod history;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -81,7 +82,8 @@ impl ServerStore {
         let db_path = data_dir.join("server.sqlite");
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
+            "PRAGMA auto_vacuum = INCREMENTAL;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;",
         )?;
@@ -1216,7 +1218,7 @@ impl ServerStore {
         expected_hash: &Hash32,
         data: &[u8],
     ) -> StoreResult<()> {
-        self.put_typed_blob(caller, space_id, expected_hash, data, false)
+        self.put_typed_blob(caller, space_id, expected_hash, data, false, false, false)
     }
 
     pub(crate) fn put_typed_blob(
@@ -1226,6 +1228,8 @@ impl ServerStore {
         expected_hash: &Hash32,
         data: &[u8],
         git: bool,
+        file: bool,
+        snapshot: bool,
     ) -> StoreResult<()> {
         let actual = Hash32(*blake3::hash(data).as_bytes());
         if &actual != expected_hash {
@@ -1235,13 +1239,19 @@ impl ServerStore {
         self.check_space_access(caller, space_id, true)?;
         let hex_hash = expected_hash.to_hex();
         let path = self.blob_path(&hex_hash);
-        if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         // Stage outside the SQLite lock. Never expose an incomplete blob.
         struct Staged(PathBuf);
         impl Drop for Staged {
-            fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
         }
-        let staged = if path.exists() { None } else {
+        let staged = if path.exists() {
+            None
+        } else {
             let tmp = Staged(path.with_extension(uuid::Uuid::new_v4().to_string()));
             fs::write(&tmp.0, data)?;
             Some(tmp)
@@ -1261,6 +1271,17 @@ impl ServerStore {
         )?;
         if inserted > 0 {
             add_space_bytes_locked(&conn, space_id, data.len() as i64)?;
+        }
+        if (file || snapshot) && inserted > 0 {
+            conn.execute(
+                "INSERT INTO file_objects VALUES(?,?,?)",
+                params![space_id.as_str_id(), hex_hash, snapshot],
+            )?;
+        } else if !file && !snapshot {
+            conn.execute(
+                "DELETE FROM file_objects WHERE space=? AND hash=?",
+                params![space_id.as_str_id(), hex_hash],
+            )?;
         }
         if git && inserted > 0 && matches!(space_id, SpaceId::Team(_)) {
             conn.execute(

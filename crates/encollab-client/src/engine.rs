@@ -10,6 +10,7 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
 mod projection;
+mod history;
 mod direct;
 pub(crate) mod outbox;
 pub(crate) mod storage;
@@ -2266,7 +2267,7 @@ impl ClientEngine {
 
         self.transport
             .put_bytes(
-                &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
+                &format!("/v1/blob/{}/{}?snapshot=true", space_id.as_str_id(), blob_hash.to_hex()),
                 env_bytes,
             )
             .await?;
@@ -2406,11 +2407,12 @@ impl ClientEngine {
             let limit = through.map_or(200, |end| (end - cursor).min(200) as u32);
             let resp: FetchEventsResponse = self.transport.post_cbor(
                 "/v1/sync/fetch",
-                &FetchEventsRequest { space_id, after_seq: cursor, limit },
+                &FetchEventsRequest { space_id, after_seq: cursor, limit, accept_erased: true },
             ).await?;
             self.check_event_log_head(&space_id, resp.head_seq, &resp.head_event_hash, false)?;
             anyhow::ensure!(resp.head_seq >= through.unwrap_or(cursor), "event log behind requested sequence");
             anyhow::ensure!(!resp.events.is_empty() || cursor == resp.head_seq, "incomplete event page");
+            self.verify_erasures(space_id, &resp).await?;
             let mut last_hash = None;
             for ev in resp.events {
                 if ev.seq == resp.head_seq {
@@ -2422,7 +2424,9 @@ impl ClientEngine {
                         && ev.seq <= through.unwrap_or(resp.head_seq),
                     "noncontiguous event page after {cursor}"
                 );
-                match self.apply_verified_locked(&ev, false).await {
+                let erased = ev.envelope.ciphertext.is_empty();
+                match self.apply_checked(&ev, false, erased).await {
+                    Err(e) if erased => return Err(e),
                     Ok((true, _)) => applied += 1,
                     Ok((false, _)) => {}
                     // Storage failures are retryable. Never skip an event whose
@@ -2600,6 +2604,11 @@ impl ClientEngine {
         ev: &SignedEncryptedEvent,
         live: bool,
     ) -> anyhow::Result<(bool, Option<EventPayload>)> {
+        self.apply_checked(ev,live,false).await
+    }
+
+    async fn apply_checked(&self, ev:&SignedEncryptedEvent, live:bool, erased:bool)
+        -> anyhow::Result<(bool, Option<EventPayload>)> {
         let space_id = ev.header.space_id;
         let author_uid = ev.header.author_user_id;
         let author_did = ev.header.author_device_id;
@@ -2689,10 +2698,13 @@ impl ClientEngine {
         }
 
         // 3. Verify PQ-hybrid signature + AAD + decrypt payload
-        let epoch_key = self
-            .get_space_key_for_epoch(space_id, ev.header.epoch)
-            .await?;
-        let payload = ev.verify_and_decrypt(&author_sign_pk, &epoch_key)?;
+        let payload = if erased {
+            ev.verify_header(&author_sign_pk)?;
+            EventPayload::Erased
+        } else {
+            let epoch_key = self.get_space_key_for_epoch(space_id, ev.header.epoch).await?;
+            ev.verify_and_decrypt(&author_sign_pk, &epoch_key)?
+        };
 
         // 4. Advance local HLC & apply deterministically to local SQLite
         {
@@ -3750,7 +3762,7 @@ impl ClientEngine {
         let mut stage = self.has_chunks(version_id)? || self.queued_counter(space_id)? > 0;
         if !stage {
             if let Err(err) = self.transport.put_bytes(
-                &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()), ct.clone()
+                &format!("/v1/blob/{}/{}?file=true", space_id.as_str_id(), blob_hash.to_hex()), ct.clone()
             ).await {
                 let e = anyhow::Error::from(err);
                 if !unavailable(&e) { return Err(e); }

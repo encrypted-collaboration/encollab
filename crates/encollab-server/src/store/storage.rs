@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 const DAY: i64 = 86_400_000;
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("
+    CREATE TABLE IF NOT EXISTS file_objects(space TEXT,hash TEXT,snapshot INTEGER,PRIMARY KEY(space,hash));
+    CREATE TABLE IF NOT EXISTS erasures(id INTEGER PRIMARY KEY,proof BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS erased_events(space TEXT,seq INTEGER,proof INTEGER,PRIMARY KEY(space,seq));
     CREATE TABLE IF NOT EXISTS quotas(space TEXT PRIMARY KEY,bytes INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS disk_policy(id INTEGER PRIMARY KEY, grace INTEGER NOT NULL, warn INTEGER NOT NULL);
     INSERT OR IGNORE INTO disk_policy VALUES(1,7,1073741824);
@@ -233,30 +236,56 @@ impl ServerStore {
         tx.commit()?;
         let mut freed = 0;
         if apply {
-            // A crash can leave an orphan, never a missing live blob. Recheck
-            // all spaces under the write lock before unlinking shared content.
-            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let hashes = {
-                let mut stmt=tx.prepare("SELECT hash FROM pending_unlink WHERE NOT EXISTS(SELECT 1 FROM blobs WHERE blob_hash=hash)")?;
-                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                rows.collect::<Result<Vec<_>, _>>()?
-            };
-            for h in hashes {
-                let path = self.blob_path(&Hash32::from_hex(&h)?.to_hex());
-                let n = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                match fs::remove_file(path) {
-                    Ok(()) => freed += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            tx.execute("DELETE FROM pending_unlink", [])?;
-            tx.commit()?;
-            db.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
+            freed = self.finish_unlinks(&mut db)?;
         }
         Ok(
             json!({"dry_run":!apply,"eligible_packs":packs.len(),"logical_bytes":bytes,"removed_file_bytes":freed}),
         )
+    }
+
+    pub(super) fn finish_unlinks(&self, db: &mut Connection) -> StoreResult<u64> {
+        let mut freed = 0;
+        // A crash can leave an orphan, never a missing live blob. Recheck
+        // all spaces under the write lock before unlinking shared content.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let hashes = {
+            let mut stmt=tx.prepare("SELECT hash FROM pending_unlink WHERE NOT EXISTS(SELECT 1 FROM blobs WHERE blob_hash=hash)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for h in hashes {
+            let path = self.blob_path(&Hash32::from_hex(&h)?.to_hex());
+            let n = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            match fs::remove_file(path) {
+                Ok(()) => freed += n,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        tx.execute("DELETE FROM pending_unlink", [])?;
+        tx.commit()?;
+        db.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;")?;
+        Ok(freed)
+    }
+
+    /// Full compaction is deliberately operator-initiated. VACUUM can take
+    /// a long write lock and temporarily require two database sizes on disk.
+    pub fn compact_storage(&self, apply: bool) -> StoreResult<Value> {
+        let db = self.conn.lock().unwrap();
+        let usage = || db.query_row(
+            "SELECT page_size*page_count, page_size*freelist_count
+             FROM pragma_page_size, pragma_page_count, pragma_freelist_count",
+            [], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+        );
+        let (before, reusable) = usage()?;
+        if apply {
+            db.execute_batch(
+                "PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+        }
+        let (after, _) = usage()?;
+        Ok(json!({"dry_run":!apply, "before_bytes":before, "reusable_bytes":reusable,
+            "after_bytes":after, "free_bytes":free_bytes(&self.blobs_dir)}))
     }
 
     pub fn storage_maintenance(&self) -> StoreResult<()> {
@@ -275,6 +304,7 @@ impl ServerStore {
             }
         }
         self.cleanup_packs(true)?;
+        self.conn.lock().unwrap().execute_batch("PRAGMA incremental_vacuum(256);")?;
         Ok(())
     }
 }

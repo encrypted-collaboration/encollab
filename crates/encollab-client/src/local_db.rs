@@ -603,6 +603,7 @@ impl LocalDb {
 
         match payload {
             _ if !project => {}
+            EventPayload::Erased => {}
             EventPayload::ChannelNotifications { target_space, channel_id, mode } => {
                 anyhow::ensure!(*space_id == SpaceId::Personal(*author_id),
                     "notification preferences require the owner's personal space");

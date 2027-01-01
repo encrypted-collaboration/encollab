@@ -7396,6 +7396,7 @@ async function renderStorage(el, focusSpace) {
   if (version !== viewVersion || state.tab !== 'storage') return;
   const total = key => data.spaces.reduce((n,s)=>n+s[key],0);
   const owner = state.me.server_role==='owner';
+  const managed = data.spaces.filter(s=>s.manage);
   el.innerHTML = `<div id="storagePanel">
     <section class="card">
       <div class="row-wrap"><h4>On this device · ${esc(state.me.display_name)}</h4>
@@ -7419,6 +7420,16 @@ async function renderStorage(el, focusSpace) {
       <input id="storageSearch" type="search" placeholder="Filter by file or repository name" aria-label="Filter storage items">
       <div id="storageSpaces"></div>
     </section>
+    ${managed.length?`<section class="card"><h4>Clean up server history</h4>
+      <p>Remove encrypted chunks from deleted files and replaced versions. Only uploads identified as file chunks are eligible.</p>
+      <form class="storage-settings" id="historyForm">
+        <label>Space<select name="space">${managed.map(s=>`<option value="${esc(s.space)}" ${s.space===state.space?'selected':''}>${esc(s.label)}</option>`).join('')}</select></label>
+        <label>Keep at least (days)<input type="number" name="days" required min="1" max="36500" value="30"></label>
+        <button>Preview cleanup</button>
+      </form>
+      <p><label><input type="checkbox" form="historyForm" name="history"> Also erase deleted issue, channel message, calendar and live document content and remove old snapshots</label></p>
+      <p class="muted">One-time cleanup for everyone in this space. Upgrade all clients before erasing history. Signed headers, file manifests and deletion markers remain. Backups and offline copies may still contain data.</p>
+      <div id="historyResult" role="status"></div></section>`:''}
     ${owner?'<section class="card"><h4>Server storage</h4><div id="serverStorage"><button id="inspectDisk">Load server usage and quotas</button></div></section>':''}
   </div>`;
   const panel=el.querySelector('#storagePanel');
@@ -7484,6 +7495,39 @@ async function renderStorage(el, focusSpace) {
   }
   search.oninput=draw;
   draw();
+  const form=panel.querySelector('#historyForm');
+  if (form) form.onsubmit=async e=>{
+    e.preventDefault();
+    const base=accountBase;
+    const fields=new FormData(form);
+    const input={space:fields.get('space'),days:Number(fields.get('days')),history:fields.has('history')};
+    const label=form.elements.space.selectedOptions[0].textContent;
+    const result=panel.querySelector('#historyResult');
+    async function run(confirmation) {
+      if (!panel.isConnected || base!==accountBase || panel.inert) return;
+      panel.inert=true;
+      result.textContent=confirmation?'Rechecking and applying cleanup…':'Verifying signed history…';
+      try {
+        const p=await api('/api/storage/history',{method:'POST',body:JSON.stringify({...input,confirmation})},base);
+        if (!panel.isConnected || base!==accountBase) return;
+        const summary=`${label} · ${p.chunks} file chunks · ${p.snapshots} snapshots · ${p.events} event bodies · ${storageBytes(p.bytes+p.body_bytes)} logical data`;
+        if (p.applied) {
+          result.textContent='Cleanup completed. '+summary;
+          return;
+        }
+        if (!p.chunks && !p.events && !p.snapshots) {
+          result.textContent='No data eligible for cleanup in '+label+'.';
+          return;
+        }
+        result.textContent=summary;
+        openConfirmModal('Permanently remove this data?',summary+`
+Minimum age is ${input.days} days. This affects everyone in ${label} and cannot be undone.`,
+          'Remove permanently',()=>run(p.token));
+      } catch(error) { result.textContent=error.message; }
+      finally {panel.inert=false;}
+    }
+    await run();
+  };
   if (owner) panel.querySelector('#inspectDisk').onclick=()=>serverStorage(panel.querySelector('#serverStorage'));
 }
 

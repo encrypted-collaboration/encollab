@@ -171,7 +171,7 @@ impl ClientEngine {
                 json!({"type":"links","changes":changes})
             }
             IssueLinkRemove { link_id } => json!({"type":"unlink","id":link_id}),
-            ContactsAccepted { .. } | ChannelNotifications { .. } => unreachable!(),
+            Erased | ContactsAccepted { .. } | ChannelNotifications { .. } => unreachable!(),
         })
     }
 }

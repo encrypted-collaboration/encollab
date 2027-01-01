@@ -1478,7 +1478,7 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
     let ca_pem = store.ca_cert_pem().to_string();
     let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
     let (_, inv_carol) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
-    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
     let server_url = format!("https://localhost:{}", running.local_addr.port());
 
     let (alice, _) = ClientEngine::register_with_invite(
@@ -1552,6 +1552,133 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
         )
         .await?;
 
+    // Compaction is opt-in. Test an offline reader crossing an erasure
+    // boundary, a replaced version, a stale preview and a deleted file.
+    let space = SpaceId::Team(team_id);
+    let (gone, _) = alice
+        .create_issue(
+            team_id,
+            "DeletedSentinel",
+            "Open",
+            "High",
+            None,
+            "hidden",
+            vec![],
+            vec![],
+        )
+        .await?;
+    alice.delete_issue_in_space(space, &gone).await?;
+    let msg = alice
+        .send_chat_message(space, "general", "MessageSentinel", None, None)
+        .await?;
+    alice.delete_chat_message(space, "general", &msg).await?;
+    let v = alice
+        .upload_file(
+            space,
+            "archive.bin",
+            "application/octet-stream",
+            b"old",
+            None,
+            false,
+        )
+        .await?;
+    let record = alice.db.get_file_record(&space, "archive.bin")?.unwrap();
+    let chunks = encollab_client::local_db::decode_chunks_json(&record.chunks_json)?;
+    let old = chunks[0].blob_hash;
+    let other = SpaceId::Personal(alice.user_id());
+    let ciphertext = store.get_blob(&alice.user_id(), &space, &old)?;
+    store.put_blob(&alice.user_id(), &other, &old, &ciphertext)?;
+    alice
+        .upload_file(
+            space,
+            "archive.bin",
+            "application/octet-stream",
+            b"new",
+            Some(v),
+            false,
+        )
+        .await?;
+    alice
+        .upload_file(
+            space,
+            "dead.bin",
+            "application/octet-stream",
+            b"gone",
+            None,
+            false,
+        )
+        .await?;
+    alice.delete_file(space, "dead.bin").await?;
+    let sql = rusqlite::Connection::open(server_dir.join("server.sqlite"))?;
+    let count = || sql.query_row("SELECT count(*) FROM blobs", [], |r| r.get::<_, u64>(0));
+    let before = count()?;
+    let early = alice.clean_history(space, 30, true, None).await?;
+    assert_eq!(early["events"], 0);
+    assert_eq!(early["chunks"], 0);
+    sql.execute_batch(
+        "UPDATE space_events SET created_at_ms=0;
+        UPDATE blobs SET created_at_ms=0; UPDATE space_snapshots SET created_at_ms=0;",
+    )?;
+    let files = alice.clean_history(space, 30, false, None).await?;
+    assert_eq!(files["chunks"], 2);
+    assert_eq!(files["events"], 0);
+    assert_eq!(files["snapshots"], 0);
+    let preview = alice.clean_history(space, 30, true, None).await?;
+    assert_eq!(preview["events"], 2);
+    assert_eq!(preview["snapshots"], 1);
+    assert_eq!(before, count()?);
+    alice
+        .send_chat_message(space, "general", "after preview", None, None)
+        .await?;
+    assert!(alice
+        .clean_history(space, 30, true, preview["token"].as_str())
+        .await
+        .is_err());
+    assert_eq!(before, count()?);
+    let preview = alice.clean_history(space, 30, true, None).await?;
+    let done = alice
+        .clean_history(space, 30, true, preview["token"].as_str())
+        .await?;
+    assert_eq!(done["applied"], true);
+    assert_eq!(before, count()? + 3);
+    assert!(store.get_blob(&alice.user_id(), &space, &old).is_err());
+    assert_eq!(store.get_blob(&alice.user_id(), &other, &old)?, ciphertext);
+    assert!(store
+        .get_latest_snapshot(&alice.user_id(), &space)?
+        .is_none());
+    assert!(storage_action(&alice, r#"{"op":"compact"}"#).await?);
+    let local = rusqlite::Connection::open(alice.data_dir.join("local.sqlite"))?;
+    assert_eq!(
+        local.query_row("SELECT title FROM issues WHERE issue_id=?", [&gone], |r| {
+            r.get::<_, String>(0)
+        })?,
+        ""
+    );
+    assert_eq!(
+        local.query_row(
+            "SELECT body_md FROM chat_messages WHERE message_id=?",
+            [&msg],
+            |r| r.get::<_, String>(0)
+        )?,
+        ""
+    );
+    assert_eq!(
+        alice.clean_history(space, 30, true, None).await?["chunks"],
+        0
+    );
+
+    // A forged approval must fail before advancing the reader's cursor.
+    let proof: Vec<u8> = sql.query_row("SELECT proof FROM erasures", [], |r| r.get(0))?;
+    let mut invalid: encollab_proto::SignedErasure = encollab_crypto::from_cbor(&proof)?;
+    invalid.plan.days += 1;
+    sql.execute(
+        "UPDATE erasures SET proof=?",
+        [encollab_crypto::to_cbor(&invalid)?],
+    )?;
+    assert!(carol.sync_space(space).await.is_err());
+    assert_eq!(carol.db.get_sync_cursor(&space)?, 0);
+    sql.execute("UPDATE erasures SET proof=?", [proof])?;
+
     // Carol joins cold: snapshots are a cache, so sync_space replays the signed event log.
     let (replayed, rejected) = carol.sync_space(SpaceId::Team(team_id)).await?;
     assert_eq!(rejected, 0);
@@ -1576,6 +1703,19 @@ async fn test_snapshot_compaction_and_fast_joiner_restore() -> anyhow::Result<()
         .get_live_doc(&SpaceId::Team(team_id), "notes.md")?
         .unwrap();
     assert!(md.contains("SnapDoc"));
+    assert_eq!(carol.download_file(space, "archive.bin").await?.1, b"new");
+    assert!(carol.download_file(space, "dead.bin").await.is_err());
+    assert!(carol
+        .db
+        .search_issues(&space, "DeletedSentinel")?
+        .is_empty());
+    assert!(!msgs.iter().any(|m| m.body_md == "MessageSentinel"));
+    assert!(msgs.iter().any(|m| m.body_md == "after preview"));
+    assert!(carol.clean_history(space, 30, true, None).await.is_err());
+    alice
+        .send_chat_message(space, "general", "after cleanup", None, None)
+        .await?;
+    assert_eq!(carol.sync_space(space).await?.1, 0);
 
     running.shutdown();
     assert_no_plaintext_on_server(

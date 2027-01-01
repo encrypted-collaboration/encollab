@@ -146,7 +146,7 @@ impl ClientEngine {
                         "staged chunk corrupted"
                     );
                     self.transport
-                        .put_bytes(&format!("/v1/blob/{}/{hash}", space.as_str_id()), bytes)
+                        .put_bytes(&format!("/v1/blob/{}/{hash}?file=true", space.as_str_id()), bytes)
                         .await?;
                 }
             }

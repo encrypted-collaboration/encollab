@@ -16,7 +16,7 @@ pub(crate) struct StorageAction {
     dm_days: Option<u32>,
 }
 
-fn space(id: &str) -> anyhow::Result<SpaceId> {
+pub(crate) fn space(id: &str) -> anyhow::Result<SpaceId> {
     if id.starts_with("t1") {
         Ok(SpaceId::Team(TeamId::decode(id)?))
     } else {
@@ -78,6 +78,12 @@ impl ClientEngine {
     pub fn storage_report(&self) -> anyhow::Result<Value> {
         let pins = self.pins()?;
         let mut spaces = vec![SpaceId::Personal(self.user_id())];
+        let admins: HashSet<_> = self
+            .cached_my_teams()?
+            .into_iter()
+            .filter(|m| m.role.is_admin())
+            .map(|m| m.team_id)
+            .collect();
         spaces.extend(
             self.cached_my_teams()?
                 .into_iter()
@@ -128,7 +134,11 @@ impl ClientEngine {
                         key.clone()
                     }
                 });
-            rows.push(json!({"space":key,"label":label,"chunks":chunks,"git":git,"pending_bytes":staged,"logical_files":logical,"items":entries}));
+            let manage = match id {
+                SpaceId::Personal(_) => true,
+                SpaceId::Team(team) => admins.contains(&team),
+            };
+            rows.push(json!({"manage":manage,"space":key,"label":label,"chunks":chunks,"git":git,"pending_bytes":staged,"logical_files":logical,"items":entries}));
         }
         // The default profile also hosts sibling accounts under accounts/.
         let mut disk = 0;
@@ -165,7 +175,62 @@ impl ClientEngine {
         if removed > 0 {
             tx.execute("DELETE FROM sealed_history", [])?;
         }
+        // Keep tombstones for conflict resolution. Never clean a space with
+        // unacknowledged local changes, including ambiguous append receipts.
+        tx.execute_batch("
+            CREATE TEMP TABLE IF NOT EXISTS clean_spaces(id TEXT PRIMARY KEY);
+            DELETE FROM clean_spaces;
+            INSERT INTO clean_spaces SELECT space_id FROM sync_cursors
+              EXCEPT SELECT space FROM outbox EXCEPT SELECT space_id FROM pending_appends;
+            UPDATE chat_messages SET body_md='',calendar_invite_json=NULL,pinned=0
+              WHERE deleted AND space_id IN clean_spaces AND (body_md!='' OR calendar_invite_json IS NOT NULL);
+            UPDATE calendar_events SET title='',description='',location='',rrule=NULL
+              WHERE deleted AND space_id IN clean_spaces;
+            UPDATE files SET wrapped_fek_cbor=x'',chunks_json='[]',total_size=0
+              WHERE deleted AND space_id IN clean_spaces AND length(wrapped_fek_cbor)>0;
+            UPDATE issues SET title='',description_md='',description_crdt=x'0000',assignee_id=NULL
+              WHERE deleted AND space_id IN clean_spaces AND (title!='' OR description_md!='' OR length(description_crdt)>2);
+            DELETE FROM issues_fts WHERE (space_id,issue_id) IN
+              (SELECT space_id,issue_id FROM issues WHERE deleted AND space_id IN clean_spaces);
+            DELETE FROM chat_fts WHERE (space_id,message_id) IN
+              (SELECT space_id,message_id FROM chat_messages WHERE deleted AND space_id IN clean_spaces);
+            DELETE FROM chat_reactions WHERE (space_id,message_id) IN
+              (SELECT space_id,message_id FROM chat_messages WHERE deleted AND space_id IN clean_spaces);
+            DELETE FROM calendar_rsvps WHERE (space_id,event_id) IN
+              (SELECT space_id,event_id FROM calendar_events WHERE deleted AND space_id IN clean_spaces);")?;
+        for table in [
+            "issue_tags",
+            "issue_comments",
+            "issue_custom_fields",
+            "issue_activity",
+        ] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE (space_id,issue_id) IN
+                (SELECT space_id,issue_id FROM issues WHERE deleted AND space_id IN clean_spaces)"
+                ),
+                [],
+            )?;
+        }
+        let mut active = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id,chunks_json FROM clean_spaces LEFT JOIN current_files ON space_id=id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id = space(&row.get::<_, String>(0)?)?;
+                let hashes = active.entry(id).or_insert_with(HashSet::new);
+                if let Some(json) = row.get::<_, Option<String>>(1)? {
+                    hashes.extend(decode_chunks_json(&json)?.into_iter().map(|c| c.blob_hash));
+                }
+            }
+        }
         tx.commit()?;
+        self.file_chunk_cache
+            .lock()
+            .unwrap()
+            .discard_obsolete(&active);
         if compact {
             db.execute_batch(
                 "PRAGMA auto_vacuum=INCREMENTAL; VACUUM; PRAGMA wal_checkpoint(TRUNCATE);",

@@ -143,6 +143,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/team/{team_id}/sigchain", get(team_sigchain_get))
         // Encrypted event log, issue sequence, snapshots
         .route("/v1/sync/append", post(sync_append))
+        .route("/v1/sync/history", post(sync_history))
         .route("/v1/sync/fetch", post(sync_fetch))
         .route("/v1/sync/issue_seq", post(sync_issue_seq))
         .route("/v1/sync/pr_seq", post(sync_pr_seq))
@@ -581,7 +582,9 @@ async fn sync_fetch(
         state
             .store
             .fetch_events(&uid, &req.space_id, req.after_seq, req.limit)?;
+    let erasures = state.store.erasure_proofs(&req, &events)?;
     cbor_resp(&FetchEventsResponse {
+        erasures,
         events,
         head_seq,
         head_event_hash,
@@ -653,6 +656,10 @@ async fn sync_get_snapshot(
 struct BlobUpload {
     #[serde(default)]
     git: bool,
+    #[serde(default)]
+    file: bool,
+    #[serde(default)]
+    snapshot: bool,
 }
 
 async fn blob_put(
@@ -666,9 +673,15 @@ async fn blob_put(
     let space_id = parse_space_id(&space_str)?;
     let hash = Hash32::from_hex(&hash_hex).map_err(StoreError::Crypto)?;
     tokio::task::spawn_blocking(move || {
-        state
-            .store
-            .put_typed_blob(&uid, &space_id, &hash, &body, upload.git)
+        state.store.put_typed_blob(
+            &uid,
+            &space_id,
+            &hash,
+            &body,
+            upload.git,
+            upload.file && !upload.git,
+            upload.snapshot && !upload.git,
+        )
     })
     .await
     .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
@@ -972,4 +985,17 @@ async fn admin_storage(
     .await
     .map_err(|e| StoreError::Io(std::io::Error::other(e)))??;
     cbor_resp(&result)
+}
+
+async fn sync_history(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerCertIdentity>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let (uid, did, _) = require_auth(&state, &peer)?;
+    let req = decode_cbor(&body)?;
+    let report = tokio::task::spawn_blocking(move || state.store.history(uid, did, req))
+        .await
+        .map_err(|e| StoreError::Io(std::io::Error::other(e)))??;
+    cbor_resp(&report)
 }

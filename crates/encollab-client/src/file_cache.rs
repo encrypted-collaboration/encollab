@@ -279,6 +279,28 @@ impl FileChunkCache {
         self.path(key).is_file()
     }
 
+    pub(crate) fn discard_obsolete(
+        &mut self,
+        active: &std::collections::HashMap<SpaceId, HashSet<Hash32>>,
+    ) {
+        let root = &self.root;
+        self.entries.retain(|entry| {
+            let (space, hash) = entry.key;
+            if active
+                .get(&space)
+                .is_some_and(|hashes| !hashes.contains(&hash))
+            {
+                match fs::remove_file(root.join(space.as_str_id()).join(hash.to_hex())) {
+                    Ok(()) => return false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                    Err(e) => tracing::debug!("cache eviction deferred: {e}"),
+                }
+            }
+            true
+        });
+        self.bytes = self.entries.iter().map(|e| e.len).sum();
+    }
+
     pub(crate) fn invalidate_space(&mut self, space: SpaceId) {
         self.generation = self.generation.wrapping_add(1);
         self.invalidated.insert(space);
