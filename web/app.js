@@ -1136,7 +1136,8 @@ function connectLocalWs() {
     profileCache.clear();
     hydrateProfiles(document);
     syncDirectHeads().catch(()=>{});
-    badge.textContent = 'Connected'; badge.style.color = '#56d364'; };
+    document.getElementById('outboxStatus').hidden = true;
+    badge.textContent = 'Local client connected'; badge.style.color = '#56d364'; };
   ws.onclose = () => {
     directReady = false; ++directGeneration;
     badge.textContent = 'Reconnecting...';
@@ -1147,6 +1148,13 @@ function connectLocalWs() {
     try {
       const msg = JSON.parse(ev.data);
       if (typeof msg.payload === 'string') msg.payload = JSON.parse(msg.payload);
+      if (msg.kind === 'outbox') {
+        const status = document.getElementById('outboxStatus');
+        status.hidden = !msg.payload;
+        status.textContent = msg.payload + (msg.attention ? ' pending · check client log' : ' pending sync · saved locally');
+        status.style.color = 'var(--warn)';
+        return;
+      }
       if (msg.kind === 'locked') { state.docDirty = false; location.reload(); return; }
       if (msg.kind === 'space_change' || msg.kind === 'chat_message') {
         const data = msg.payload;

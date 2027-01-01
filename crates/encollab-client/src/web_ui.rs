@@ -566,7 +566,22 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let send_task = tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut previous = (0,false);
+        loop {
+            let ev = tokio::select! {
+                event = rx.recv() => match event { Ok(ev) => ev, Err(_) => break },
+                _ = tick.tick() => {
+                    let Ok(count) = engine.pending_count() else { continue };
+                    let attention = engine.outbox_attention.load(std::sync::atomic::Ordering::Relaxed);
+                    if (count,attention) != previous {
+                        previous = (count,attention);
+                        let msg = serde_json::json!({"kind":"outbox","payload":count,"attention":attention});
+                        if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                    }
+                    continue;
+                }
+            };
             let locked = ev.kind == "locked";
             // Embed an already encoded JSON payload directly, avoiding a second
             // escaping pass and a second JSON.parse in every open browser.

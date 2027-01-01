@@ -143,6 +143,15 @@ const assert = require('node:assert/strict');
     });
     await page.goto('http://localhost:8050/');
     await page.waitForSelector('#serverVersion:has-text("Server v1.2.3")');
+    const outbox = (payload, attention = false) => page.evaluate(frame =>
+      sock.onmessage({data: JSON.stringify(frame)}), {kind:'outbox', payload, attention});
+    await outbox(2);
+    assert.match(await page.textContent('#outboxStatus'), /2 pending sync/);
+    assert(await page.isVisible('#outboxStatus'));
+    await outbox(1, true);
+    assert.match(await page.textContent('#outboxStatus'), /check client log/);
+    await outbox(0);
+    assert(await page.isHidden('#outboxStatus'));
     await page.waitForSelector('#chatIn');
     await page.fill('#chatIn', 'Hi @bo');
     await page.waitForSelector('#refAcPopup .active');

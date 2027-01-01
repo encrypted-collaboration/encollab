@@ -4476,3 +4476,176 @@ async fn explicit_ipv4_and_ipv6_bind_listens_on_both() -> anyhow::Result<()> {
     running.shutdown();
     Ok(())
 }
+
+#[tokio::test]
+async fn offline_recovery() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, inv_owner) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let (_, inv_bob) = store.admin_create_invite(ServerRole::Ordinary, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+
+    let (mut alice, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("alice"),
+        &server_url,
+        &ca_pem,
+        &inv_owner,
+        "Alice",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &server_url,
+        &ca_pem,
+        &inv_bob,
+        "Bob",
+        "p",
+        "http://127.0.0.1:8080/".to_string(),
+    )
+    .await?;
+
+    let team_id = alice.create_team("GitTeam", "", "GIT").await?;
+    alice
+        .add_team_member(&team_id, bob.user_id(), TeamRole::Write)
+        .await?;
+    alice
+        .create_git_repo(team_id, "top-secret-repo", "")
+        .await?;
+
+    let space = SpaceId::Team(team_id);
+    let dir = tmp.path().join("alice");
+    let cursor = alice.db.get_sync_cursor(&space)?;
+    let offline = || {
+        encollab_client::MtlsClient::new("https://127.0.0.1:0", &ca_pem, None)
+            .map(|c| std::sync::Arc::new(c.with_tcp_only()))
+    };
+    alice.transport = offline()?;
+    alice.edit_live_doc(space, "doc", 0, 0, "local").await?;
+    let bytes = vec![42; 2_100_000];
+    alice
+        .upload_file(
+            space,
+            "offline.bin",
+            "application/octet-stream",
+            &bytes,
+            None,
+            false,
+        )
+        .await?;
+    assert_eq!(alice.db.get_sync_cursor(&space)?, cursor);
+    assert_eq!(alice.pending_count()?, 2);
+    drop(alice);
+    // The disposable download cache is not the durable upload queue.
+    std::fs::rename(dir.join("file-chunk-cache"),dir.join("old-cache"))?;
+    let mut alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.transport = offline()?;
+    assert_eq!(alice.download_file(space, "offline.bin").await?.1, bytes);
+    assert_eq!(
+        alice.edit_live_doc(space, "doc", 5, 0, " edits").await?,
+        "local edits"
+    );
+    let alice_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let alice_http_addr = alice_listener.local_addr()?;
+    let alice_app = encollab_client::build_web_ui_router(alice.clone());
+    let alice_srv = tokio::spawn(async move {
+        let _ = axum::serve(alice_listener, alice_app).await;
+    });
+
+    async fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
+        let out = tokio::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .await?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git {:?} failed:\nstdout: {}\nstderr: {}",
+                args,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    // Alice creates a real git repository, commits a secret file, and pushes via standard `git push`!
+    let work_alice = tmp.path().join("work_alice");
+    std::fs::create_dir_all(&work_alice)?;
+    run_git(&work_alice, &["init", "-b", "main"]).await?;
+    run_git(&work_alice, &["config", "user.name", "anon-alice"]).await?;
+    run_git(
+        &work_alice,
+        &["config", "user.email", "anon@encollab.invalid"],
+    )
+    .await?;
+    std::fs::write(
+        work_alice.join("secret.rs"),
+        "fn main() { println!(\"GitSentinelCode99\"); }\n",
+    )?;
+    run_git(&work_alice, &["add", "secret.rs"]).await?;
+    run_git(
+        &work_alice,
+        &["commit", "-m", "Offline commit"],
+    )
+    .await?;
+
+    let alice_remote = format!(
+        "http://{}/git/{}/top-secret-repo.git",
+        alice_http_addr,
+        team_id.encode()
+    );
+    run_git(&work_alice, &["remote", "add", "origin", &alice_remote]).await?;
+    run_git(&work_alice, &["push", "-u", "origin", "main"]).await?;
+
+    assert_eq!(alice.pending_count()?, 4);
+    alice_srv.abort();
+    let _ = alice_srv.await;
+    drop(alice);
+    let alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    // Simulate a successful append whose reply never reached the client.
+    let queued: Vec<u8> = rusqlite::Connection::open(dir.join("local.sqlite"))?.query_row(
+        "SELECT event FROM outbox ORDER BY counter LIMIT 1",
+        [],
+        |row| row.get(0),
+    )?;
+    let _: encollab_proto::AppendEventsResponse = alice
+        .transport
+        .post_cbor(
+            "/v1/sync/append",
+            &encollab_proto::AppendEventsRequest {
+                space_id: space,
+                events: vec![encollab_crypto::from_cbor(&queued)?],
+            },
+        )
+        .await?;
+    drop(alice);
+    let alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.spawn_reminder_loop(|| true);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while alice.pending_count().unwrap() != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }).await?;
+    assert_eq!(alice.pending_count()?, 0);
+    alice.retry_outbox().await?;
+    assert_eq!(alice.db.get_sync_cursor(&space)?, cursor + 3);
+    bob.sync_space(space).await?;
+    assert_eq!(
+        bob.db.get_live_doc(&space, "doc")?.unwrap().1,
+        "local edits"
+    );
+    assert_eq!(bob.download_file(space, "offline.bin").await?.1, bytes);
+    let refs = bob.fetch_decrypted_git_refs(team_id).await?;
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].0.version, 1);
+    assert_eq!(refs[0].1.ref_name, "refs/heads/main");
+    Ok(())
+}
