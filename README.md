@@ -175,6 +175,7 @@ chmod +x encollab-server
 - **Files & Collaborative Suite**
   - Folder browser with drag-and-drop encrypted uploads (chunked 1 MiB blobs with per-file random FEKs). Slow or large uploads and downloads show a progress bar.
   - Default inline viewing for **images**, **PDFs** (`application/pdf`), **videos** (MP4/WebM/Ogg/MOV), and **Markdown (`.md`)** (opens in clean Read View with an Edit toggle and same-folder relative image/link support).
+  - Unknown file types open as plain text when the contents look like text, with the same Edit / Save New Version flow as known text files. Files that are clearly binary keep the download card.
   - Collaborative editors with `Ctrl+S`, 4.5s idle auto-sync, and blocking **"Saving..."** confirmation on click-away (with retry/stay/discard on failure):
     - `.md` — Markdown with live split preview and image insertion.
     - `.rdoc` — Rich text WYSIWYG editor.

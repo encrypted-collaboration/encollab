@@ -4347,6 +4347,76 @@ function docKind(path) {
   return 'binary';
 }
 
+function fileMimeType(f) {
+  return String(f?.mime_type || '');
+}
+
+function isKnownPlainTextFile(f, kind = docKind(f?.path || '')) {
+  return kind === 'text' || fileMimeType(f).startsWith('text/');
+}
+
+function looksLikePlainTextBytes(bytes) {
+  if (!bytes || !bytes.length) return true;
+  const sampleLen = Math.min(bytes.length, 8192);
+  let ctrl = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return false;
+    if (b < 32 && b !== 9 && b !== 10 && b !== 13) ctrl++;
+  }
+  let decodeEnd = sampleLen;
+  if (sampleLen < bytes.length) {
+    while (decodeEnd > 0 && (bytes[decodeEnd - 1] & 0xc0) === 0x80) decodeEnd--;
+    if (decodeEnd > 0 && bytes[decodeEnd - 1] >= 0xc0) decodeEnd--;
+  }
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, decodeEnd || sampleLen));
+  } catch (_) {
+    return false;
+  }
+  return ctrl / sampleLen <= 0.05;
+}
+
+async function fetchSpaceFileBytes(path) {
+  const res = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error(await res.text());
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+function decodePlainTextBytes(bytes) {
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+function plainTextFileBodyHtml(f, textBody) {
+  if (state.textFileEditing) {
+    state.docSavePending = { space: state.space, path: f.path, kind: 'text', versionId: f.version_id, mimeType: f.mime_type };
+    return `
+        <div class="card">
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;savePlainTextFile&quot;,&quot;${esc(f.path)}&quot;,&quot;${esc(f.version_id)}&quot;,&quot;${esc(f.mime_type)}&quot;]">Save New Version</button>
+            <button class="sm" data-ui-click="[&quot;uiCancelTextEdit&quot;]">Cancel</button>
+          </div>
+          <textarea id="plainTextEd" rows="20" data-ui-input="[&quot;markDocDirty&quot;]">${esc(textBody)}</textarea>
+        </div>`;
+  }
+  return `
+        <div class="card">
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;uiStartTextEdit&quot;]">Edit File</button>
+          </div>
+          <div class="code-view u-264ac676">${esc(textBody)}</div>
+        </div>`;
+}
+
+function binaryFileBodyHtml(f) {
+  return `
+        <div class="card">
+          <h4 class="u-mt-0">Encrypted Binary File</h4>
+          <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
+          <button class="primary" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download Decrypted File</button>
+        </div>`;
+}
+
 // RFC 4180 CSV parser & exporter (sheet formulas & evaluator live in /assets/sheet.js)
 function parseCsv(text) {
   const rows = [];
@@ -4596,30 +4666,13 @@ async function renderFiles(el, snapshot, pushedDoc) {
     const f = files.find(x => x.path === state.activeFile.path) || state.activeFile;
     state.activeFile = f;
     const kind = docKind(f.path);
+    const mime = fileMimeType(f);
     const spacePrefix = state.space === state.me.user_id ? 'me' : state.space;
     const universalHref = `#/${spacePrefix}/folder/${encodeURIComponent(f.path)}`;
 
-    const topBar = `
-      <div class="card file-topbar">
-        <div class="row">
-          <button class="sm" data-ui-click="[&quot;backToFiles&quot;]">← Back to Files</button>
-          <span class="mono"><b>${esc(f.path)}</b></span>
-          <span class="pill ok">${kind.toUpperCase()}</span>
-          ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || ((kind === 'text' || f.mime_type.startsWith('text/')) && state.textFileEditing))
-            ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
-            : ''}
-          <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
-        </div>
-        <div id="docPresenceBar" class="doc-presence-bar" hidden></div>
-        <div class="row-wrap">
-          <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
-          <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
-          <button class="sm" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download</button>
-          <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
-        </div>
-      </div>`;
-
     let bodyHtml = '';
+    let displayKind = kind;
+    let plainTextPreview = false;
     state.docSavePending = null;
     if (kind === 'md') {
       const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
@@ -4714,46 +4767,60 @@ async function renderFiles(el, snapshot, pushedDoc) {
             </div>
           </div>
         </div>`;
-    } else if (kind === 'image' || f.mime_type.startsWith('image/')) {
+    } else if (kind === 'image' || mime.startsWith('image/')) {
       const imgSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `<div class="focused-image-stage"><img src="${imgSrc}" alt="${esc(f.path)}" /></div>`;
-    } else if (kind === 'video' || (f.mime_type || '').startsWith('video/')) {
+    } else if (kind === 'video' || mime.startsWith('video/')) {
       const videoSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `<div class="focused-image-stage"><video src="${videoSrc}" controls playsinline preload="metadata" title="${esc(f.path)}"></video></div>`;
-    } else if (kind === 'pdf' || f.mime_type === 'application/pdf') {
+    } else if (kind === 'pdf' || mime === 'application/pdf') {
       const pdfSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `
         <div class="card u-e2c960fb">
           <iframe src="${pdfSrc}" title="${esc(f.path)}" class="u-pdf-frame"></iframe>
         </div>`;
-    } else if (kind === 'text' || f.mime_type.startsWith('text/')) {
+    } else if (isKnownPlainTextFile(f, kind)) {
       const txtRes = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}`, { credentials: 'same-origin' });
       const textBody = txtRes.ok ? await txtRes.text() : 'Failed to load file contents.';
-      if (state.textFileEditing) {
-        state.docSavePending = { space: state.space, path: f.path, kind: 'text', versionId: f.version_id, mimeType: f.mime_type };
-      }
-      bodyHtml = state.textFileEditing ? `
-        <div class="card">
-          <div class="row u-flex-end u-mb-8">
-            <button class="sm primary" data-ui-click="[&quot;savePlainTextFile&quot;,&quot;${esc(f.path)}&quot;,&quot;${esc(f.version_id)}&quot;,&quot;${esc(f.mime_type)}&quot;]">Save New Version</button>
-            <button class="sm" data-ui-click="[&quot;uiCancelTextEdit&quot;]">Cancel</button>
-          </div>
-          <textarea id="plainTextEd" rows="20" data-ui-input="[&quot;markDocDirty&quot;]">${esc(textBody)}</textarea>
-        </div>` : `
-        <div class="card">
-          <div class="row u-flex-end u-mb-8">
-            <button class="sm primary" data-ui-click="[&quot;uiStartTextEdit&quot;]">Edit File</button>
-          </div>
-          <div class="code-view u-264ac676">${esc(textBody)}</div>
-        </div>`;
+      if (state.tab !== 'files' || state.activeFile?.path !== f.path) return;
+      plainTextPreview = true;
+      bodyHtml = plainTextFileBodyHtml(f, textBody);
     } else {
-      bodyHtml = `
-        <div class="card">
-          <h4 class="u-mt-0">Encrypted Binary File</h4>
-          <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
-          <button class="primary" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download Decrypted File</button>
-        </div>`;
+      try {
+        const bytes = await fetchSpaceFileBytes(f.path);
+        if (state.tab !== 'files' || state.activeFile?.path !== f.path) return;
+        if (looksLikePlainTextBytes(bytes)) {
+          plainTextPreview = true;
+          displayKind = 'text';
+          bodyHtml = plainTextFileBodyHtml(f, decodePlainTextBytes(bytes));
+        } else {
+          bodyHtml = binaryFileBodyHtml(f);
+        }
+      } catch (_) {
+        if (state.tab !== 'files' || state.activeFile?.path !== f.path) return;
+        bodyHtml = binaryFileBodyHtml(f);
+      }
     }
+
+    const topBar = `
+      <div class="card file-topbar">
+        <div class="row">
+          <button class="sm" data-ui-click="[&quot;backToFiles&quot;]">← Back to Files</button>
+          <span class="mono"><b>${esc(f.path)}</b></span>
+          <span class="pill ok">${displayKind.toUpperCase()}</span>
+          ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || (plainTextPreview && state.textFileEditing))
+            ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
+            : ''}
+          <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
+        </div>
+        <div id="docPresenceBar" class="doc-presence-bar" hidden></div>
+        <div class="row-wrap">
+          <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
+          <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
+          <button class="sm" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download</button>
+          <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
+        </div>
+      </div>`;
 
     el.innerHTML = topBar + bodyHtml;
     if (kind === 'sheet') attachSheetHandlers();
