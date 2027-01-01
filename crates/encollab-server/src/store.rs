@@ -1,3 +1,4 @@
+mod storage;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,7 @@ impl ServerStore {
              PRAGMA foreign_keys = ON;",
         )?;
         init_schema(&conn)?;
+        storage::init(&conn)?;
 
         let (oprf_key, ca, server_cert_pem, server_key_pem) =
             load_or_init_secrets(&conn, dns_names)?;
@@ -1158,7 +1160,8 @@ impl ServerStore {
     }
 
     pub fn save_snapshot(&self, caller: &UserId, rec: SnapshotRecord) -> StoreResult<()> {
-        let conn = self.conn.lock().unwrap();
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_space_access_locked(&conn, caller, &rec.space_id, true)?;
         self.verify_snapshot_locked(&conn, &rec)?;
         let raw = to_cbor(&rec)?;
@@ -1174,6 +1177,11 @@ impl ServerStore {
                 now
             ],
         )?;
+        conn.execute(
+            "DELETE FROM managed_packs WHERE space=? AND hash=?",
+            params![rec.space_id.as_str_id(), rec.blob_hash.to_hex()],
+        )?;
+        conn.commit()?;
         Ok(())
     }
 
@@ -1208,6 +1216,17 @@ impl ServerStore {
         expected_hash: &Hash32,
         data: &[u8],
     ) -> StoreResult<()> {
+        self.put_typed_blob(caller, space_id, expected_hash, data, false)
+    }
+
+    pub(crate) fn put_typed_blob(
+        &self,
+        caller: &UserId,
+        space_id: &SpaceId,
+        expected_hash: &Hash32,
+        data: &[u8],
+        git: bool,
+    ) -> StoreResult<()> {
         let actual = Hash32(*blake3::hash(data).as_bytes());
         if &actual != expected_hash {
             return Err(StoreError::BadRequest("blob content hash mismatch".into()));
@@ -1230,10 +1249,6 @@ impl ServerStore {
         let mut db = self.conn.lock().unwrap();
         let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         check_space_access_locked(&conn, caller, space_id, true)?;
-        if let Some(tmp) = staged.as_ref().filter(|_| !path.exists()) {
-            fs::rename(&tmp.0, &path)?;
-        }
-
         let inserted = conn.execute(
             "INSERT OR IGNORE INTO blobs (blob_hash, space_id, size_bytes, created_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1246,6 +1261,29 @@ impl ServerStore {
         )?;
         if inserted > 0 {
             add_space_bytes_locked(&conn, space_id, data.len() as i64)?;
+        }
+        if git && inserted > 0 && matches!(space_id, SpaceId::Team(_)) {
+            conn.execute(
+                "INSERT INTO managed_packs(space,hash,retired) VALUES(?,?,?)",
+                params![
+                    space_id.as_str_id(),
+                    hex_hash,
+                    Utc::now().timestamp_millis()
+                ],
+            )?;
+        } else if !git {
+            // A general blob is never eligible for Git collection.
+            conn.execute(
+                "DELETE FROM managed_packs WHERE space=? AND hash=?",
+                params![space_id.as_str_id(), hex_hash],
+            )?;
+        }
+        if !path.exists() {
+            if let Some(tmp) = staged.as_ref() {
+                fs::rename(&tmp.0, &path)?;
+            } else {
+                fs::write(&path, data)?;
+            }
         }
         conn.commit()?;
         Ok(())
@@ -1293,7 +1331,8 @@ impl ServerStore {
         caller_device: &DeviceId,
         req: GitCasRefRequest,
     ) -> StoreResult<(GitCasRefResponse, String)> {
-        let conn = self.conn.lock().unwrap();
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let team_id = req.new_head.team_id;
         check_space_access_locked(&conn, caller, &SpaceId::Team(team_id), true)?;
 
@@ -1346,10 +1385,17 @@ impl ServerStore {
                 Utc::now().timestamp_millis()
             ],
         )?;
-        Ok((GitCasRefResponse {
-            accepted: true,
-            current_version: req.new_head.version,
-        }, team_hash))
+        if let Some(chain) = &req.pack_chain {
+            storage::replace_chain(&conn, &req.new_head, chain)?;
+        }
+        conn.commit()?;
+        Ok((
+            GitCasRefResponse {
+                accepted: true,
+                current_version: req.new_head.version,
+            },
+            team_hash,
+        ))
     }
 
     pub fn git_list_refs(
@@ -1499,7 +1545,8 @@ impl ServerStore {
     }
 
     pub fn inbox_send(&self, recipient: &UserId, sealed: &SealedBox) -> StoreResult<u64> {
-        let conn = self.conn.lock().unwrap();
+        let mut db = self.conn.lock().unwrap();
+        let conn = db.transaction()?;
         let exists: Option<i64> = conn
             .query_row(
                 "SELECT deleted FROM users WHERE user_id = ?1",
@@ -1518,6 +1565,7 @@ impl ServerStore {
         )?;
         let msg_id = conn.last_insert_rowid() as u64;
         add_space_bytes_locked(&conn, &SpaceId::Personal(*recipient), raw.len() as i64)?;
+        conn.commit()?;
         Ok(msg_id)
     }
 
@@ -1547,11 +1595,14 @@ impl ServerStore {
     }
 
     pub fn inbox_ack_delete(&self, recipient: &UserId, msg_id: u64) -> StoreResult<()> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "DELETE FROM inbox WHERE msg_id = ?1 AND recipient_user_id = ?2",
-            params![msg_id as i64, recipient.encode()],
-        )?;
+        let mut db = self.conn.lock().unwrap();
+        let tx = db.transaction()?;
+        let size: Option<i64> = tx.query_row("DELETE FROM inbox WHERE msg_id=? AND recipient_user_id=? RETURNING length(raw_sealed)",
+            params![msg_id,recipient.encode()],|r|r.get(0)).optional()?;
+        if let Some(n) = size {
+            add_space_bytes_locked(&tx, &SpaceId::Personal(*recipient), -n)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2050,6 +2101,19 @@ fn check_space_access_locked(
 }
 
 fn add_space_bytes_locked(conn: &Connection, space_id: &SpaceId, delta: i64) -> StoreResult<()> {
+    if delta > 0 {
+        let id = space_id.as_str_id();
+        let over: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM quotas q WHERE q.space=?1
+            AND q.bytes < ?2 + coalesce((SELECT bytes_used FROM users WHERE user_id=?1),
+                                      (SELECT bytes_used FROM teams WHERE team_id=?1),0))",
+            params![id, delta],
+            |r| r.get(0),
+        )?;
+        if over {
+            return Err(StoreError::Forbidden("storage quota exceeded".into()));
+        }
+    }
     match space_id {
         SpaceId::Personal(uid) => {
             conn.execute(

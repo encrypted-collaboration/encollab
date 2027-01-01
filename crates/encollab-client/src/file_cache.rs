@@ -12,7 +12,6 @@ use encollab_proto::SpaceId;
 
 pub(crate) type ChunkKey = (SpaceId, Hash32);
 pub(crate) const FILE_CHUNK_CACHE_DIR: &str = "file-chunk-cache";
-const MAX_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
 
 struct Entry {
@@ -31,19 +30,43 @@ pub(crate) struct FileChunkCache {
     max_chunk_bytes: usize,
     generation: u64,
     invalidated: HashSet<SpaceId>,
+    pinned: HashSet<ChunkKey>,
 }
 
 impl FileChunkCache {
-    pub(crate) fn open(data_dir: &Path, max_chunk_bytes: usize) -> Self {
-        Self::new(
+    pub(crate) fn open(
+        data_dir: &Path,
+        max_chunk_bytes: usize,
+        limit: u64,
+        pinned: HashSet<ChunkKey>,
+    ) -> Self {
+        Self::configured(
             data_dir.join(FILE_CHUNK_CACHE_DIR),
-            MAX_CACHE_BYTES,
+            limit,
             MAX_CACHE_ENTRIES,
             max_chunk_bytes,
+            pinned,
         )
     }
 
+    #[cfg(test)]
     fn new(root: PathBuf, max_bytes: u64, max_entries: usize, max_chunk_bytes: usize) -> Self {
+        Self::configured(
+            root,
+            max_bytes,
+            max_entries,
+            max_chunk_bytes,
+            HashSet::new(),
+        )
+    }
+
+    fn configured(
+        root: PathBuf,
+        max_bytes: u64,
+        max_entries: usize,
+        max_chunk_bytes: usize,
+        pinned: HashSet<ChunkKey>,
+    ) -> Self {
         let mut cache = Self {
             root,
             entries: VecDeque::new(),
@@ -53,6 +76,7 @@ impl FileChunkCache {
             max_chunk_bytes,
             generation: 0,
             invalidated: HashSet::new(),
+            pinned,
         };
         // Rebuild the index rather than depending on a second persistent database.
         let mut found = Vec::new();
@@ -135,7 +159,14 @@ impl FileChunkCache {
 
     fn trim(&mut self) {
         while self.bytes > self.max_bytes || self.entries.len() > self.max_entries {
-            let Some(entry) = self.entries.pop_front() else { break };
+            let Some(index) = self
+                .entries
+                .iter()
+                .position(|e| !self.pinned.contains(&e.key))
+            else {
+                break;
+            };
+            let entry = self.entries.remove(index).unwrap();
             self.bytes -= entry.len;
             if let Err(err) = fs::remove_file(self.path(entry.key)) {
                 if err.kind() != std::io::ErrorKind::NotFound {
@@ -180,7 +211,7 @@ impl FileChunkCache {
         let guard = cache.lock().unwrap();
         if generation != guard.generation
             || guard.invalidated.contains(&key.0)
-            || data.len() as u64 > guard.max_bytes
+            || (data.len() as u64 > guard.max_bytes && !guard.pinned.contains(&key))
             || data.len() > guard.max_chunk_bytes
             || guard.max_entries == 0
         {
@@ -223,6 +254,29 @@ impl FileChunkCache {
             tracing::debug!("could not write encrypted chunk cache: {err}");
             return;
         }
+    }
+
+    pub(crate) fn configure(&mut self, limit: u64, pins: HashSet<ChunkKey>, clear: bool) {
+        self.pinned = pins;
+        if clear {
+            self.generation = self.generation.wrapping_add(1);
+            self.max_bytes = 0;
+            self.trim();
+        }
+        self.max_bytes = limit;
+        self.trim();
+    }
+
+    pub(crate) fn usage(&self, space: SpaceId) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| e.key.0 == space)
+            .map(|e| e.len)
+            .sum()
+    }
+
+    pub(crate) fn contains(&self, key: ChunkKey) -> bool {
+        self.path(key).is_file()
     }
 
     pub(crate) fn invalidate_space(&mut self, space: SpaceId) {

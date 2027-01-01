@@ -117,6 +117,7 @@ pub fn build_router(state: AppState) -> Router {
         // Owner-only zero-knowledge administration
         .route("/v1/admin/users", get(admin_list_users))
         .route("/v1/admin/teams", get(admin_list_teams))
+        .route("/v1/admin/storage", post(admin_storage))
         .route("/v1/admin/role", post(admin_set_role))
         .route("/v1/admin/user/{user_id}", delete(admin_delete_user))
         .route("/v1/admin/team/{team_id}", delete(admin_delete_team))
@@ -648,18 +649,29 @@ async fn sync_get_snapshot(
     cbor_resp(&snap)
 }
 
+#[derive(Default, Deserialize)]
+struct BlobUpload {
+    #[serde(default)]
+    git: bool,
+}
+
 async fn blob_put(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerCertIdentity>,
     Path((space_str, hash_hex)): Path<(String, String)>,
+    Query(upload): Query<BlobUpload>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let (uid, _, _) = require_auth(&state, &peer)?;
     let space_id = parse_space_id(&space_str)?;
     let hash = Hash32::from_hex(&hash_hex).map_err(StoreError::Crypto)?;
-    tokio::task::spawn_blocking(move || state.store.put_blob(&uid, &space_id, &hash, &body))
-        .await
-        .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
+    tokio::task::spawn_blocking(move || {
+        state
+            .store
+            .put_typed_blob(&uid, &space_id, &hash, &body, upload.git)
+    })
+    .await
+    .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
     Ok(StatusCode::CREATED.into_response())
 }
 
@@ -923,4 +935,41 @@ async fn pairing_relay(State(state): State<AppState>, Extension(peer): Extension
         Some((uid,did))
     } else { None };
     cbor_resp(&state.store.pairing_relay(owner,&op,token,value)?)
+}
+
+async fn admin_storage(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerCertIdentity>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    use encollab_proto::StorageAdmin;
+    let (_, _, role) = require_auth(&state, &peer)?;
+    if role != ServerRole::Owner {
+        return Err(ApiError(StoreError::Forbidden(
+            "owner role required".into(),
+        )));
+    }
+    let action: StorageAdmin = decode_cbor(&body)?;
+    let result = tokio::task::spawn_blocking(move || {
+        let store = state.store;
+        match action {
+            StorageAdmin::Report => store.storage_report(),
+            StorageAdmin::Preview => store.cleanup_packs(false),
+            StorageAdmin::Collect => store.cleanup_packs(true),
+            StorageAdmin::Quota { space, bytes } => {
+                store.set_storage_quota(&space, bytes)?;
+                Ok(serde_json::json!({"saved":true}))
+            }
+            StorageAdmin::Policy {
+                grace_days,
+                warn_bytes,
+            } => {
+                store.storage_policy(Some(grace_days), Some(warn_bytes))?;
+                Ok(serde_json::json!({"saved":true}))
+            }
+        }
+    })
+    .await
+    .map_err(|e| StoreError::Io(std::io::Error::other(e)))??;
+    cbor_resp(&result)
 }
