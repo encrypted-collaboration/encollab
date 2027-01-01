@@ -55,12 +55,20 @@ const assert = require('node:assert/strict');
         scoped.push(u.pathname);
         if (req.method()!=='GET') writes.push(req.method()+' '+u.pathname);
       }
-      if (multiple && p === '/_accounts') {
+      if (p === '/_accounts') {
         if (req.method()==='POST') return r.fulfill({json:{base:second}});
+        if (!multiple) return r.fulfill({json:[{
+          base:'', unlocked:true, user:'u1me', name:'Me', server:'https://home.example',
+          teams:[{team_id:'t1team',role:'write',name:'Team'}], recent:[],
+          connected:true, server_version:'1.2.3', server_version_state:'known'
+        }]});
         return r.fulfill({json:['',second].map(base=>base && workLocked ? {base,unlocked:false} : ({
           base, unlocked:true, user:base?'u1work':'u1me', name:base?'Work':'Home',
           server:base?'https://work.example':'https://home.example',
-          teams:[{team_id:'t1team',role:'write',name:base?'Work team':'Home team'}],recent:[]
+          teams:[{team_id:'t1team',role:'write',name:base?'Work team':'Home team'}],recent:[],
+          connected: base ? false : true,
+          server_version: base ? null : '1.2.3',
+          server_version_state: base ? 'unavailable' : 'known'
         }))});
       }
       if (multiple && p === '/_accounts/query') {
@@ -142,7 +150,12 @@ const assert = require('node:assert/strict');
       });
     });
     await page.goto('http://localhost:8050/');
-    await page.waitForSelector('#serverVersion:has-text("Server v1.2.3")');
+    await page.waitForSelector('.brand-ver:has-text("Client v")');
+    assert.equal(await page.locator('#serverVersion, #wsStatus, .sidebar-footer').count(), 0);
+    assert.equal((await page.locator('.brand-ver').textContent()).includes('Server'), false);
+    await page.waitForSelector('.workspace-group small:has-text("Server v1.2.3")');
+    await page.waitForSelector('.workspace-group small:has-text("Connected")');
+    await page.waitForSelector('#accountLink:has-text("Connected")');
     await page.waitForSelector('#chatIn');
     await page.fill('#chatIn', 'Hi @bo');
     await page.waitForSelector('#refAcPopup .active');
@@ -493,8 +506,12 @@ const assert = require('node:assert/strict');
     console.log('Sheet file menu and rename passed');
     multiple = true;
     await page.goto('http://localhost:8050/');
-    await page.waitForSelector('#serverVersion:has-text("Server version unavailable")');
     await page.waitForSelector('.workspace-group:has-text("Work team")');
+    await page.waitForSelector('.workspace-group:has-text("Home") small:has-text("Server v1.2.3")');
+    await page.waitForSelector('.workspace-group:has-text("Work") small:has-text("unavailable")');
+    await page.waitForSelector('.workspace-group:has-text("Work") small:has-text("Offline")');
+    await page.waitForSelector('#accountLink:has-text("Connected")');
+    assert.equal(await page.locator('.workspace-link:has-text("Server"), .workspace-link:has-text("Offline"), .workspace-link:has-text("Connected")').count(), 0);
     assert.equal(await page.locator('.workspace-link:visible').count(),4);
     await page.evaluate(base=>accountSocket.onmessage({data:JSON.stringify({
       base,id:'alert1',kind:'chat_message',time:Date.now(),space:'t1team',route:'/#/t1team/chat/general'
@@ -555,6 +572,7 @@ const assert = require('node:assert/strict');
     workLocked = true;
     await page.evaluate(()=>refreshAccounts());
     await page.waitForSelector('#accountList:has-text("Locked")');
+    assert.equal(await page.locator('.account-item:has-text("Locked")').textContent().then(t=>/Server v|Offline|Connected|unknown|unavailable/.test(t)), false);
     assert.equal(await page.locator('#ceTitle, .cal-chip:has-text("Work event")').count(),0);
     workLocked = false;
     await page.evaluate(()=>refreshAccounts());
@@ -569,8 +587,9 @@ const assert = require('node:assert/strict');
     await page.waitForURL('**'+second+'/#/t1team/chat/general');
     await page.waitForSelector('#accountIndicator:has-text("work.example")');
     await page.waitForSelector('#chatIn');
-    await page.waitForSelector('#serverVersion:has-text("Server v2.0.0-rc.1")');
-    assert(scoped.includes(second+'/api/server-version'));
+    await page.waitForSelector('.workspace-group:has-text("Work") small:has-text("Offline")');
+    await page.waitForSelector('#accountLink:has-text("Offline")');
+    assert.equal(await page.locator('#serverVersion').count(), 0);
     assert(scoped.includes(second+'/api/me'));
     assert(scoped.every(p=>p.startsWith(second+'/api/')),JSON.stringify(scoped));
     assert((await page.evaluate(()=>gitCloneUrlFor('repo'))).includes(second+'/git/t1team/'));

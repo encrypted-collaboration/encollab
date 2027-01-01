@@ -31,6 +31,33 @@ struct PendingPaperKey {
     paper_key: String,
 }
 
+#[derive(Clone, Default)]
+struct RemoteStatus {
+    // None while the first remote check is still in flight.
+    connected: Option<bool>,
+    version: RemoteVersion,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum RemoteVersion {
+    #[default]
+    Checking,
+    Known(String),
+    Unknown,
+    Unavailable,
+}
+
+impl RemoteStatus {
+    fn version_fields(&self) -> (Value, &'static str) {
+        match &self.version {
+            RemoteVersion::Checking => (Value::Null, "checking"),
+            RemoteVersion::Known(version) => (json!(version), "known"),
+            RemoteVersion::Unknown => (Value::Null, "unknown"),
+            RemoteVersion::Unavailable => (Value::Null, "unavailable"),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct ManagedState {
     base: String,
@@ -44,11 +71,51 @@ struct ManagedState {
     inner: Arc<RwLock<Option<(ClientEngine, Router, Arc<RwLock<Option<RealtimeHandle>>>)>>>,
     session: Arc<AtomicU64>,
     pending_paper: Arc<RwLock<Option<PendingPaperKey>>>,
+    remote: Arc<RwLock<RemoteStatus>>,
+}
+
+impl ManagedState {
+    fn set_connected(&self, connected: Option<bool>) {
+        let mut remote = self.remote.write().unwrap();
+        if remote.connected == connected { return; }
+        remote.connected = connected;
+        drop(remote);
+        self.changed();
+    }
+
+    fn apply_version(&self, version: Option<String>, reachable: bool) {
+        let mut remote = self.remote.write().unwrap();
+        let next = match version {
+            Some(value) => RemoteVersion::Known(value),
+            None if reachable => match &remote.version {
+                RemoteVersion::Known(value) => RemoteVersion::Known(value.clone()),
+                _ => RemoteVersion::Unknown,
+            },
+            None if remote.connected.is_none() => RemoteVersion::Checking,
+            None => match &remote.version {
+                RemoteVersion::Known(value) => RemoteVersion::Known(value.clone()),
+                RemoteVersion::Unknown => RemoteVersion::Unknown,
+                _ => RemoteVersion::Unavailable,
+            },
+        };
+        let changed = remote.version != next;
+        remote.version = next;
+        drop(remote);
+        if changed { self.changed(); }
+    }
+
+    fn remote_snapshot(&self, live: bool) -> RemoteStatus {
+        let mut remote = self.remote.read().unwrap().clone();
+        if live { remote.connected = Some(true); }
+        else if remote.connected == Some(true) { remote.connected = Some(false); }
+        remote
+    }
 }
 
 impl ManagedState {
     async fn activate(&self, mut engine: ClientEngine) {
         let session_gen = self.session.fetch_add(1, Ordering::SeqCst) + 1;
+        *self.remote.write().unwrap() = RemoteStatus::default();
         engine.account_feed = Some(AccountFeed {
             base: self.base.clone(), events: self.events.clone(), recent: Default::default(),
             generation: self.session.clone(), session: session_gen,
@@ -72,10 +139,27 @@ impl ManagedState {
         engine.spawn_reminder_loop(move || session.load(Ordering::SeqCst) == session_gen);
 
         let monitor = engine.clone();
+        let status = self.clone();
+        let version_status = status.clone();
+        let version_engine = engine.clone();
+        let version_session = self.session.clone();
+        tokio::spawn(async move {
+            use std::time::Duration;
+            while version_session.load(Ordering::SeqCst) == session_gen {
+                let live = version_status.inner.read().unwrap().as_ref()
+                    .and_then(|(_, _, slot)| slot.read().unwrap().clone())
+                    .is_some_and(|handle| handle.connected());
+                let version = version_engine.transport.server_version().await;
+                if version_session.load(Ordering::SeqCst) != session_gen { break; }
+                version_status.apply_version(version.clone(), live || version.is_some());
+                tokio::time::sleep(Duration::from_secs(8)).await;
+            }
+        });
         let connect = move || {
             let engine = engine.clone();
             let rt_slot = rt_slot.clone();
             let session = self_session.clone();
+            let status = status.clone();
             async move {
                 let personal = SpaceId::Personal(engine.user_id());
                 let mut teams = engine.cached_my_teams().unwrap_or_default();
@@ -101,8 +185,11 @@ impl ManagedState {
                     }
                     *slot = Some(h.clone());
                     drop(slot);
+                    status.set_connected(Some(true));
                     // The local UI WebSocket can outlive the server connection.
                     engine.notify_ui("direct_resync", &engine.user_id().encode());
+                } else {
+                    status.set_connected(Some(false));
                 }
                 let handle = rt_slot.read().unwrap().clone();
                 if let Some(h) = handle {
@@ -141,6 +228,7 @@ impl ManagedState {
                 }
             }
         };
+        let link = self.clone();
         #[cfg(not(target_os = "android"))]
         tokio::spawn(async move {
             use std::time::Duration;
@@ -150,11 +238,14 @@ impl ManagedState {
                 while generation.load(Ordering::SeqCst) == session_gen
                     && live.read().unwrap().as_ref().is_some_and(RealtimeHandle::connected) {
                     retry = 2;
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
                 }
                 if let Some(h) = live.write().unwrap().take() {
                     h.close();
+                    link.set_connected(Some(false));
                     monitor.notify_ui("direct_offline", &monitor.user_id().encode());
+                } else if generation.load(Ordering::SeqCst) == session_gen {
+                    link.set_connected(Some(false));
                 }
                 if generation.load(Ordering::SeqCst) != session_gen { break; }
                 tokio::time::sleep(Duration::from_secs(retry)).await;
@@ -168,6 +259,7 @@ impl ManagedState {
             'reconnect: loop {
                 if let Some(h) = live.write().unwrap().take() {
                     h.close();
+                    link.set_connected(Some(false));
                     monitor.notify_ui("direct_offline", &monitor.user_id().encode());
                 }
                 if generation.load(Ordering::SeqCst) != session_gen { break; }
@@ -183,7 +275,7 @@ impl ManagedState {
                     retry = 2;
                     tokio::select! {
                         _ = changes.changed() => continue 'reconnect,
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                     }
                 }
                 if changes.has_changed().unwrap_or(true) { continue; }
@@ -482,6 +574,7 @@ async fn setup_lock(State(st): State<ManagedState>) -> Response {
         android_event("locked", &st.base);
     }
     let old = st.inner.write().unwrap().take();
+    *st.remote.write().unwrap() = RemoteStatus::default();
     if let Some((engine, _, rt_slot)) = old {
         engine.close_windows();
         st.changed();
@@ -727,9 +820,14 @@ async fn account_list(State(hub): State<Accounts>, headers: HeaderMap) -> Respon
             cookies.append(header::SET_COOKIE, session_cookie_header(&engine.local_api_token(), base));
             let teams = crate::web_ui::team_list_from_cache(engine).unwrap_or_default();
             let recent = engine.account_feed.as_ref().map(|feed| feed.recent.lock().unwrap().clone());
+            let live = inner.as_ref().and_then(|(_, _, slot)| slot.read().unwrap().clone())
+                .is_some_and(|handle| handle.connected());
+            let remote = st.remote_snapshot(live);
+            let (server_version, server_version_state) = remote.version_fields();
             rows.push(json!({"base":base,"unlocked":true,"name":engine.display_name(),
                 "user":engine.user_id().encode(),"server":engine.ks.read().unwrap().server_url,
-                "teams":teams,"recent":recent}));
+                "teams":teams,"recent":recent,"connected":remote.connected,
+                "server_version":server_version,"server_version_state":server_version_state}));
         } else if pending || st.data_dir.join("keystore.enc").exists() || base.is_empty() {
             rows.push(json!({"base":base,"unlocked":false,"pending":pending}));
         }
@@ -961,6 +1059,7 @@ impl Accounts {
             inner: Arc::new(RwLock::new(None)),
             session: Arc::new(AtomicU64::new(0)),
             pending_paper: Arc::new(RwLock::new(None)),
+            remote: Arc::new(RwLock::new(RemoteStatus::default())),
         };
         if let Some(pass) = initial_passphrase {
             if data_dir.join("keystore.enc").exists() {
@@ -1292,6 +1391,17 @@ async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Resul
     let rows = value(directory).await;
     assert_eq!(rows.as_array().unwrap().len(),2);
     assert_ne!(rows[0]["server"],rows[1]["server"]);
+    let version = env!("CARGO_PKG_VERSION");
+    for _ in 0..40 {
+        let rows = value(call(&app,"/_accounts",&session,None).await).await;
+        if rows.as_array().unwrap().iter().all(|row| row["connected"]==true && row["server_version"]==version) { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let rows = value(call(&app,"/_accounts",&session,None).await).await;
+    assert_eq!(rows[0]["connected"], true);
+    assert_eq!(rows[1]["connected"], true);
+    assert_eq!(rows[0]["server_version"], version);
+    assert_eq!(rows[1]["server_version"], version);
     for body in [json!({"view":"search","text":"notes"}), json!({"view":"agenda"})] {
         let results = value(call(&app,"/_accounts/query",&session,Some(body)).await).await;
         assert!(results[""].is_array() && results[other].is_array(), "{results}");
@@ -1306,6 +1416,7 @@ async fn concurrent_accounts_have_separate_sessions_and_locks() -> anyhow::Resul
     let results = value(call(&app,"/_accounts/query",&session,Some(json!({"view":"agenda"}))).await).await;
     assert!(results.get("").is_none() && results[other].is_array());
     assert_eq!(rows[0]["unlocked"],false);
+    assert!(rows[0].get("connected").is_none() && rows[0].get("server_version").is_none());
     assert_eq!(rows[1]["unlocked"],true);
     assert!(call(&app,"/_accounts",&session,Some(json!({"action":"remove","base":other}))).await.status().is_success());
     assert_eq!(call(&app,&format!("{other}/api/me"),&tokens[1],None).await.status(),StatusCode::NOT_FOUND);

@@ -1125,10 +1125,9 @@ function connectLocalWs() {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${window.location.host}${accountBase}/api/ws`);
   state.ws = ws;
-  const badge = document.getElementById('wsStatus');
   ws.onopen = () => {
     if (localConnectedOnce) {
-      refreshServerVersion();
+      refreshAccounts().catch(console.warn);
       refreshAllRefs();
       if (!state.docDirty && !state.editingMsgId) render();
     }
@@ -1136,11 +1135,9 @@ function connectLocalWs() {
     profileCache.clear();
     hydrateProfiles(document);
     syncDirectHeads().catch(()=>{});
-    badge.textContent = 'Connected'; badge.style.color = '#56d364'; };
+  };
   ws.onclose = () => {
     directReady = false; ++directGeneration;
-    badge.textContent = 'Reconnecting...';
-    badge.style.color = 'var(--warn)';
     setTimeout(connectLocalWs, 1800);
   };
   ws.onmessage = async (ev) => {
@@ -1853,17 +1850,9 @@ function bindChrome() {
   });
 }
 
-async function refreshServerVersion() {
-  const label = document.getElementById('serverVersion');
-  const version = await api('/api/server-version').catch(() => null);
-  label.textContent = typeof version === 'string' && version
-    ? 'Server v' + version : 'Server version unavailable';
-}
-
 async function init() {
   bindChrome();
   state.me = await api('/api/me');
-  refreshServerVersion();
   const title = state.me.server_role === 'ordinary' ? "You are an ordinary user on this server; you cannot create teams" : "You have elevated rights on this server and can create teams";
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
@@ -6982,7 +6971,45 @@ async function addLocalAccount() {
 function unlockedAccounts() {
   if (accounts.length) return accounts.filter(a=>a.unlocked);
   return [{base:accountBase, user:state.me.user_id, name:state.me.display_name,
-    server:location.host, teams:state.teams, unlocked:true, recent:[]}];
+    server:location.host, teams:state.teams, unlocked:true, recent:[],
+    connected:null, server_version:null, server_version_state:'checking'}];
+}
+
+function accountLinkState(a) {
+  if (a?.connected===true) return 'connected';
+  if (a?.connected===false) return 'offline';
+  return 'checking';
+}
+
+function accountLinkLabel(state) {
+  return state==='connected' ? 'Connected' : state==='offline' ? 'Offline' : 'Checking';
+}
+
+function accountVersionLabel(a) {
+  if (a.server_version_state==='known' && a.server_version) return 'Server v'+a.server_version;
+  if (a.server_version_state==='unknown') return 'unknown';
+  if (a.server_version_state==='unavailable') return 'unavailable';
+  if (typeof a.server_version==='string' && a.server_version) return 'Server v'+a.server_version;
+  return a.connected===false ? 'unavailable' : 'Checking';
+}
+
+function accountVersionProblem(a, unlocked) {
+  const label = accountVersionLabel(a);
+  if (label==='unknown' || label==='unavailable') return true;
+  if (label==='Checking' || !a.server_version) return false;
+  return unlocked.some(other => other.base!==a.base && other.server_version && other.server_version!==a.server_version);
+}
+
+function accountStatusText(a) {
+  return `${a.server} · ${accountVersionLabel(a)} · ${accountLinkLabel(accountLinkState(a))}`;
+}
+
+function drawAccountLink(a) {
+  const mark = document.getElementById('accountLink');
+  if (!mark) return;
+  const state = accountLinkState(a);
+  mark.dataset.state = state;
+  mark.textContent = accountLinkLabel(state);
 }
 
 async function selectWorkspace(base, id) {
@@ -7022,7 +7049,10 @@ function drawAccounts() {
   const list = document.getElementById('accountList');
   list.replaceChildren();
   let unread = 0;
-  for (const a of accounts.length ? accounts : unlockedAccounts()) {
+  const rows = accounts.length ? accounts : unlockedAccounts();
+  const unlocked = rows.filter(a=>a.unlocked);
+  const quiet = unlocked.length && unlocked.every(a=>a.connected===true && !accountVersionProblem(a, unlocked));
+  for (const a of rows) {
     if (!a.unlocked) {
       const unlock = document.createElement('button');
       unlock.className = 'account-item';
@@ -7045,7 +7075,11 @@ function drawAccounts() {
       else localStorage.setItem(preference,'1');
     };
     const summary = document.createElement('summary');
-    summary.innerHTML = `<b>${esc(a.name)}${count ? ' ('+count+')' : ''}</b><small>${esc(a.server)}</small>`;
+    const link = accountLinkState(a);
+    const statusClass = link==='offline' ? 'account-offline' : link==='checking' ? 'account-checking' :
+      accountVersionProblem(a, unlocked) ? 'account-version' : '';
+    summary.innerHTML = `<b>${esc(a.name)}${count ? ' ('+count+')' : ''}</b><small class="${statusClass}">${esc(accountStatusText(a))}</small>`;
+    if (quiet) summary.querySelector('small').classList.add('muted');
     group.append(summary);
     for (const t of accountSpaces(a)) {
       const btn = document.createElement('button');
@@ -7062,6 +7096,7 @@ function drawAccounts() {
       document.getElementById('accountName').textContent = a.name;
       document.title = accountLabel(a)+' · Encollab';
       document.getElementById('accountIndicator').textContent = accounts.length>1 ? accountLabel(a) : '';
+      drawAccountLink(a);
     }
   }
   document.getElementById('otherUnread').textContent = unread ? '('+unread+')' : '';
@@ -7136,13 +7171,38 @@ function startAccountFeed() {
   };
 }
 
+async function pollAccountStatus() {
+  const response = await fetch('/_accounts',{headers:accountHeaders,cache:'no-store'});
+  if (!response.ok) return;
+  const rows = await response.json();
+  if (!Array.isArray(rows) || !rows.length || !accounts.length) return;
+  let changed = false;
+  for (const row of rows) {
+    const current = accounts.find(a=>a.base===row.base);
+    if (!current || current.unlocked!==row.unlocked) return refreshAccounts();
+    if (!row.unlocked) continue;
+    if (current.connected!==row.connected || current.server_version!==row.server_version
+        || current.server_version_state!==row.server_version_state) {
+      current.connected = row.connected;
+      current.server_version = row.server_version;
+      current.server_version_state = row.server_version_state;
+      changed = true;
+    }
+  }
+  if (changed) drawAccounts();
+}
+
 async function startAccounts() {
-  if (!await refreshAccounts()) return;
+  if (!await refreshAccounts()) {
+    drawAccounts();
+    return;
+  }
   document.getElementById('addAccount').onclick = addLocalAccount;
   document.getElementById('manageAccounts').onclick = () => switchTab('manage');
   window.addEventListener('storage',e=>{ if (e.key?.startsWith('activity.seen')) drawAccounts(); });
   window.addEventListener('pageshow',e=>{ if (e.persisted) location.reload(); });
   startAccountFeed();
+  setInterval(() => pollAccountStatus().catch(console.warn), 3000);
 }
 
 function accountResult(parent, account, title, detail, route) {
