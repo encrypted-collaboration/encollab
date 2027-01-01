@@ -1191,3 +1191,5 @@ aside > * { flex-shrink: 0; }
   .issue-rule { gap:5px; }
   #issueTools { overflow:auto }
 }
+
+#boardView { width:auto; max-width:min(240px,100%); }

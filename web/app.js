@@ -76,13 +76,16 @@ function uiSetCustomFieldFromInputs(id) {
   if (document.getElementById('cfKey').value.trim()===ISSUE_DUE) return toast('Use the due date control',true);
   setCustomField(id, document.getElementById('cfKey').value.trim(), document.getElementById('cfVal').value.trim());
 }
+function issueSearchState() {
+  return state.issueView === 'kanban' ? state.board : state.issueFilter;
+}
 function uiIssueSearch() {
-  state.issueFilter.q = document.getElementById('iq').value;
+  issueSearchState().q = document.getElementById('iq').value;
   saveIssuePrefs();
   render();
 }
 function uiClearIssueSearch() {
-  state.issueFilter.q = '';
+  issueSearchState().q = '';
   saveIssuePrefs();
   render();
 }
@@ -1688,9 +1691,9 @@ function issuePrefsKey(space) {
 }
 function saveIssuePrefs() {
   if (!state.space) return;
-  const {issueView, issueFilter, issueList, issueViews} = state;
+  const {issueView, issueFilter, issueList, issueViews, board} = state;
   try {
-    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({issueView, issueFilter, issueList, issueViews}));
+    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({issueView, issueFilter, issueList, issueViews, board}));
   } catch (_) { toast('Could not save issue preferences on this device', true); }
 }
 function loadIssuePrefs() {
@@ -1704,6 +1707,7 @@ function loadIssuePrefs() {
   state.selectedIssues.clear();
   state.issueView = p.issueView === 'search' ? 'search' : 'kanban';
   state.issueViews = p.issueViews || [];
+  state.board = p.board || {view:'', q:''};
   state.issueList = p.issueList || defaultIssueList();
   const f = p.issueFilter || {};
   state.issueFilter = f.tree ? f : DEFAULT_ISSUE_FILTER();
@@ -2034,8 +2038,7 @@ async function applySpaceChange(space, d, base = accountBase) {
   }
   if (state.tab === 'issues') {
     if (v.issues && d.type === 'issue') {
-      const f = state.issueFilter;
-      if (f.q || v.editingFilters)
+      if (v.issueQuery || v.editingFilters)
         return showNewVersion(el,'Issues changed · Refresh search');
       replaceRow(v.issues,'issue_id',d.id,r);
       return renderIssues(el,v.issues);
@@ -3177,6 +3180,7 @@ function mountIssueTools(el, fields, statuses, rows) {
   };
   find('removeView').onclick=()=>openConfirmModal('Delete saved view',
     `Delete “${views[selected].name}”? The issues will be kept.`,'Delete view',()=>{
+      if (state.board.view===views[selected].name) state.board.view='';
       views.splice(selected,1); commit();
     });
   const columns=find('issueColumns');
@@ -3254,10 +3258,17 @@ async function renderIssues(el, snapshot) {
     return;
   }
 
-  const q = state.issueFilter.q.trim();
+  const onBoard = state.issueView === 'kanban';
+  const saved = onBoard && state.issueViews.find(v=>v.name===state.board.view);
+  const quick = issueSearchState().q.trim();
+  const savedQuery = saved ? saved.filter.q.trim() : '';
+  const q = currentView.issueQuery = savedQuery && quick
+    ? `(${savedQuery}) AND (${quick})` : savedQuery || quick;
   const url = '/api/spaces/'+encodeURIComponent(state.space)+'/issues';
   const rows = currentView.issues = snapshot ?? await api(url+(q?'?q='+encodeURIComponent(q):''));
-  const issues = state.issueView === 'search' ? issueRows(rows) : rows;
+  const now = Date.now();
+  const issues = !onBoard ? issueRows(rows)
+    : saved ? rows.filter(i=>issueMatches(i,saved.filter.tree,now)) : rows;
   const fields = state.issueView === 'search' ? issueFields(q ? await api(url) : rows,wsMeta) : [];
   const headerBar = `
     <div class="card row-wrap u-row-between">
@@ -3265,10 +3276,14 @@ async function renderIssues(el, snapshot) {
         <button class="sm ${state.issueView === 'kanban' ? 'primary' : ''}" data-ui-click="[&quot;uiIssueView&quot;,&quot;kanban&quot;]">Kanban Board</button>
         <button class="sm ${state.issueView === 'search' ? 'primary' : ''}" data-ui-click="[&quot;uiIssueView&quot;,&quot;search&quot;]">List view</button>
       </div>
+      ${onBoard ? `<select id="boardView" aria-label="Saved view" title="Filter cards using a saved list view">
+        <option value="">All issues</option>
+        ${state.issueViews.map(v=>`<option ${saved===v?'selected':''}>${esc(v.name)}</option>`).join('')}
+      </select>` : ''}
       <div class="row u-flex-1 u-max-480">
-        <input id="iq" placeholder="Quick FTS5 search..." value="${esc(state.issueFilter.q)}" />
+        <input id="iq" placeholder="Quick FTS5 search..." value="${esc(quick)}" />
         <button class="sm" data-ui-click="[&quot;uiIssueSearch&quot;]">Search</button>
-        ${state.issueFilter.q ? `<button class="sm" data-ui-click="[&quot;uiClearIssueSearch&quot;]">Clear</button>` : ''}
+        ${quick ? `<button class="sm" data-ui-click="[&quot;uiClearIssueSearch&quot;]">Clear</button>` : ''}
         <button class="sm primary" data-ui-click="[&quot;openNewIssueModal&quot;]">+ New Issue</button>
       </div>
     </div>`;
@@ -3307,6 +3322,11 @@ async function renderIssues(el, snapshot) {
               </div>`).join('')}
           </div>`).join('')}
       </div>`;
+    el.querySelector('#boardView').onchange = e=>{
+      state.board.view = state.issueViews[e.target.selectedIndex-1]?.name || '';
+      saveIssuePrefs();
+      render();
+    };
   } else {
     // ADVANCED SEARCH & BULK ACTIONS VIEW
     const allIds = issues.map(i => i.issue_id);
@@ -3358,7 +3378,7 @@ async function renderIssues(el, snapshot) {
 
   }
   document.getElementById('iq')?.addEventListener('keydown', e => {
-    if (e.key === 'Enter') { state.issueFilter.q = e.target.value; saveIssuePrefs(); render(); }
+    if (e.key === 'Enter') uiIssueSearch();
   });
   updateDueColors();
   document.getElementById('bulkTag')?.addEventListener('keydown', e => {
