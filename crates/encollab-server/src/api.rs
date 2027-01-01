@@ -102,6 +102,7 @@ fn parse_space_id(s: &str) -> Result<SpaceId, ApiError> {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/version", get(server_version))
         .route("/v1/ca.pem", get(get_ca_pem))
         // Unauthenticated PQ-hybrid TLS invite registration & paper-key recovery
         .route("/v1/auth/oprf_eval", post(auth_oprf_eval))
@@ -165,6 +166,14 @@ pub fn build_router(state: AppState) -> Router {
         // Realtime push + RAM-only ephemeral chat WebSocket over mTLS
         .route("/v1/ws", get(ws_handler))
         .with_state(state)
+}
+
+async fn server_version(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerCertIdentity>,
+) -> Result<&'static str, ApiError> {
+    require_auth(&state, &peer)?;
+    Ok(env!("CARGO_PKG_VERSION"))
 }
 
 async fn get_ca_pem(State(state): State<AppState>) -> impl IntoResponse {

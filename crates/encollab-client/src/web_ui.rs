@@ -140,6 +140,7 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
         .route("/api/direct", get(direct_history).post(send_direct).layer(axum::extract::DefaultBodyLimit::max(12*1024*1024)))
         .route("/api/devices/pair/qr", post(pair_qr))
         .route("/api/me", get(api_me))
+        .route("/api/server-version", get(api_server_version))
         .route("/api/devices", get(api_devices))
         .route("/api/devices/pair/approve", post(api_pair_approve))
         .route("/api/devices/{device_id}/revoke", post(api_revoke_device))
@@ -607,6 +608,10 @@ struct MeInfo {
     server_role: ServerRole,
     git_token: String,
     version: String,
+}
+
+async fn api_server_version(State(st): State<WebUiState>) -> Json<Option<String>> {
+    Json(st.engine.transport.server_version().await)
 }
 
 async fn api_me(State(st): State<WebUiState>) -> Json<MeInfo> {
