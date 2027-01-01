@@ -249,6 +249,21 @@ impl MtlsClient {
         Ok(())
     }
 
+    /// Older servers have no version endpoint. Keep diagnostics off the login path.
+    pub(crate) async fn server_version(&self) -> Option<String> {
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.get_bytes_limited("/v1/version", 128),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let version = String::from_utf8(bytes).ok()?;
+        (!version.is_empty()
+            && version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b)))
+        .then_some(version)
+    }
+
     pub async fn get_bytes(&self, path: &str) -> TransportResult<Vec<u8>> {
         let bytes = self
             .send_raw(Method::GET, path, "application/octet-stream", Bytes::new())
@@ -658,10 +673,13 @@ mod tests {
 
         let client = MtlsClient::new(&url, &ca, None)?;
         assert_eq!(client.get_bytes("/v1/health").await?, b"ok");
+        // An unauthenticated connection can check health but cannot read the version.
+        assert_eq!(client.server_version().await, None);
         assert_eq!(client.active_transport(), Some(HttpTransport::Http3));
 
         let tcp = MtlsClient::new(&url, &ca, None)?.with_tcp_only();
         assert_eq!(tcp.get_bytes("/v1/health").await?, b"ok");
+        assert_eq!(tcp.server_version().await, None);
         assert_eq!(tcp.active_transport(), Some(HttpTransport::Http2));
         Ok(())
     }

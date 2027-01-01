@@ -78,6 +78,7 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/direct` |
 | `POST` | `/api/devices/pair/qr` |
 | `GET` | `/api/me` |
+| `GET` | `/api/server-version` |
 | `GET` | `/api/devices` |
 | `POST` | `/api/devices/pair/approve` |
 | `POST` | `/api/devices/{device_id}/revoke` |
@@ -262,6 +263,10 @@ Returns `{ user_id, device_id, display_name, server_role, git_token, version }`.
 session cookie and Git password. Strip `git_token` before logging this JSON or
 passing it to a model. Local tools should already possess the token through a
 user-controlled channel, not by scraping this field.
+
+#### `GET` `/api/server-version`
+
+Returns the active account server's version as a JSON string, or null if unavailable. The version in `/api/me` identifies the local client.
 
 #### `GET` `/api/devices`
 
