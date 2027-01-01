@@ -1125,10 +1125,9 @@ function connectLocalWs() {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${window.location.host}${accountBase}/api/ws`);
   state.ws = ws;
-  const badge = document.getElementById('wsStatus');
   ws.onopen = () => {
     if (localConnectedOnce) {
-      refreshServerVersion();
+      refreshAccounts().catch(console.warn);
       refreshAllRefs();
       if (!state.docDirty && !state.editingMsgId) render();
     }
@@ -1137,11 +1136,9 @@ function connectLocalWs() {
     hydrateProfiles(document);
     syncDirectHeads().catch(()=>{});
     document.getElementById('outboxStatus').hidden = true;
-    badge.textContent = 'Local client connected'; badge.style.color = '#56d364'; };
+  };
   ws.onclose = () => {
     directReady = false; ++directGeneration;
-    badge.textContent = 'Reconnecting...';
-    badge.style.color = 'var(--warn)';
     setTimeout(connectLocalWs, 1800);
   };
   ws.onmessage = async (ev) => {
@@ -1878,17 +1875,9 @@ function bindChrome() {
   });
 }
 
-async function refreshServerVersion() {
-  const label = document.getElementById('serverVersion');
-  const version = await api('/api/server-version').catch(() => null);
-  label.textContent = typeof version === 'string' && version
-    ? 'Server v' + version : 'Server version unavailable';
-}
-
 async function init() {
   bindChrome();
   state.me = await api('/api/me');
-  refreshServerVersion();
   const title = state.me.server_role === 'ordinary' ? "You are an ordinary user on this server; you cannot create teams" : "You have elevated rights on this server and can create teams";
   document.getElementById('meBox').innerHTML =
     `<b>${esc(state.me.display_name)}</b> <span class="pill ok">${esc(state.me.server_role)}</span><br/>` +
@@ -4374,6 +4363,76 @@ function docKind(path) {
   return 'binary';
 }
 
+function fileMimeType(f) {
+  return String(f?.mime_type || '');
+}
+
+function isKnownPlainTextFile(f, kind = docKind(f?.path || '')) {
+  return kind === 'text' || fileMimeType(f).startsWith('text/');
+}
+
+function looksLikePlainTextBytes(bytes) {
+  if (!bytes || !bytes.length) return true;
+  const sampleLen = Math.min(bytes.length, 8192);
+  let ctrl = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return false;
+    if (b < 32 && b !== 9 && b !== 10 && b !== 13) ctrl++;
+  }
+  let decodeEnd = sampleLen;
+  if (sampleLen < bytes.length) {
+    while (decodeEnd > 0 && (bytes[decodeEnd - 1] & 0xc0) === 0x80) decodeEnd--;
+    if (decodeEnd > 0 && bytes[decodeEnd - 1] >= 0xc0) decodeEnd--;
+  }
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, decodeEnd || sampleLen));
+  } catch (_) {
+    return false;
+  }
+  return ctrl / sampleLen <= 0.05;
+}
+
+async function fetchSpaceFileBytes(path) {
+  const res = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(path)}`, { credentials: 'same-origin' });
+  if (!res.ok) throw new Error(await res.text());
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+function decodePlainTextBytes(bytes) {
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+function plainTextFileBodyHtml(f, textBody) {
+  if (state.textFileEditing) {
+    state.docSavePending = { space: state.space, path: f.path, kind: 'text', versionId: f.version_id, mimeType: f.mime_type };
+    return `
+        <div class="card">
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;savePlainTextFile&quot;,&quot;${esc(f.path)}&quot;,&quot;${esc(f.version_id)}&quot;,&quot;${esc(f.mime_type)}&quot;]">Save New Version</button>
+            <button class="sm" data-ui-click="[&quot;uiCancelTextEdit&quot;]">Cancel</button>
+          </div>
+          <textarea id="plainTextEd" rows="20" data-ui-input="[&quot;markDocDirty&quot;]">${esc(textBody)}</textarea>
+        </div>`;
+  }
+  return `
+        <div class="card">
+          <div class="row u-flex-end u-mb-8">
+            <button class="sm primary" data-ui-click="[&quot;uiStartTextEdit&quot;]">Edit File</button>
+          </div>
+          <div class="code-view u-264ac676">${esc(textBody)}</div>
+        </div>`;
+}
+
+function binaryFileBodyHtml(f) {
+  return `
+        <div class="card">
+          <h4 class="u-mt-0">Encrypted Binary File</h4>
+          <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
+          <button class="primary" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download Decrypted File</button>
+        </div>`;
+}
+
 // RFC 4180 CSV parser & exporter (sheet formulas & evaluator live in /assets/sheet.js)
 function parseCsv(text) {
   const rows = [];
@@ -4623,30 +4682,13 @@ async function renderFiles(el, snapshot, pushedDoc) {
     const f = files.find(x => x.path === state.activeFile.path) || state.activeFile;
     state.activeFile = f;
     const kind = docKind(f.path);
+    const mime = fileMimeType(f);
     const spacePrefix = state.space === state.me.user_id ? 'me' : state.space;
     const universalHref = `#/${spacePrefix}/folder/${encodeURIComponent(f.path)}`;
 
-    const topBar = `
-      <div class="card file-topbar">
-        <div class="row">
-          <button class="sm" data-ui-click="[&quot;backToFiles&quot;]">← Back to Files</button>
-          <span class="mono"><b>${esc(f.path)}</b></span>
-          <span class="pill ok">${kind.toUpperCase()}</span>
-          ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || ((kind === 'text' || f.mime_type.startsWith('text/')) && state.textFileEditing))
-            ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
-            : ''}
-          <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
-        </div>
-        <div id="docPresenceBar" class="doc-presence-bar" hidden></div>
-        <div class="row-wrap">
-          <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
-          <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
-          <button class="sm" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download</button>
-          <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
-        </div>
-      </div>`;
-
     let bodyHtml = '';
+    let displayKind = kind;
+    let plainTextPreview = false;
     state.docSavePending = null;
     if (kind === 'md') {
       const docData = pushedDoc ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/live_doc?path=${encodeURIComponent(f.path)}`);
@@ -4741,46 +4783,60 @@ async function renderFiles(el, snapshot, pushedDoc) {
             </div>
           </div>
         </div>`;
-    } else if (kind === 'image' || f.mime_type.startsWith('image/')) {
+    } else if (kind === 'image' || mime.startsWith('image/')) {
       const imgSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `<div class="focused-image-stage"><img src="${imgSrc}" alt="${esc(f.path)}" /></div>`;
-    } else if (kind === 'video' || (f.mime_type || '').startsWith('video/')) {
+    } else if (kind === 'video' || mime.startsWith('video/')) {
       const videoSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `<div class="focused-image-stage"><video src="${videoSrc}" controls playsinline preload="metadata" title="${esc(f.path)}"></video></div>`;
-    } else if (kind === 'pdf' || f.mime_type === 'application/pdf') {
+    } else if (kind === 'pdf' || mime === 'application/pdf') {
       const pdfSrc = `${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_raw?path=${encodeURIComponent(f.path)}`;
       bodyHtml = `
         <div class="card u-e2c960fb">
           <iframe src="${pdfSrc}" title="${esc(f.path)}" class="u-pdf-frame"></iframe>
         </div>`;
-    } else if (kind === 'text' || f.mime_type.startsWith('text/')) {
+    } else if (isKnownPlainTextFile(f, kind)) {
       const txtRes = await fetch(`${accountBase}/api/spaces/${encodeURIComponent(state.space)}/file_download?path=${encodeURIComponent(f.path)}`, { credentials: 'same-origin' });
       const textBody = txtRes.ok ? await txtRes.text() : 'Failed to load file contents.';
-      if (state.textFileEditing) {
-        state.docSavePending = { space: state.space, path: f.path, kind: 'text', versionId: f.version_id, mimeType: f.mime_type };
-      }
-      bodyHtml = state.textFileEditing ? `
-        <div class="card">
-          <div class="row u-flex-end u-mb-8">
-            <button class="sm primary" data-ui-click="[&quot;savePlainTextFile&quot;,&quot;${esc(f.path)}&quot;,&quot;${esc(f.version_id)}&quot;,&quot;${esc(f.mime_type)}&quot;]">Save New Version</button>
-            <button class="sm" data-ui-click="[&quot;uiCancelTextEdit&quot;]">Cancel</button>
-          </div>
-          <textarea id="plainTextEd" rows="20" data-ui-input="[&quot;markDocDirty&quot;]">${esc(textBody)}</textarea>
-        </div>` : `
-        <div class="card">
-          <div class="row u-flex-end u-mb-8">
-            <button class="sm primary" data-ui-click="[&quot;uiStartTextEdit&quot;]">Edit File</button>
-          </div>
-          <div class="code-view u-264ac676">${esc(textBody)}</div>
-        </div>`;
+      if (state.tab !== 'files' || state.activeFile?.path !== f.path) return;
+      plainTextPreview = true;
+      bodyHtml = plainTextFileBodyHtml(f, textBody);
     } else {
-      bodyHtml = `
-        <div class="card">
-          <h4 class="u-mt-0">Encrypted Binary File</h4>
-          <p class="muted">MIME type: <code>${esc(f.mime_type)}</code> · Size: <b>${f.total_size} bytes</b></p>
-          <button class="primary" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download Decrypted File</button>
-        </div>`;
+      try {
+        const bytes = await fetchSpaceFileBytes(f.path);
+        if (state.tab !== 'files' || state.activeFile?.path !== f.path) return;
+        if (looksLikePlainTextBytes(bytes)) {
+          plainTextPreview = true;
+          displayKind = 'text';
+          bodyHtml = plainTextFileBodyHtml(f, decodePlainTextBytes(bytes));
+        } else {
+          bodyHtml = binaryFileBodyHtml(f);
+        }
+      } catch (_) {
+        if (state.tab !== 'files' || state.activeFile?.path !== f.path) return;
+        bodyHtml = binaryFileBodyHtml(f);
+      }
     }
+
+    const topBar = `
+      <div class="card file-topbar">
+        <div class="row">
+          <button class="sm" data-ui-click="[&quot;backToFiles&quot;]">← Back to Files</button>
+          <span class="mono"><b>${esc(f.path)}</b></span>
+          <span class="pill ok">${displayKind.toUpperCase()}</span>
+          ${(kind === 'sheet' || kind === 'rdoc' || kind === 'deck' || (kind === 'md' && state.mdViewMode === 'edit') || (plainTextPreview && state.textFileEditing))
+            ? `<span id="docDirtyBadge" class="pill ${state.docDirty ? 'warn' : 'ok'}">${state.docDirty ? 'Unsaved' : 'Saved'}</span>`
+            : ''}
+          <span id="activeFileSize" class="mono muted">${f.total_size} B</span>
+        </div>
+        <div id="docPresenceBar" class="doc-presence-bar" hidden></div>
+        <div class="row-wrap">
+          <button class="sm" data-ui-click="[&quot;uiCopy&quot;,&quot;${esc(universalHref)}&quot;,&quot;Copied link&quot;]">Copy Link</button>
+          <button class="sm" data-ui-click="[&quot;openRenameFileModal&quot;,&quot;${esc(f.path)}&quot;]">Move / Rename</button>
+          <button class="sm" data-ui-click="[&quot;downloadCurrentFile&quot;]">Download</button>
+          <button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete File&quot;,&quot;Delete ${esc(f.path)}?&quot;,&quot;Delete File&quot;,&quot;deleteFile&quot;,&quot;${esc(f.path)}&quot;]">Delete</button>
+        </div>
+      </div>`;
 
     el.innerHTML = topBar + bodyHtml;
     if (kind === 'sheet') attachSheetHandlers();
@@ -6991,7 +7047,46 @@ async function addLocalAccount() {
 function unlockedAccounts() {
   if (accounts.length) return accounts.filter(a=>a.unlocked);
   return [{base:accountBase, user:state.me.user_id, name:state.me.display_name,
-    server:location.host, teams:state.teams, unlocked:true, recent:[]}];
+    server:location.host, teams:state.teams, unlocked:true, recent:[],
+    connected:null, server_version:null, server_version_state:'checking'}];
+}
+
+function accountLinkState(a) {
+  if (a?.connected===true) return 'connected';
+  if (a?.connected===false) return 'offline';
+  return 'checking';
+}
+
+function accountLinkLabel(state) {
+  return state==='connected' ? 'Connected' : state==='offline' ? 'Offline' : '...';
+}
+
+function accountVersionLabel(a) {
+  if (a.server_version_state==='known' && a.server_version) return 'v'+a.server_version;
+  if (a.server_version_state==='unknown') return 'unknown';
+  if (a.server_version_state==='unavailable') return 'unavailable';
+  if (typeof a.server_version==='string' && a.server_version) return 'v'+a.server_version;
+  return a.connected===false ? 'unavailable' : 'Connecting';
+}
+
+function accountVersionProblem(a, unlocked) {
+  const label = accountVersionLabel(a);
+  if (label==='unknown' || label==='unavailable') return true;
+  if (label==='Checking' || !a.server_version) return false;
+  return unlocked.some(other => other.base!==a.base && other.server_version && other.server_version!==a.server_version);
+}
+
+function accountStatusText(a) {
+  const server = a.server.replace(/^https:\/\//,'');
+  return `${server} · ${accountVersionLabel(a)} · ${accountLinkLabel(accountLinkState(a))}`;
+}
+
+function drawAccountLink(a) {
+  const mark = document.getElementById('accountLink');
+  if (!mark) return;
+  const state = accountLinkState(a);
+  mark.dataset.state = state;
+  mark.textContent = accountLinkLabel(state);
 }
 
 async function selectWorkspace(base, id) {
@@ -7031,7 +7126,10 @@ function drawAccounts() {
   const list = document.getElementById('accountList');
   list.replaceChildren();
   let unread = 0;
-  for (const a of accounts.length ? accounts : unlockedAccounts()) {
+  const rows = accounts.length ? accounts : unlockedAccounts();
+  const unlocked = rows.filter(a=>a.unlocked);
+  const quiet = unlocked.length && unlocked.every(a=>a.connected===true && !accountVersionProblem(a, unlocked));
+  for (const a of rows) {
     if (!a.unlocked) {
       const unlock = document.createElement('button');
       unlock.className = 'account-item';
@@ -7054,7 +7152,11 @@ function drawAccounts() {
       else localStorage.setItem(preference,'1');
     };
     const summary = document.createElement('summary');
-    summary.innerHTML = `<b>${esc(a.name)}${count ? ' ('+count+')' : ''}</b><small>${esc(a.server)}</small>`;
+    const link = accountLinkState(a);
+    const statusClass = link==='offline' ? 'account-offline' : link==='checking' ? 'account-checking' :
+      accountVersionProblem(a, unlocked) ? 'account-version' : '';
+    summary.innerHTML = `<b>${esc(a.name)}${count ? ' ('+count+')' : ''}</b><small class="${statusClass}">${esc(accountStatusText(a))}</small>`;
+    if (quiet) summary.querySelector('small').classList.add('muted');
     group.append(summary);
     for (const t of accountSpaces(a)) {
       const btn = document.createElement('button');
@@ -7071,6 +7173,7 @@ function drawAccounts() {
       document.getElementById('accountName').textContent = a.name;
       document.title = accountLabel(a)+' · Encollab';
       document.getElementById('accountIndicator').textContent = accounts.length>1 ? accountLabel(a) : '';
+      drawAccountLink(a);
     }
   }
   document.getElementById('otherUnread').textContent = unread ? '('+unread+')' : '';
@@ -7145,13 +7248,38 @@ function startAccountFeed() {
   };
 }
 
+async function pollAccountStatus() {
+  const response = await fetch('/_accounts',{headers:accountHeaders,cache:'no-store'});
+  if (!response.ok) return;
+  const rows = await response.json();
+  if (!Array.isArray(rows) || !rows.length || !accounts.length) return;
+  let changed = false;
+  for (const row of rows) {
+    const current = accounts.find(a=>a.base===row.base);
+    if (!current || current.unlocked!==row.unlocked) return refreshAccounts();
+    if (!row.unlocked) continue;
+    if (current.connected!==row.connected || current.server_version!==row.server_version
+        || current.server_version_state!==row.server_version_state) {
+      current.connected = row.connected;
+      current.server_version = row.server_version;
+      current.server_version_state = row.server_version_state;
+      changed = true;
+    }
+  }
+  if (changed) drawAccounts();
+}
+
 async function startAccounts() {
-  if (!await refreshAccounts()) return;
+  if (!await refreshAccounts()) {
+    drawAccounts();
+    return;
+  }
   document.getElementById('addAccount').onclick = addLocalAccount;
   document.getElementById('manageAccounts').onclick = () => switchTab('manage');
   window.addEventListener('storage',e=>{ if (e.key?.startsWith('activity.seen')) drawAccounts(); });
   window.addEventListener('pageshow',e=>{ if (e.persisted) location.reload(); });
   startAccountFeed();
+  setInterval(() => pollAccountStatus().catch(console.warn), 3000);
 }
 
 function accountResult(parent, account, title, detail, route) {

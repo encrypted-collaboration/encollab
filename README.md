@@ -175,6 +175,7 @@ chmod +x encollab-server
 - **Files & Collaborative Suite**
   - Folder browser with drag-and-drop encrypted uploads (chunked 1 MiB blobs with per-file random FEKs). Slow or large uploads and downloads show a progress bar.
   - Default inline viewing for **images**, **PDFs** (`application/pdf`), **videos** (MP4/WebM/Ogg/MOV), and **Markdown (`.md`)** (opens in clean Read View with an Edit toggle and same-folder relative image/link support).
+  - Unknown file types open as plain text when the contents look like text, with the same Edit / Save New Version flow as known text files. Files that are clearly binary keep the download card.
   - Collaborative editors with `Ctrl+S`, 4.5s idle auto-sync, and blocking **"Saving..."** confirmation on click-away (with retry/stay/discard on failure):
     - `.md` — Markdown with live split preview and image insertion.
     - `.rdoc` — Rich text WYSIWYG editor.
@@ -357,6 +358,7 @@ Profile updates, temporary chat, administration, membership changes, device pair
 Open your identity at the top of the sidebar and choose **+ Add account**. Register with an invite, pair another device (including by QR), or recover an account. Each onboarding flow has its own server, credentials, passphrase and recovery key. You can also add another account on the same server.
 
 - Expand an account in the sidebar and choose a personal space or team. Each browser tab keeps its own selection.
+- Each unlocked account shows its server host, that server's version, and whether the remote server is reachable. Locked accounts stay unlock rows until they are opened. The header shows the open account's connection.
 - **Calendar** combines events from unlocked accounts in month, week and agenda views. Toggle individual calendars to narrow the view. Choose a destination when creating an event. Edits and deletions always go to the original account and space.
 - **Activity** and **Search** span unlocked accounts. Open a result to go to its workspace. Search covers channel messages, file paths, issues and pull requests. It returns up to 50 channel matches per space and 200 results per account. Direct messages remain inside each account.
 - Activity keeps up to 30 notification destinations per unlocked account in memory. The badge counts recent alerts since the account was opened. Opening the account clears that badge. Channel notification preferences still apply.

@@ -15,7 +15,6 @@
     <div>
       <h3>encollab</h3>
       <div class="muted brand-ver">Client v{{ENCOLLAB_VERSION}}</div>
-      <div class="muted brand-ver" id="serverVersion">Checking server version…</div>
     </div>
   </div>
   <details id="accountMenu">
@@ -47,17 +46,14 @@
     <button class="nav-btn" data-tab="security">Devices &amp; Security</button>
     <button class="nav-btn hidden" data-tab="admin" id="adminNav">Owner Admin</button>
   </nav>
-  <div class="sidebar-footer">
     <div id="outboxStatus" role="status" hidden></div>
-    <div id="wsStatus" class="muted">Connecting...</div>
-  </div>
 </aside>
 <main>
   <header>
     <div class="row header-left">
       <button id="collapseNav" class="sm" aria-label="Toggle sidebar">&lt;</button>
       <button id="navToggle" class="sm nav-toggle" aria-label="Open menu">Menu</button>
-      <div class="account-context"><div id="headerTitle" class="header-title">Workspace</div><small id="accountIndicator"></small></div>
+      <div class="account-context"><div id="headerTitle" class="header-title">Workspace</div><small id="accountIndicator"></small><small id="accountLink" class="account-link"></small></div>
     </div>
     <div class="row header-actions">
       <button id="chatNotifBtn" class="sm notif-btn" title="New chat notifications">
