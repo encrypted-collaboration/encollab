@@ -73,6 +73,7 @@ function uiAddIssueTag(id) {
   toggleIssueTag(id, document.getElementById('idNewTag').value.trim(), true);
 }
 function uiSetCustomFieldFromInputs(id) {
+  if (document.getElementById('cfKey').value.trim()===ISSUE_DUE) return toast('Use the due date control',true);
   setCustomField(id, document.getElementById('cfKey').value.trim(), document.getElementById('cfVal').value.trim());
 }
 function uiIssueSearch() {
@@ -299,7 +300,7 @@ let state = {
   activeIssueKey: null,
   issueEditingDesc: false,
   issueEditingTitle: false,
-  issueFilter: { q: '', status: '', priority: '', assignee_id: '', tag: '', date_field: 'updated', from: '', to: '' },
+  issueFilter: { q: '' },
   selectedIssues: new Set(),
   spaceMembers: [],
   dragIssueId: null,
@@ -915,6 +916,7 @@ async function applyHashRoute(href) {
     const targetSpace = parts[0] === 'me' ? state.me.user_id : parts[0];
     if (targetSpace !== state.space) {
       state.space = targetSpace;
+      loadIssuePrefs();
     }
     const kind = parts[1];
     if (kind === 'chat') {
@@ -937,7 +939,6 @@ async function applyHashRoute(href) {
     } else if (kind === 'issue' && parts[2]) {
       const keyOrId = safeDecodeUri(parts[2]);
       state.tab = 'issues';
-      state.issueView = 'kanban';
       const issues = await api(`/api/spaces/${encodeURIComponent(state.space)}/issues`);
       const found = issues.find(i => i.issue_id === keyOrId || i.issue_key.toUpperCase() === keyOrId.toUpperCase());
       if (found) {
@@ -1217,8 +1218,8 @@ function connectLocalWs() {
           if (state.tab !== 'chat' || state.dm !== data.direct_peer) return;
         }
       }
-      if (msg.kind === 'calendar_reminder' && msg.payload) {
-        handleCalendarReminder(msg.space_id, msg.payload);
+      if (['calendar_reminder','issue_due'].includes(msg.kind) && msg.payload) {
+        handleReminder(msg.space_id, msg.payload);
         return;
       }
       if (msg.kind === 'alert') {
@@ -1299,19 +1300,20 @@ function handleIncomingChatNotification(spaceId, data) {
     `chat:${notif.id}`, () => openChatNotification(notif.id));
 }
 
-function handleCalendarReminder(spaceId, data) {
+function handleReminder(spaceId, data) {
   if (!data) return;
   const body = data.body || `Reminder: ${data.title || 'Calendar event'}`;
   const notif = {
-    id: `reminder-${data.event_id || Date.now()}-${data.occurrence_start_ms || Date.now()}`,
+    id: `reminder-${spaceId}-${data.issue_id || data.event_id || Date.now()}-${data.occurrence_start_ms || Date.now()}`,
     space_id: spaceId,
     channel_id: 'general',
     message_id: null,
     parent_message_id: null,
     author_id: 'reminder',
     snippet: body,
-    is_ephemeral: true,
+    is_ephemeral: !data.issue_id,
     is_reminder: true,
+    issue_id: data.issue_id,
     event_id: data.event_id || null,
     timestamp_ms: Date.now(),
     unread: true,
@@ -1320,7 +1322,7 @@ function handleCalendarReminder(spaceId, data) {
   if (state.chatNotifications.length > 30) state.chatNotifications.length = 30;
   updateChatNotifBadges(true);
   showChatNotifPopup(notif);
-  showOsNotification(data.title || 'Calendar reminder', body, notif.id);
+  showOsNotification(data.title || 'Calendar reminder', body, notif.id, ()=>openChatNotification(notif.id));
   toast(body);
 }
 
@@ -1419,7 +1421,7 @@ function showChatNotifPopup(notif) {
       </div>
       <button class="sm u-pad-xs" data-ui-click="[&quot;uiHideChatPopup&quot;]" data-ui-stop="1">×</button>
     </div>
-    <div class="muted u-fs-11-5">${notif.direct_peer?'Direct message':esc(sp)+' · #'+esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
+    <div class="muted u-fs-11-5">${notif.issue_id?esc(sp)+' · Issues':notif.direct_peer?'Direct message':esc(sp)+' · #'+esc(notif.channel_id)}${notif.parent_message_id ? ' (thread)' : ''}</div>
     <div class="u-fs-12-5 u-ellipsis">${esc(notif.snippet)}</div>`;
   el.onclick = () => {
     el.classList.add('hidden');
@@ -1450,7 +1452,7 @@ function renderChatNotifPopover() {
           <b class="u-fs-12-5 u-accent">${esc(resolveName(n.author_id))}</b>
           <span class="mono muted u-fs-11">${new Date(n.timestamp_ms).toLocaleTimeString()}</span>
         </div>
-        <div class="muted u-fs-11">${n.direct_peer?'Direct message':esc(spaceLabel(n.space_id))+' · #'+esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
+        <div class="muted u-fs-11">${n.issue_id?esc(spaceLabel(n.space_id))+' · Issues':n.direct_peer?'Direct message':esc(spaceLabel(n.space_id))+' · #'+esc(n.channel_id)}${n.parent_message_id ? ' (thread)' : ''}${n.is_ephemeral ? ' · Ephemeral' : ''}</div>
         <div class="u-fs-12-5 u-ellipsis">${esc(n.snippet)}</div>
       </div>`).join('') || '<div class="muted u-14334d3d">No new chat notifications.</div>'}`;
 }
@@ -1511,6 +1513,11 @@ async function openChatNotification(notifId) {
   const popup = document.getElementById('chatNotifPopup');
   if (popup) popup.classList.add('hidden');
 
+  if (n.issue_id) {
+    updateChatNotifBadges(false);
+    location.hash = `#/${encodeURIComponent(n.space_id)}/issue/${encodeURIComponent(n.issue_id)}`;
+    return;
+  }
   if (n.is_reminder) {
     state.tab = 'calendar';
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === 'calendar'));
@@ -1661,33 +1668,144 @@ document.addEventListener('keydown', (ev) => {
 }, true);
 document.addEventListener('focusout', () => setTimeout(hideRefAc, 160), true);
 
-const DEFAULT_ISSUE_FILTER = () => ({ q: '', status: '', priority: '', assignee_id: '', tag: '', date_field: 'updated', from: '', to: '' });
+const ISSUE_DUE = 'encollab.due_at_ms';
+const ISSUE_LABELS = {
+  issue_key:'Key', title:'Title', status:'Status', priority:'Priority', assignee_id:'Assignee',
+  tags:'Tags', due:'Due', updated:'Updated', created:'Created', reporter_id:'Reporter', description_md:'Description'
+};
+const ISSUE_DATES = ['updated','created','due'];
+const ISSUE_PEOPLE = ['assignee_id','reporter_id'];
+const issueGroup = () => ({join:'AND', children:[]});
+const issueRule = (field='status', op='=', value='') => ({field, op, values:[{mode:'literal', value}]});
+const DEFAULT_ISSUE_FILTER = () => ({q:'', tree:issueGroup()});
+const defaultIssueList = () => ({
+  columns:Object.keys(ISSUE_LABELS).slice(0,8), sort:'updated', direction:-1
+});
 
-function issuePrefsKey(spaceId) {
-  return accountBase+`encollab_issue_prefs:${spaceId || 'default'}`;
+function issuePrefsKey(space) {
+  return accountBase+`encollab_issue_prefs:${state.me.user_id}:${space}`;
 }
 function saveIssuePrefs() {
   if (!state.space) return;
+  const {issueView, issueFilter, issueList, issueViews} = state;
   try {
-    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({
-      issueView: state.issueView,
-      issueFilter: state.issueFilter,
-    }));
-  } catch (_) {}
+    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({issueView, issueFilter, issueList, issueViews}));
+  } catch (_) { toast('Could not save issue preferences on this device', true); }
 }
 function loadIssuePrefs() {
   if (!state.space) return;
+  let p = {};
   try {
-    const raw = localStorage.getItem(issuePrefsKey(state.space));
-    if (!raw) {
-      state.issueView = 'kanban';
-      state.issueFilter = DEFAULT_ISSUE_FILTER();
-      return;
-    }
-    const p = JSON.parse(raw);
-    state.issueView = (p.issueView === 'search') ? 'search' : 'kanban';
-    state.issueFilter = { ...DEFAULT_ISSUE_FILTER(), ...(p.issueFilter || {}) };
+    p = JSON.parse(localStorage.getItem(issuePrefsKey(state.space)) ||
+      localStorage.getItem(accountBase+'encollab_issue_prefs:'+state.space)) || {};
   } catch (_) {}
+  state.issueSpace = state.space;
+  state.selectedIssues.clear();
+  state.issueView = p.issueView === 'search' ? 'search' : 'kanban';
+  state.issueViews = p.issueViews || [];
+  state.issueList = p.issueList || defaultIssueList();
+  const f = p.issueFilter || {};
+  state.issueFilter = f.tree ? f : DEFAULT_ISSUE_FILTER();
+  if (!f.tree) {
+    state.issueFilter.q = f.q || '';
+    const rules = state.issueFilter.tree.children;
+    for (const key of ['status','priority','assignee_id','tag']) {
+      if (f[key]) rules.push(issueRule(key==='tag'?'tags':key,'=',f[key]));
+    }
+    if (f.from) rules.push(issueRule(f.date_field || 'updated','>=',f.from));
+    if (f.to) rules.push(issueRule(f.date_field || 'updated','<=',f.to));
+  }
+}
+
+function issueDue(i) {
+  const ms = Number(i.custom_fields?.find(([key]) => key === ISSUE_DUE)?.[1]);
+  return ms > 0 && Number.isFinite(new Date(ms).getTime()) ? ms : null;
+}
+function issueDeadline(i) {
+  const ms = issueDue(i);
+  return ms && !/^(done|closed|resolved|cancelled|canceled)$/i.test(i.status.trim())
+    ? `data-deadline="${ms}"` : '';
+}
+function updateDueColors() {
+  document.querySelectorAll('[data-deadline]').forEach(el => {
+    el.classList.toggle('issue-late', Number(el.dataset.deadline) <= Date.now());
+  });
+}
+setInterval(updateDueColors, 5000);
+
+function issueValue(i, key) {
+  if (key.startsWith('cf:')) return i.custom_fields?.find(([k]) => k===key.slice(3))?.[1] ?? '';
+  if (key === 'due') return issueDue(i);
+  if (ISSUE_DATES.includes(key)) return i[key+'_at_ms'];
+  return i[key] ?? '';
+}
+function issueDate(mode, value, now) {
+  const d = mode === 'literal' ? new Date(value+'T00:00:00') : new Date(now);
+  d.setHours(0,0,0,0);
+  if (mode === 'days') d.setDate(d.getDate()-Number(value));
+  if (mode === 'week') d.setDate(d.getDate()-(d.getDay()+6)%7);
+  if (mode === 'month') d.setDate(1);
+  if (mode === 'year') d.setMonth(0,1);
+  return d.getTime();
+}
+const issueCollator = new Intl.Collator(undefined, {numeric:true, sensitivity:'base'});
+function issueCompare(field, a, b) {
+  if (ISSUE_DATES.includes(field)) return a-b;
+  if (field==='priority') {
+    const order = ['low','medium','high'];
+    return order.indexOf(a.toLowerCase())-order.indexOf(b.toLowerCase());
+  }
+  if (field.startsWith('cf:') && a.trim() && b.trim() && Number.isFinite(+a) && Number.isFinite(+b)) return +a - +b;
+  return issueCollator.compare(a,b);
+}
+function issueMatches(i, node, now) {
+  if (node.children) {
+    if (!node.children.length) return true;
+    const match = child => issueMatches(i,child,now);
+    return node.join === 'AND' ? node.children.every(match) : node.children.some(match);
+  }
+  const {field,op,values} = node;
+  const raw = issueValue(i,field);
+  const items = Array.isArray(raw) ? raw : [raw];
+  const hit = items.some(item => values.some(({mode,value}) => {
+    let a = item, b = value;
+    if (ISSUE_DATES.includes(field)) {
+      if (!a) return false;
+      a = new Date(a).setHours(0,0,0,0);
+      b = issueDate(mode,value,now);
+    } else if (ISSUE_PEOPLE.includes(field)) {
+      if (value==='me') b = state.me.user_id;
+      if (value==='unassigned') b = '';
+    }
+    if (ISSUE_PEOPLE.includes(field)) return a===b;
+    if (op==='contains') return a.toLowerCase().includes(b.toLowerCase());
+    const cmp = issueCompare(field,a,b);
+    switch (op) {
+      case '<': return cmp<0;
+      case '>': return cmp>0;
+      case '<=': return cmp<=0;
+      case '>=': return cmp>=0;
+      default: return cmp===0;
+    }
+  }));
+  return op==='<>' ? !hit : hit;
+}
+function issueDisplay(i,key) {
+  const value = issueValue(i,key);
+  if (ISSUE_PEOPLE.includes(key)) return state.spaceMembers.find(m=>m.user_id===value)?.display_name || resolveName(value);
+  if (!value) return '';
+  if (ISSUE_DATES.includes(key)) return key==='due' ? new Date(value).toLocaleString() : new Date(value).toLocaleDateString();
+  return Array.isArray(value) ? value.join(', ') : value;
+}
+function issueRows(rows) {
+  const {sort,direction} = state.issueList;
+  const now = Date.now();
+  const val = i => ISSUE_PEOPLE.includes(sort) || sort==='tags' ? issueDisplay(i,sort) : issueValue(i,sort);
+  return rows.filter(i=>issueMatches(i,state.issueFilter.tree,now)).sort((a,b)=>{
+    const x = val(a), y = val(b);
+    if (!x || !y) return Number(!x)-Number(!y);
+    return direction * issueCompare(sort,x,y);
+  });
 }
 
 function bindChrome() {
@@ -1835,7 +1953,10 @@ async function applySpaceChange(space, d, base = accountBase) {
     if (space === state.space && !['calendar','activity','search','manage'].includes(state.tab)) {
       v.workspace = r;
       document.getElementById('headerTitle').textContent = state.tab.toUpperCase()+' — '+spaceLabel(space);
-      if (state.tab === 'issues' && v.issues) await renderIssues(el,v.issues);
+      if (state.tab === 'issues' && v.issues) {
+        if (v.editingFilters) return showNewVersion(el,'Team changed · Refresh search');
+        await renderIssues(el,v.issues);
+      }
     }
     return;
   }
@@ -1905,7 +2026,7 @@ async function applySpaceChange(space, d, base = accountBase) {
   if (state.tab === 'issues') {
     if (v.issues && d.type === 'issue') {
       const f = state.issueFilter;
-      if (f.q || (state.issueView === 'search' && (f.tag || f.status || f.priority || f.assignee_id || f.from || f.to)))
+      if (f.q || v.editingFilters)
         return showNewVersion(el,'Issues changed · Refresh search');
       replaceRow(v.issues,'issue_id',d.id,r);
       return renderIssues(el,v.issues);
@@ -2853,28 +2974,263 @@ function memberOptionsHtml(selectedUid, includeAnyAndUnassigned = false) {
   return html;
 }
 
-function buildIssueSearchQueryString() {
-  const f = state.issueFilter;
-  const p = new URLSearchParams();
-  if (f.q?.trim()) p.set('q', f.q.trim());
-  if (f.status) p.set('status', f.status);
-  if (f.priority) p.set('priority', f.priority);
-  if (f.assignee_id) p.set('assignee_id', f.assignee_id);
-  if (f.tag?.trim()) p.set('tag', f.tag.trim());
-  if (f.date_field) p.set('date_field', f.date_field);
-  if (f.from) {
-    const ms = new Date(f.from + 'T00:00:00').getTime();
-    if (!isNaN(ms)) p.set('from_ms', String(ms));
+function issueLabel(key) {
+  return key.startsWith('cf:') ? key.slice(3) : ISSUE_LABELS[key];
+}
+function issueFields(rows,ws) {
+  const names = new Set(ws?.issue_fields || []);
+  for (const item of rows) for (const [key] of item.custom_fields || []) names.add(key);
+  names.delete(ISSUE_DUE);
+  for (const key of state.issueList.columns) if (key.startsWith('cf:')) names.add(key.slice(3));
+  return [...Object.keys(ISSUE_LABELS), ...Array.from(names).sort().map(name=>'cf:'+name)];
+}
+
+function mountIssueTools(el, fields, statuses, rows) {
+  const tools = el.querySelector('#issueTools');
+  const list = state.issueList;
+  const views = state.issueViews;
+  const draft = structuredClone(state.issueFilter.tree);
+  const suggestions = new Map();
+  function suggest(field,input) {
+    if (!suggestions.has(field)) {
+      const options = document.createElement('datalist');
+      options.id = 'issueOptions'+suggestions.size;
+      const values = new Set();
+      for (const i of rows) {
+        const raw = issueValue(i,field);
+        for (const v of Array.isArray(raw) ? raw : [raw]) if (v) values.add(v);
+        if (values.size >= 100) break;
+      }
+      for (const v of values) options.append(new Option(v,v));
+      tools.append(options);
+      suggestions.set(field,options.id);
+    }
+    input.setAttribute('list',suggestions.get(field));
   }
-  if (f.to) {
-    const ms = new Date(f.to + 'T23:59:59.999').getTime();
-    if (!isNaN(ms)) p.set('to_ms', String(ms));
+  const opts = (items,selected) => items.map(([id,name]) =>
+    `<option value="${esc(id)}" ${id===selected?'selected':''}>${esc(name)}</option>`).join('');
+  tools.innerHTML = `
+    <div class="row-wrap">
+      <strong>Advanced filters</strong>
+      <select aria-label="Saved views" id="issueViews"><option value="">Saved views</option>
+        ${opts(views.map((v,n)=>[String(n),v.name]),'')}</select>
+      <input id="viewName" aria-label="View name" placeholder="Name this view" maxlength="80">
+      <button class="sm" id="saveView">Save view</button>
+      <button class="sm danger" id="removeView" hidden>Delete view</button>
+      <details id="issueColumns"><summary>Columns (${list.columns.length})</summary>
+        <div class="issue-checks">${fields.map((key,n)=>`<label><input type="checkbox" value="${n}"
+          ${list.columns.includes(key)?'checked':''}> ${esc(issueLabel(key))}</label>`).join('')}</div>
+      </details>
+    </div>
+    <form id="issueRules">
+      <div id="rootGroup"></div>
+      <div class="row-wrap">
+        <button class="primary sm">Apply filters</button>
+        <button type="button" class="sm" id="clearRules">Reset filters</button>
+        <span class="muted">${window._bulkVisibleIds.length} of ${rows.length} issues</span>
+      </div>
+    </form>`;
+  const find = id => tools.querySelector('#'+id);
+  const form = find('issueRules');
+  function redraw() {
+    const root = find('rootGroup');
+    root.replaceChildren();
+    drawGroup(root,draft,0);
   }
-  const qs = p.toString();
-  return qs ? `?${qs}` : '';
+  function button(parent,label,fn) {
+    const b = document.createElement('button');
+    b.type='button'; b.className='sm'; b.textContent=label; b.onclick=fn;
+    parent.append(b);
+    return b;
+  }
+  function select(parent,label,items,value,change) {
+    const input = document.createElement('select');
+    input.setAttribute('aria-label',label);
+    if (!items.some(([key])=>key===value)) items.push([value,value]);
+    input.innerHTML = opts(items,value);
+    input.onchange = () => { change(input.value); redraw(); };
+    parent.append(input);
+  }
+  function drawGroup(parent,group,depth) {
+    const box = document.createElement('div');
+    box.className = 'issue-group';
+    parent.append(box);
+    const bar = document.createElement('div');
+    bar.className='row-wrap';
+    box.append(bar);
+    select(bar,'Match rules',[['AND','AND · all'],['OR','OR · any']],group.join,v=>group.join=v);
+    const add = item => { group.children.push(item); redraw(); };
+    button(bar,'+ Rule',()=>add(issueRule('status','=',statuses[0])));
+    if (depth<8) button(bar,'+ Group',()=>add(issueGroup()));
+    group.children.forEach((node,index)=>{
+      const row = document.createElement('div');
+      row.className='issue-rule';
+      box.append(row);
+      if (node.children) drawGroup(row,node,depth+1);
+      else drawRule(row,node);
+      button(node.children ? row.firstChild.firstChild : row,'×',()=>{
+        group.children.splice(index,1); redraw();
+      }).ariaLabel = node.children ? 'Remove group' : 'Remove rule';
+    });
+  }
+  function drawRule(row,node) {
+    const {field,op,values} = node;
+    const date = ISSUE_DATES.includes(field);
+    const people = ISSUE_PEOPLE.includes(field);
+    const choices = people ? [['me','Me'], ...(field==='assignee_id'?[['unassigned','Unassigned']]:[]),
+      ...state.spaceMembers.map(m=>[m.user_id,m.display_name])] :
+      field==='status' ? statuses.map(s=>[s,s]) :
+      field==='priority' ? ['Low','Medium','High'].map(p=>[p,p]) : null;
+    select(row,'Field',fields.map(k=>[k,issueLabel(k)]),field,k=>{
+      Object.assign(node,issueRule(k,'=',ISSUE_PEOPLE.includes(k)?'me':
+        k==='status'?statuses[0]:k==='priority'?'Medium':''));
+    });
+    const ops = ['=','<>','one of'];
+    if (!people) ops.push('>','<','>=','<=');
+    if (!choices && !date) ops.push('contains');
+    select(row,'Comparison',ops.map(o=>[o,o]),op,v=>{
+      node.op=v;
+      if (v!=='one of') values.splice(1);
+    });
+    const group = document.createElement('div');
+    group.className='rule-values';
+    row.append(group);
+    values.forEach((entry,n)=>{
+      const line = document.createElement('div');
+      line.className='row-wrap';
+      group.append(line);
+      if (date) select(line,'Date type',[
+        ['literal','On date'],['days','Days ago'],['week','Beginning of week'],
+        ['month','Beginning of month'],['year','Beginning of year']
+      ],entry.mode,m=>{entry.mode=m; entry.value=m==='days'?'30':'';});
+      if (choices) select(line,'Value',choices,entry.value,v=>entry.value=v);
+      else if (['literal','days'].includes(entry.mode)) {
+        const input = document.createElement('input');
+        input.type = !date?'text':entry.mode==='days'?'number':'date';
+        if (input.type==='number') { input.min=0; input.max=365000; }
+        input.required = date;
+        input.placeholder = 'Value';
+        if (field==='tags' || field.startsWith('cf:')) suggest(field,input);
+        input.setAttribute('aria-label',entry.mode==='days'?'Days ago':'Value');
+        input.value = entry.value;
+        input.oninput = ()=>entry.value=input.value;
+        line.append(input);
+      }
+      if (values.length>1) button(line,'−',()=>{values.splice(n,1); redraw();}).ariaLabel='Remove value';
+    });
+    if (op==='one of') button(group,'+ Value',()=>{
+      values.push({mode:'literal',value:choices?.[0][0] || ''}); redraw();
+    });
+  }
+  redraw();
+  const picker = find('issueViews');
+  const name = find('viewName');
+  const selected = views.findIndex(v=>JSON.stringify(v.filter)===JSON.stringify(state.issueFilter)
+    && JSON.stringify(v.list)===JSON.stringify(list));
+  if (selected>=0) {
+    picker.value=String(selected);
+    name.value=views[selected].name;
+    find('removeView').hidden=false;
+  }
+  const commit = () => { state.selectedIssues.clear(); saveIssuePrefs(); render(); };
+  const apply = () => {
+    if (!form.reportValidity()) return false;
+    if (Array.from(form.querySelectorAll('.issue-group .issue-group')).some(g=>g.children.length===1)) {
+      toast('Add a rule or remove the empty group',true); return false;
+    }
+    return {q:document.getElementById('iq').value,tree:draft};
+  };
+  form.onsubmit = e=>{
+    e.preventDefault();
+    const filter=apply();
+    if (filter) {state.issueFilter=filter; commit();}
+  };
+  find('clearRules').onclick=()=>{state.issueFilter=DEFAULT_ISSUE_FILTER(); commit();};
+  picker.onchange=()=>{
+    if (!picker.value) {name.value=''; find('removeView').hidden=true; return;}
+    const view=structuredClone(views[Number(picker.value)]);
+    state.issueFilter=view.filter; state.issueList=view.list; commit();
+  };
+  find('saveView').onclick=()=>{
+    const title=name.value.trim();
+    if (!title) {name.focus(); toast('Enter a view name',true); return;}
+    const filter=apply();
+    if (!filter) return;
+    const view=structuredClone({name:title,filter,list});
+    const index=views.findIndex(v=>v.name===title);
+    const save=()=>{
+      state.issueFilter=filter;
+      if (index<0) views.push(view); else views[index]=view;
+      commit(); toast('View saved');
+    };
+    if (index<0) save();
+    else openConfirmModal('Replace saved view',`Replace the settings for “${title}”?`,'Replace',save);
+  };
+  find('removeView').onclick=()=>openConfirmModal('Delete saved view',
+    `Delete “${views[selected].name}”? The issues will be kept.`,'Delete view',()=>{
+      views.splice(selected,1); commit();
+    });
+  const columns=find('issueColumns');
+  columns.onchange=e=>{
+    const keys=Array.from(columns.querySelectorAll('input:checked'),c=>fields[+c.value]);
+    if (!keys.length) {e.target.checked=true; toast('Keep at least one column',true); return;}
+    list.columns=keys;
+    if (!keys.includes(list.sort)) {list.sort=keys[0]; list.direction=1;}
+    saveIssuePrefs();
+    columns.querySelector('summary').textContent=`Columns (${keys.length})`;
+    refreshTable();
+  };
+  function refreshTable() {
+    const table = el.querySelector('#issueTable');
+    const visible = issueRows(rows);
+    table.querySelectorAll('[data-sort],td.issue-cell').forEach(cell=>cell.remove());
+    const head = table.tHead.rows[0];
+    list.columns.forEach(key=>{
+      const th=document.createElement('th');
+      th.dataset.sort=key;
+      const active=list.sort===key;
+      if (active) th.setAttribute('aria-sort',list.direction===1?'ascending':'descending');
+      button(th,issueLabel(key)+(active?(list.direction===1?' ↑':' ↓'):''),()=>{
+        list.direction=active?-list.direction:1; list.sort=key;
+        saveIssuePrefs(); refreshTable();
+      });
+      head.insertBefore(th,head.lastElementChild);
+    });
+    const body=table.tBodies[0];
+    if (!visible.length) body.rows[0].cells[0].colSpan=list.columns.length+2;
+    const byId=new Map(Array.from(body.rows,row=>[row.dataset.issueId,row]));
+    for (const i of visible) {
+      const row=byId.get(i.issue_id);
+      if (!row) continue;
+      for (const key of list.columns) {
+        const cell=document.createElement('td');
+        cell.className='issue-cell';
+        const value=issueDisplay(i,key) || '—';
+        if (key==='status' || key==='priority') {
+          const pill=document.createElement('span');
+          pill.className='pill'+(value==='High'?' danger':'');
+          pill.textContent=value; cell.append(pill);
+        } else if (key==='tags') {
+          for (const tag of i.tags) {
+            const badge=document.createElement('span');
+            badge.className='tag'; badge.textContent='#'+tag; cell.append(badge);
+          }
+        } else if (key===list.columns[0]) {
+          const link=document.createElement('a');
+          link.href=`#/${encodeURIComponent(state.space)}/issue/${encodeURIComponent(i.issue_id)}`;
+          link.textContent=value; link.onclick=e=>e.preventDefault(); cell.append(link);
+        } else cell.textContent=value;
+        cell.onclick=()=>openIssueDetail(i.issue_id);
+        row.insertBefore(cell,row.lastElementChild);
+      }
+      body.append(row);
+    }
+  }
+  refreshTable();
 }
 
 async function renderIssues(el, snapshot) {
+  if (state.issueSpace !== state.space) loadIssuePrefs();
   const [members, wsMeta] = snapshot ? [state.spaceMembers, currentView.workspace] : await Promise.all([
     api(`/api/spaces/${encodeURIComponent(state.space)}/members`).catch(() => []),
     api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`).catch(() => null),
@@ -2889,11 +3245,11 @@ async function renderIssues(el, snapshot) {
     return;
   }
 
-  const qs = state.issueView === 'search'
-    ? buildIssueSearchQueryString()
-    : (state.issueFilter.q?.trim() ? `?q=${encodeURIComponent(state.issueFilter.q.trim())}` : '');
-  const issues = currentView.issues = snapshot ?? await api(`/api/spaces/${encodeURIComponent(state.space)}/issues${qs}`);
-
+  const q = state.issueFilter.q.trim();
+  const url = '/api/spaces/'+encodeURIComponent(state.space)+'/issues';
+  const rows = currentView.issues = snapshot ?? await api(url+(q?'?q='+encodeURIComponent(q):''));
+  const issues = state.issueView === 'search' ? issueRows(rows) : rows;
+  const fields = state.issueView === 'search' ? issueFields(q ? await api(url) : rows,wsMeta) : [];
   const headerBar = `
     <div class="card row-wrap u-row-between">
       <div class="row">
@@ -2920,7 +3276,7 @@ async function renderIssues(el, snapshot) {
               <b>${c}</b><span class="pill">${issues.filter(i => i.status === c).length}</span>
             </div>
             ${issues.filter(i => i.status === c).map(i => `
-              <div class="card issue-card u-mb-8" draggable="true"
+              <div class="card issue-card u-mb-8" ${issueDeadline(i)} draggable="true"
                 data-ui-dragstart="[&quot;handleKanbanDragStart&quot;,&quot;$event&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;$el&quot;]"
                 data-ui-dragend="[&quot;uiKanbanDragEnd&quot;,&quot;$el&quot;]"
                 data-ui-click="[&quot;openIssueDetail&quot;,&quot;${esc(i.issue_id)}&quot;]">
@@ -2929,6 +3285,7 @@ async function renderIssues(el, snapshot) {
                   <span class="pill ${i.priority === 'High' ? 'danger' : 'warn'}">${esc(i.priority)}</span>
                 </div>
                 <div class="u-my-4"><b>${esc(i.title)}</b></div>
+                ${issueDue(i)?`<div class="issue-due">Due ${esc(issueDisplay(i,'due'))}</div>`:''}
                 <div class="muted u-fs-12">${esc((i.description_md || '').slice(0, 90))}</div>
                 <div class="u-mt-4">${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</div>
                 <div class="row u-efea1db0" data-ui-click="[&quot;uiNoop&quot;]" data-ui-stop="1">
@@ -2943,51 +3300,12 @@ async function renderIssues(el, snapshot) {
       </div>`;
   } else {
     // ADVANCED SEARCH & BULK ACTIONS VIEW
-    const f = state.issueFilter;
     const allIds = issues.map(i => i.issue_id);
     const allChecked = allIds.length > 0 && allIds.every(id => state.selectedIssues.has(id));
     const selCount = allIds.filter(id => state.selectedIssues.has(id)).length;
 
     el.innerHTML = headerBar + `
-      <div class="card">
-        <h4>Advanced Filters</h4>
-        <div class="filter-grid">
-          <div><label class="field-label">Status</label>
-            <select id="afStatus">
-              <option value="">Any status</option>
-              ${cols.map(c => `<option ${f.status === c ? 'selected' : ''}>${c}</option>`).join('')}
-            </select>
-          </div>
-          <div><label class="field-label">Priority</label>
-            <select id="afPrio">
-              <option value="">Any priority</option>
-              ${['Low', 'Medium', 'High'].map(p => `<option ${f.priority === p ? 'selected' : ''}>${p}</option>`).join('')}
-            </select>
-          </div>
-          <div><label class="field-label">Assignee</label>
-            <select id="afAssignee">${memberOptionsHtml(f.assignee_id, true)}</select>
-          </div>
-          <div><label class="field-label">Tag</label>
-            <input id="afTag" value="${esc(f.tag)}" placeholder="e.g. urgent" />
-          </div>
-          <div><label class="field-label">Date Field</label>
-            <select id="afDateField">
-              <option value="updated" ${f.date_field === 'updated' ? 'selected' : ''}>Updated Date</option>
-              <option value="created" ${f.date_field === 'created' ? 'selected' : ''}>Created Date</option>
-            </select>
-          </div>
-          <div><label class="field-label">From Date</label>
-            <input id="afFrom" type="date" value="${esc(f.from)}" />
-          </div>
-          <div><label class="field-label">To Date</label>
-            <input id="afTo" type="date" value="${esc(f.to)}" />
-          </div>
-          <div class="u-8528ee66">
-            <button class="primary" data-ui-click="[&quot;applyAdvancedFilters&quot;]">Apply Filters</button>
-            <button data-ui-click="[&quot;resetAdvancedFilters&quot;]">Reset</button>
-          </div>
-        </div>
-      </div>
+      <div class="card" id="issueTools"></div>
       ${selCount > 0 ? `
       <div class="card bulk-bar">
         <b>${selCount} selected</b>
@@ -3007,65 +3325,38 @@ async function renderIssues(el, snapshot) {
         <button class="sm" data-ui-click="[&quot;runBulkTag&quot;]">+ Tag</button>
         <button class="sm danger u-6d000617" data-ui-click="[&quot;confirmBulkDelete&quot;,${selCount}]">Delete Selected</button>
       </div>` : ''}
-      <div class="card">
-        <table>
+      <div class="card issue-scroll">
+        <table id="issueTable">
           <thead>
             <tr>
               <th class="u-82b9d861"><input type="checkbox" ${allChecked ? 'checked' : ''} data-ui-change="[&quot;toggleSelectAllIssues&quot;,&quot;$checked&quot;]" class="u-w-auto" /></th>
-              <th>Key</th><th>Title</th><th>Status</th><th>Priority</th><th>Assignee</th><th>Tags</th><th>Updated</th><th>Action</th>
+              <th>Action</th>
             </tr>
           </thead>
           <tbody>
             ${issues.map(i => `
-              <tr>
+              <tr data-issue-id="${esc(i.issue_id)}" ${issueDeadline(i)}>
                 <td><input type="checkbox" ${state.selectedIssues.has(i.issue_id) ? 'checked' : ''} data-ui-change="[&quot;toggleSelectIssue&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;$checked&quot;]" class="u-w-auto" /></td>
-                <td class="mono u-c797a7a5" data-ui-click="[&quot;openIssueDetail&quot;,&quot;${esc(i.issue_id)}&quot;]">${esc(i.issue_key)}</td>
-                <td data-ui-click="[&quot;openIssueDetail&quot;,&quot;${esc(i.issue_id)}&quot;]" class="u-pointer"><b>${esc(i.title)}</b></td>
-                <td><span class="pill">${esc(i.status)}</span></td>
-                <td><span class="pill ${i.priority === 'High' ? 'danger' : 'warn'}">${esc(i.priority)}</span></td>
-                <td>${esc(resolveName(i.assignee_id))}</td>
-                <td>${i.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join('')}</td>
-                <td class="mono muted">${new Date(i.updated_at_ms).toLocaleDateString()}</td>
                 <td><button class="sm danger" data-ui-click="[&quot;uiConfirm&quot;,&quot;Delete Issue&quot;,&quot;Delete ${esc(i.issue_key)} (${esc(i.title)})?&quot;,&quot;Delete Issue&quot;,&quot;deleteSingleIssue&quot;,&quot;${esc(i.issue_id)}&quot;]">Delete</button></td>
-              </tr>`).join('') || '<tr><td colspan="9" class="muted">No issues match the current filters.</td></tr>'}
+              </tr>`).join('') || '<tr><td class="muted">No issues match the current filters.</td></tr>'}
           </tbody>
         </table>
       </div>`;
     window._bulkVisibleIds = allIds;
+    mountIssueTools(el, fields, cols, rows);
+    const view = currentView;
+    for (const event of ['input','click']) el.querySelector('#issueRules').addEventListener(event,()=>view.editingFilters=true);
+
   }
   document.getElementById('iq')?.addEventListener('keydown', e => {
     if (e.key === 'Enter') { state.issueFilter.q = e.target.value; saveIssuePrefs(); render(); }
   });
-  ['afTag', 'afFrom', 'afTo'].forEach(id => {
-    document.getElementById(id)?.addEventListener('keydown', e => {
-      if (e.key === 'Enter') { e.preventDefault(); applyAdvancedFilters(); }
-    });
-  });
+  updateDueColors();
   document.getElementById('bulkTag')?.addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); runBulkTag(); }
   });
 }
 
-function applyAdvancedFilters() {
-  state.issueFilter = {
-    q: document.getElementById('iq')?.value ?? state.issueFilter.q,
-    status: document.getElementById('afStatus').value,
-    priority: document.getElementById('afPrio').value,
-    assignee_id: document.getElementById('afAssignee').value,
-    tag: document.getElementById('afTag').value,
-    date_field: document.getElementById('afDateField').value,
-    from: document.getElementById('afFrom').value,
-    to: document.getElementById('afTo').value,
-  };
-  saveIssuePrefs();
-  render();
-}
-function resetAdvancedFilters() {
-  state.issueFilter = DEFAULT_ISSUE_FILTER();
-  state.selectedIssues.clear();
-  saveIssuePrefs();
-  render();
-}
 function toggleSelectIssue(id, checked) {
   if (checked) state.selectedIssues.add(id); else state.selectedIssues.delete(id);
   render();
@@ -3130,7 +3421,7 @@ function openNewIssueModal() {
     <label class="field-label">Title</label><input id="niTitle" placeholder="Implement feature X" autofocus />
     <div class="split">
       <div><label class="field-label">Status</label>
-        <select id="niStatus"><option>Backlog</option><option>In Progress</option><option>Review</option><option>Done</option></select>
+        <select id="niStatus">${window._activeKanbanCols.map(c=>`<option>${esc(c)}</option>`).join('')}</select>
       </div>
       <div><label class="field-label">Priority</label>
         <select id="niPrio"><option>Low</option><option selected>Medium</option><option>High</option></select>
@@ -3138,6 +3429,9 @@ function openNewIssueModal() {
     </div>
     <label class="field-label">Assignee</label>
     <select id="niAssignee">${memberOptionsHtml('', false)}</select>
+    <label class="field-label" for="niDue">Due date and time (local)</label><input id="niDue" type="datetime-local">
+    ${(currentView.workspace?.issue_fields || []).map((field,n)=>`
+      <label class="field-label" for="niField${n}">${esc(field)}</label><input id="niField${n}" data-new-field="${esc(field)}">`).join('')}
     <label class="field-label">Tags (comma-separated)</label><input id="niTags" placeholder="backend, security" />
     <label class="field-label">Description (Markdown)</label><textarea id="niDesc" rows="5" placeholder="Details, links (#/me/folder/...), checklists..."></textarea>
     <div class="row u-mt-14">
@@ -3148,6 +3442,12 @@ function openNewIssueModal() {
 async function submitNewIssue() {
   const title = document.getElementById('niTitle').value.trim();
   if (!title) return;
+  const custom_fields = Array.from(document.querySelectorAll('[data-new-field]'))
+    .filter(input=>input.value.trim() && input.dataset.newField!==ISSUE_DUE)
+    .map(input=>[input.dataset.newField,input.value.trim()]);
+  const due = document.getElementById('niDue');
+  if (!due.reportValidity()) return;
+  if (due.value) custom_fields.push([ISSUE_DUE,String(new Date(due.value).getTime())]);
   const assignee = document.getElementById('niAssignee').value || null;
   try {
     await api(`/api/spaces/${encodeURIComponent(state.space)}/issues`, {
@@ -3155,7 +3455,7 @@ async function submitNewIssue() {
       body: JSON.stringify({
         title, status: document.getElementById('niStatus').value, priority: document.getElementById('niPrio').value,
         assignee_id: assignee, description_md: document.getElementById('niDesc').value,
-        tags: document.getElementById('niTags').value.split(',').map(s => s.trim()).filter(Boolean), custom_fields: [],
+        tags: document.getElementById('niTags').value.split(',').map(s => s.trim()).filter(Boolean), custom_fields,
       })
     });
     closeModal(); render(); toast('Issue created');
@@ -3392,8 +3692,13 @@ async function renderIssuePage(el, issueId, cols, snapshot) {
             <button class="sm" data-ui-click="[&quot;uiAddIssueTag&quot;,&quot;${esc(i.issue_id)}&quot;]">+ Tag</button>
           </div>
 
+          <div ${issueDeadline(i)}>
+            <label class="field-label issue-due" for="issueDue">Due date and time (local)</label>
+            <div class="row"><input type="datetime-local" id="issueDue" value="${issueDue(i)?toLocalDatetimeInput(new Date(issueDue(i))):''}">
+              <button id="saveDue" class="sm">Save</button><button id="clearDue" class="sm">Clear</button></div>
+          </div>
           <label class="field-label">Custom Fields</label>
-          ${i.custom_fields.map(([k, v]) => `<div class="row u-a665878d"><span class="mono"><b>${esc(k)}</b> = ${esc(v)}</span><button class="sm danger" data-ui-click="[&quot;setCustomField&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${esc(k)}&quot;,null]">×</button></div>`).join('')}
+          ${i.custom_fields.filter(([k])=>k!==ISSUE_DUE).map(([k, v]) => `<div class="row u-a665878d"><span class="mono"><b>${esc(k)}</b> = ${esc(v)}</span><button class="sm danger" data-ui-click="[&quot;setCustomField&quot;,&quot;${esc(i.issue_id)}&quot;,&quot;${esc(k)}&quot;,null]">×</button></div>`).join('')}
           <div class="row u-mt-6">
             <input id="cfKey" placeholder="Field" /><input id="cfVal" placeholder="Value" />
             <button class="sm" data-ui-click="[&quot;uiSetCustomFieldFromInputs&quot;,&quot;${esc(i.issue_id)}&quot;]">Set</button>
@@ -3409,6 +3714,13 @@ async function renderIssuePage(el, issueId, cols, snapshot) {
       </div>
     </div>`;
 
+  updateDueColors();
+  const dueInput = el.querySelector('#issueDue');
+  el.querySelector('#saveDue').onclick = ()=>{
+    if (dueInput.reportValidity() && dueInput.value)
+      setCustomField(i.issue_id,ISSUE_DUE,String(new Date(dueInput.value).getTime())).catch(e=>toast(e.message,true));
+  };
+  el.querySelector('#clearDue').onclick = ()=>setCustomField(i.issue_id,ISSUE_DUE,null).catch(e=>toast(e.message,true));
   el.querySelectorAll('[data-link-nav]').forEach(row => {
     row.onclick = () => navigateToIssueLink(row.dataset.kind, row.dataset.tid, row.dataset.meta);
   });
@@ -5678,6 +5990,8 @@ async function renderContacts(el) {
             <div><label class="field-label">Issue Prefix</label><input id="wsPrefix" value="${esc(ws.issue_prefix)}" /></div>
           </div>
           <label class="field-label">Description</label><input id="wsDesc" value="${esc(ws.description)}" />
+          <label class="field-label" for="wsIssueFields">New issue fields (comma-separated)</label>
+          <input id="wsIssueFields" placeholder="Location, Cost center" value="${esc((ws.issue_fields || []).join(', '))}">
           <label class="field-label">Kanban Columns (comma-separated)</label><input id="wsCols" value="${esc((ws.kanban_columns || []).join(', '))}" />
           <button class="sm primary u-mt-10" data-ui-click="[&quot;saveWorkspaceMeta&quot;]">Save Team Settings</button>
         </div>`;
@@ -5756,6 +6070,7 @@ async function saveWorkspaceMeta() {
         name: document.getElementById('wsName').value.trim(),
         description: document.getElementById('wsDesc').value.trim(),
         issue_prefix: document.getElementById('wsPrefix').value.trim() || defaultIssuePrefix(document.getElementById('wsName').value),
+        issue_fields: [...new Set(document.getElementById('wsIssueFields').value.split(',').map(f=>f.trim()).filter(f=>f && f!==ISSUE_DUE))],
         kanban_columns: cols.length ? cols : ['Backlog', 'In Progress', 'Review', 'Done'],
       })
     });
@@ -6513,7 +6828,7 @@ const accountLabel = a => a.unlocked ? a.name+' · '+a.server :
   (a.base ? 'Account '+a.base.slice(3,9) : 'Original account')+(a.pending?' · Finish setup':' · Locked');
 const accountSpaces = a => [{team_id:a.user,name:'Personal'}, ...a.teams];
 const accountSpaceLabel = (a,id) => accountSpaces(a).find(t=>t.team_id===id)?.name || id;
-const activityLabels = {chat_message:'Message',calendar_reminder:'Calendar reminder',
+const activityLabels = {chat_message:'Message',calendar_reminder:'Calendar reminder',issue_due:'Issue due',
   alert:'Security alert',inbox:'Inbox',team_revoked:'Team access revoked'};
 
 function confirmLeaveWorkspace() {

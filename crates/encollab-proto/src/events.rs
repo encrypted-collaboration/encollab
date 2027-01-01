@@ -420,6 +420,8 @@ pub enum EventPayload {
         description: String,
         issue_prefix: String,
         kanban_columns: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue_fields: Option<Vec<String>>,
     },
 
     // --- Chat ---

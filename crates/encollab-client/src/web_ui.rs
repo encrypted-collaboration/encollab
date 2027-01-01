@@ -715,6 +715,7 @@ struct UpdateWorkspaceBody {
     description: String,
     issue_prefix: String,
     kanban_columns: Vec<String>,
+    issue_fields: Option<Vec<String>>,
 }
 
 async fn api_update_workspace(
@@ -731,6 +732,7 @@ async fn api_update_workspace(
                 description: body.description,
                 issue_prefix: body.issue_prefix.to_uppercase(),
                 kanban_columns: body.kanban_columns,
+                issue_fields: body.issue_fields,
             },
         )
         .await

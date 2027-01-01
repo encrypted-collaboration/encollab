@@ -336,6 +336,79 @@ const assert = require('node:assert/strict');
     assert.equal(await page.textContent('#prTab'),'Pull Requests (1)');
     assert.deepEqual(requests,[]);
     console.log('Verified chat, calendar, files, issues, repo, branch and PR pushes without HTTP');
+    const tasks = ['Older','Complete','Mine','Recent'].map((title,n)=>({
+      issue_id:String(n), issue_key:'ENG-'+n, title, tags:[], status:n===1?'Done':'Backlog',
+      priority:'High', assignee_id:n===2?'u1me':null, updated_at_ms:now-(n<2?40:1)*86400000,
+      custom_fields:[['Location',n===2?'Berlin':'Paris'],['encollab.due_at_ms',String(now-1000)]]
+    }));
+    await page.route('**/workspace', r=>r.fulfill({json:{issue_fields:['Location','Cost center']}}));
+    let createdIssue;
+    await page.route('**/issues',r=>{
+      if (r.request().method()==='POST') createdIssue=r.request().postDataJSON();
+      return r.fulfill({json:tasks});
+    });
+    await tab('issues');
+    assert.equal(await page.locator('.issue-card.issue-late').count(),3);
+    await page.click('button:has-text("New Issue")');
+    await page.fill('#niTitle','Sample');
+    await page.fill('#niField1','Sales');
+    await page.fill('#niDue','2032-01-02T12:00');
+    await page.click('button:has-text("Create Issue")');
+    await page.waitForSelector('#niTitle',{state:'hidden'});
+    assert.deepEqual(createdIssue.custom_fields[0],['Cost center','Sales']);
+    assert.equal(createdIssue.custom_fields[1][0],'encollab.due_at_ms');
+    await page.click('button:has-text("List view")');
+    await page.selectOption('[aria-label="Match rules"]','OR');
+    await page.click('button:has-text("+ Group")');
+    const nested=page.locator('.issue-group .issue-group');
+    await nested.getByText('+ Rule',{exact:true}).click();
+    await nested.locator('[aria-label="Field"]').selectOption('updated');
+    await nested.locator('[aria-label="Comparison"]').selectOption('<');
+    await nested.locator('[aria-label="Date type"]').selectOption('days');
+    await nested.getByText('+ Rule',{exact:true}).click();
+    await nested.locator('[aria-label="Comparison"]').last().selectOption('<>');
+    await nested.locator('[aria-label="Value"]').selectOption('Done');
+    await page.locator('#rootGroup button').first().click();
+    await page.locator('[aria-label="Field"]').last().selectOption('assignee_id');
+    await page.click('#issueColumns summary');
+    await page.locator('#issueColumns label:has-text("Location")').click();
+    await page.fill('#viewName','Stale or mine');
+    await page.click('#saveView');
+    const titles = page.locator('#issueTable tbody td:nth-child(3)');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===2);
+    assert.deepEqual(await titles.allTextContents(),['Mine','Older']);
+    await page.click('th[data-sort="cf:Location"] button');
+    await page.click('th[data-sort="cf:Location"] button');
+    assert.deepEqual(await titles.allTextContents(),['Older','Mine']);
+    await page.click('#clearRules');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
+    await page.selectOption('#issueViews','0');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===2);
+    await page.evaluate(async()=>{loadIssuePrefs(); await render();});
+    assert.deepEqual(await titles.allTextContents(),['Mine','Older']);
+    assert.equal(await page.locator('th[data-sort="cf:Location"]').count(),1);
+    await page.click('#clearRules');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
+    await page.locator('#rootGroup button').first().click();
+    await page.selectOption('[aria-label="Field"]','cf:Location');
+    await page.selectOption('[aria-label="Comparison"]','one of');
+    await page.fill('[aria-label="Value"]','Berlin');
+    await page.click('button:has-text("+ Value")');
+    await page.locator('[aria-label="Value"]').last().fill('London');
+    await page.click('button:has-text("Apply filters")');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===1);
+    assert.deepEqual(await titles.allTextContents(),['Mine']);
+    assert.deepEqual(await page.evaluate(()=>{
+      const date=new Date(2026,4,3,13).getTime();
+      return ['week','month','year'].map(mode=>toLocalDatetimeInput(new Date(issueDate(mode,'',date))));
+    }),['2026-04-27T00:00','2026-05-01T00:00','2026-01-01T00:00']);
+    await page.evaluate(()=>sock.onmessage({data:JSON.stringify({
+      kind:'issue_due',space_id:'t1team',payload:{issue_id:'2',title:'Issue due',body:'ENG-2 is due'}
+    })}));
+    await page.waitForSelector('#chatNotifPopup:has-text("ENG-2 is due")');
+    await page.unroute('**/issues');
+    await page.unroute('**/workspace');
+    console.log('Issue creation, nested filters, columns, saved views, sort and deadlines passed');
     assert.equal(await page.evaluate(()=>typeof renderSheetEditorHtml),'undefined');
     await page.evaluate(()=>loadSheetEditor());
     const workbook = await page.evaluate(async () => {

@@ -157,7 +157,10 @@ chmod +x encollab-server
   - P2P WebRTC audio/video calling with SFrame key derivation (requires `localhost` or HTTPS).
 - **Task Tracker**
   - Drag-and-drop Kanban board with customizable columns per team.
-  - **List view** with advanced filtering (FTS5 query, status, priority, assignee, tag, created/updated date range) and bulk edit/delete. Views and filters persist per workspace across reloads.
+  - **List view** combines full-text search with nested AND/OR groups. For example, choose OR, add an AND group for Updated < 30 days ago and Status <> Done, then add Assignee = Me outside that group. Dates compare local calendar days. Weeks begin on Monday. Relative dates and Me are evaluated when the view runs.
+  - Choose **Columns**, click a column heading to sort, then name and save the view. Filters, columns, sort and saved views are local to this browser, user and workspace. Bulk actions apply only to selected visible issues.
+  - Add comma-separated field names in **Team Settings** to show text inputs on new issues. Removing a field from the template keeps existing values available for filtering and sorting.
+  - Set a local due date and time when creating or editing an issue. Overdue cards and rows turn red. The unlocked client checks every five seconds and sends one reminder per deadline per device to the assignee, or to the reporter when unassigned. Done, Closed, Resolved, Cancelled and Canceled issues are excluded. Overdue reminders catch up when the client next runs.
   - Dedicated **Issue View** page with rendered Markdown descriptions + inline edit toggle, Markdown comments (`Ctrl+Enter` to post), tags, custom fields, and activity audit log.
   - **Directional and undirectional linking**: link issues (`Parent of` / `Child of`, `Blocks` / `Blocked by`, `References`), Git commits, workspace files, and calendar entries using real bookmarkable `#/...` links (right-click open in new tab supported).
   - **Git auto-linking & auto-close**: commit messages mentioning an issue key auto-link to it (and link straight to a PR when a PR references the issue directly). Closing keywords (`fix`, `fixes`, `fixed`, `close`, `closes`, `closed`, `resolve`, `resolves`, `resolved` + `#?KEY`, case-insensitive) automatically move the issue to `Done` when landing on `main` or `master`.

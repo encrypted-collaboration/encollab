@@ -191,6 +191,7 @@ public final class ClientService extends Service {
             case "alert" -> "Security alert";
             case "inbox" -> "New inbox activity";
             case "calendar_reminder" -> "Calendar reminder";
+            case "issue_due" -> "Issue due";
             case "team_revoked" -> "Team access revoked";
             default -> null;
         };

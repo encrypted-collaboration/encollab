@@ -19,6 +19,7 @@ pub struct WorkspaceView {
     pub description: String,
     pub issue_prefix: String,
     pub kanban_columns: Vec<String>,
+    pub issue_fields: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -602,18 +603,21 @@ impl LocalDb {
                 description,
                 issue_prefix,
                 kanban_columns,
+                issue_fields,
             } => {
                 if lww_accept(&conn, &format!("ws:{space_key}"), "meta", hlc, &ev_hex)? {
                     let cols_json = serde_json::to_string(kanban_columns)?;
                     conn.execute(
-                        "INSERT INTO workspaces (space_id, name, description, issue_prefix, kanban_columns_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5)
+                        "INSERT INTO workspaces (space_id, name, description, issue_prefix, kanban_columns_json, issue_fields_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, '[]'))
                          ON CONFLICT(space_id) DO UPDATE SET
                             name = excluded.name,
                             description = excluded.description,
                             issue_prefix = excluded.issue_prefix,
-                            kanban_columns_json = excluded.kanban_columns_json",
-                        params![space_key, name, description, issue_prefix, cols_json],
+                            kanban_columns_json = excluded.kanban_columns_json,
+                            issue_fields_json = COALESCE(?6, workspaces.issue_fields_json)",
+                        params![space_key, name, description, issue_prefix, cols_json,
+                            issue_fields.as_ref().map(serde_json::to_string).transpose()?],
                     )?;
                 }
             }
@@ -964,6 +968,11 @@ impl LocalDb {
                             )?;
                         }
                     }
+                    conn.execute(
+                        "UPDATE issues SET updated_at_ms = MAX(updated_at_ms, ?1)
+                         WHERE space_id = ?2 AND issue_id = ?3",
+                        params![hlc.wall_ms, space_key, issue_id],
+                    )?;
                     reindex_issue_fts(&conn, &space_key, issue_id)?;
                 }
             }
@@ -1395,20 +1404,21 @@ impl LocalDb {
 
     pub fn get_workspace(&self, space_id: &SpaceId) -> rusqlite::Result<Option<WorkspaceView>> {
         let conn = self.conn.lock().unwrap();
-        let row: Option<(String, String, String, String)> = conn
+        let row: Option<(String, String, String, String, String)> = conn
             .query_row(
-                "SELECT name, description, issue_prefix, kanban_columns_json FROM workspaces WHERE space_id = ?1",
+                "SELECT name, description, issue_prefix, kanban_columns_json, issue_fields_json FROM workspaces WHERE space_id = ?1",
                 params![space_id.as_str_id()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
         Ok(
-            row.map(|(name, description, issue_prefix, cols)| WorkspaceView {
+            row.map(|(name, description, issue_prefix, cols, fields)| WorkspaceView {
                 space_id: space_id.as_str_id(),
                 name,
                 description,
                 issue_prefix,
                 kanban_columns: serde_json::from_str(&cols).unwrap_or_default(),
+                issue_fields: serde_json::from_str(&fields).unwrap_or_default(),
             }),
         )
     }
@@ -2043,6 +2053,36 @@ impl LocalDb {
             |r| r.get(0),
         )
         .optional()
+    }
+
+    // Claim once per deadline on this device, including deadlines missed while offline.
+    pub(crate) fn claim_due_issues(&self, user: &str, now: i64) -> rusqlite::Result<Vec<(String, String, String, i64)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let mut due = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT i.space_id, i.issue_id, i.issue_key, f.field_value
+                 FROM issue_custom_fields f JOIN issues i USING(space_id, issue_id)
+                 WHERE f.field_name='encollab.due_at_ms' AND i.deleted=0
+                   AND lower(trim(i.status)) NOT IN ('done','closed','resolved','cancelled','canceled')
+                   AND COALESCE(i.assignee_id, i.reporter_id)=?1
+                   AND CAST(f.field_value AS INTEGER) BETWEEN 1 AND ?2
+                   AND NOT EXISTS (SELECT 1 FROM calendar_reminder_fired
+                       WHERE fire_key='issue:' || i.space_id || ':' || i.issue_id || ':' || f.field_value)")?;
+            let mut rows = stmt.query(params![user, now])?;
+            while let Some(row) = rows.next()? {
+                let (space, id): (String, String) = (row.get(0)?, row.get(1)?);
+                let Ok(deadline) = row.get::<_, String>(3)?.parse::<i64>() else { continue };
+                let key = format!("issue:{space}:{id}:{deadline}");
+                if tx.execute("INSERT OR IGNORE INTO calendar_reminder_fired (fire_key, fired_at_ms) VALUES (?1, ?2)",
+                    params![key, now])? == 1 {
+                    due.push((space, id, row.get(2)?, deadline));
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(due)
     }
 
     pub(crate) fn reminder_candidates(&self, now: i64) -> rusqlite::Result<Vec<CalendarEventView>> {
@@ -2896,6 +2936,10 @@ impl LocalDb {
 
         let snap = SpaceSnapshotPayload {
             up_to_seq,
+            issue_fields_json: conn.query_row(
+                "SELECT issue_fields_json FROM workspaces WHERE space_id=?1",
+                params![space_key], |r| r.get(0),
+            ).optional()?,
             workspace,
             channels,
             messages,
@@ -2931,9 +2975,9 @@ impl LocalDb {
 
         if let Some((name, desc, prefix, cols)) = snap.workspace {
             conn.execute(
-                "INSERT OR REPLACE INTO workspaces (space_id, name, description, issue_prefix, kanban_columns_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![space_key, name, desc, prefix, cols],
+                "INSERT OR REPLACE INTO workspaces (space_id, name, description, issue_prefix, kanban_columns_json, issue_fields_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, '[]'))",
+                params![space_key, name, desc, prefix, cols, snap.issue_fields_json],
             )?;
         }
         for (cid, name, topic) in snap.channels {
@@ -3088,6 +3132,8 @@ impl LocalDb {
 struct SpaceSnapshotPayload {
     up_to_seq: u64,
     workspace: Option<(String, String, String, String)>,
+    #[serde(default)]
+    issue_fields_json: Option<String>,
     channels: Vec<(String, String, String)>,
     messages: Vec<(
         String,
@@ -3637,6 +3683,11 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
         );",
     );
     // Safe forward migrations for existing local.sqlite databases
+    if conn.prepare("SELECT issue_fields_json FROM workspaces LIMIT 0").is_err() {
+        conn.execute("ALTER TABLE workspaces ADD COLUMN issue_fields_json TEXT NOT NULL DEFAULT '[]'", [])?;
+    }
+    conn.execute("CREATE INDEX IF NOT EXISTS issue_due_dates ON issue_custom_fields(CAST(field_value AS INTEGER))
+                  WHERE field_name='encollab.due_at_ms'", [])?;
     let _ = conn.execute(
         "ALTER TABLE issues ADD COLUMN created_at_ms INTEGER NOT NULL DEFAULT 0",
         [],
@@ -3792,4 +3843,49 @@ fn recent_channel_page_is_chronological_with_reactions() {
     assert_eq!(page.iter().map(|m| m.message_id.as_str()).collect::<Vec<_>>(), ["2","3"]);
     assert_eq!(page[0].reactions[0].1, ["u"]);
     assert!(page[1].reactions.is_empty());
+}
+
+#[test]
+fn issue_templates_snapshots_and_deadlines() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = LocalDb::open(&dir.path().join("source"))?;
+    let user = UserId::from_bytes([1; 32]);
+    let other = UserId::from_bytes([2; 32]);
+    let space = SpaceId::Personal(user);
+    let apply = |seq: u8, event: EventPayload| db.apply_event(
+        &space, seq.into(), 1, HlcTimestamp { wall_ms: seq.into(), logical: 0, node_id: 1 },
+        &user, &Hash32([seq; 32]), &event, "test", 0, false, false,
+    );
+    for (seq, fields) in [(1, Some(vec!["Location".into()])), (2, None)] {
+        apply(seq, EventPayload::WorkspaceMetaUpdate {
+            name: "Team".into(), description: String::new(), issue_prefix: "T".into(),
+            kanban_columns: vec!["Open".into(), "Done".into()], issue_fields: fields,
+        })?;
+    }
+    for (id, status, assignee) in [(3,"Open",None), (4,"Done",None), (5,"Open",Some(other))] {
+        apply(id, EventPayload::IssueCreate {
+            issue_id: id.to_string(), issue_key: format!("T-{id}"), title: "Task".into(),
+            priority: "High".into(), status: status.into(), reporter_id: user, assignee_id: assignee,
+            tags: vec![], initial_description_md: String::new(),
+            custom_fields: vec![("encollab.due_at_ms".into(),"100".into())],
+        })?;
+    }
+    let (_, snapshot) = db.export_space_snapshot_cbor(&space)?;
+    let restored = LocalDb::open(&dir.path().join("restored"))?;
+    restored.import_space_snapshot_cbor(&space, &snapshot)?;
+    assert_eq!(restored.get_workspace(&space)?.unwrap().issue_fields, ["Location"]);
+    assert!(restored.claim_due_issues(&user.encode(), 99)?.is_empty());
+    let due = restored.claim_due_issues(&user.encode(), 100)?;
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].2, "T-3");
+    assert!(restored.claim_due_issues(&user.encode(), 101)?.is_empty());
+    assert_eq!(restored.claim_due_issues(&other.encode(), 101)?[0].2, "T-5");
+    assert_eq!(db.claim_due_issues(&user.encode(), 101)?.len(), 1);
+    for (seq, value) in [(6, Some("200".into())), (7, None)] {
+        apply(seq, EventPayload::IssueCustomFieldSet {
+            issue_id: "3".into(), key: "encollab.due_at_ms".into(), value,
+        })?;
+        assert_eq!(db.claim_due_issues(&user.encode(), 200)?.len(), usize::from(seq == 6));
+    }
+    Ok(())
 }

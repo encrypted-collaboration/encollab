@@ -82,6 +82,11 @@ impl UiPushEvent {
                 }
                 Some(route)
             }
+            "issue_due" => {
+                let data: serde_json::Value = serde_json::from_str(self.payload.as_deref()?).ok()?;
+                Some(format!("/#/{}/issue/{}", urlencoding::encode(&self.space_id),
+                    urlencoding::encode(data["issue_id"].as_str()?)))
+            }
             "alert" | "inbox" | "calendar_reminder" | "team_revoked" => Some(String::new()),
             _ => None,
         }
@@ -1673,6 +1678,7 @@ impl ClientEngine {
                 name: name.to_string(),
                 description: description.to_string(),
                 issue_prefix: default_issue_prefix(name, issue_prefix),
+                issue_fields: None,
                 kanban_columns: vec![
                     "Backlog".into(),
                     "In Progress".into(),
@@ -3482,6 +3488,17 @@ impl ClientEngine {
                 tick.tick().await;
                 if !still_active() {
                     break;
+                }
+                let now = chrono::Utc::now().timestamp_millis();
+                match engine.db.claim_due_issues(&engine.user_id().encode(), now) {
+                    Ok(rows) => for (space, id, key, deadline) in rows {
+                        let payload = serde_json::json!({
+                            "issue_id": id, "title": "Issue due", "body": format!("{key} is due"),
+                            "occurrence_start_ms": deadline,
+                        });
+                        engine.notify_ui_payload("issue_due", &space, Some(payload.to_string()));
+                    },
+                    Err(e) => tracing::warn!("issue reminder check failed: {e}"),
                 }
                 if let Err(e) = engine.fire_due_calendar_reminders() {
                     tracing::warn!("calendar reminder check failed: {e}");

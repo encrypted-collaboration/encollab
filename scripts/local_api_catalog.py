@@ -192,9 +192,9 @@ user-controlled channel, not by scraping this field.
         "methods": ["GET", "POST"],
         "group": "Teams, contacts, and sync",
         "doc": """
-`GET` returns workspace metadata or `null`: `{ space_id, name, description, issue_prefix, kanban_columns }`.
+`GET` returns workspace metadata or `null`: `{ space_id, name, description, issue_prefix, kanban_columns, issue_fields }`.
 
-`POST` body `{ name, description, issue_prefix, kanban_columns }` updates team workspace metadata. `204`.
+`POST` body `{ name, description, issue_prefix, kanban_columns, issue_fields }` updates team workspace metadata. Omit the optional string array `issue_fields` to preserve existing field names. An empty array clears the creation template. `204`.
 """,
     },
     "/api/teams/{team_id}/members/add": {
@@ -349,7 +349,7 @@ Query `room` (default `general`). Returns `{ epoch, room, sframe_key_b64 }`.
         "doc": """
 `GET` lists issues. Optional query filters: `q`, `status`, `priority`, `assignee_id`, `reporter_id`, `tag`, `from_ms`, `to_ms`, `date_field` (`created` or `updated`).
 
-`POST` body `{ title, status, priority, assignee_id?, description_md, tags, custom_fields }` where `custom_fields` is `[[key, value], ...]`. Returns `{ issue_id, issue_key }`.
+`POST` body `{ title, status, priority, assignee_id?, description_md, tags, custom_fields }` where `custom_fields` is `[[key, value], ...]`. The reserved key `encollab.due_at_ms` holds the deadline as a decimal Unix millisecond string. Clear it via the custom field endpoint with a null value. Returns `{ issue_id, issue_key }`.
 """,
     },
     "/api/spaces/{space_id}/issues/bulk": {

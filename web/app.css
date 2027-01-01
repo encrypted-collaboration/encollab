@@ -1163,3 +1163,31 @@ aside > * { flex-shrink: 0; }
   .cal-month-grid, .cal-week-wrap { min-width:660px; }
   .agenda-event.account-item small { width:100%; }
 }
+
+/* Issue list and nested conditions */
+#issueTools { display:grid; gap:12px; min-width:0 }
+#issueTools :is(input,select) { width:auto; min-width:0; max-width:100% }
+#issueTools #viewName { width:155px }
+#issueTools summary { cursor:pointer; color:var(--accent) }
+#issueColumns[open] { flex-basis:100% }
+.issue-checks { display:grid; gap:8px; margin-top:12px; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)) }
+.issue-checks label { overflow-wrap:anywhere }
+.issue-group { border-left:3px solid var(--accent); padding:8px 12px; background:rgba(100,150,215,.055); flex:1; min-width:0 }
+.issue-group .issue-group { border-color:#9d8cee }
+#rootGroup { margin-bottom:12px }
+.issue-rule { display:flex; flex-wrap:wrap; align-items:start; gap:8px; margin-top:10px }
+.rule-values { display:grid; gap:6px; justify-items:start; min-width:0 }
+.issue-scroll { overflow:auto; min-width:0 }
+#issueTable th button { background:transparent; border:0; white-space:nowrap; font-weight:600 }
+#issueTable [aria-sort] button { color:var(--accent) }
+.issue-cell { cursor:pointer; min-width:85px; max-width:340px; overflow-wrap:anywhere; white-space:pre-line }
+#issueTable tbody tr:hover { background:rgba(100,150,215,.09) }
+.issue-due { font-size:12px; margin:6px 0 }
+.issue-late, #issueTable tr.issue-late { box-shadow:inset 3px 0 var(--danger); background:rgba(248,81,73,.13) }
+.issue-late .issue-due { color:var(--danger); font-weight:600 }
+.issue-late .issue-due::before { content:"Overdue · " }
+@media(max-width:650px) {
+  .issue-group { padding:6px; }
+  .issue-rule { gap:5px; }
+  #issueTools { overflow:auto }
+}
