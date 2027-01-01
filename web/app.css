@@ -1219,3 +1219,6 @@ aside > * { flex-shrink: 0; }
 .storage-item { padding:10px 0; border-top:1px solid var(--border); }
 .storage-item > div { flex:1 1 180px; overflow-wrap:anywhere; }
 .storage-item input { width:115px; }
+.storage-history-option { margin:0 0 10px; }
+.storage-history-option label { display:inline-flex; align-items:flex-start; gap:8px; cursor:pointer; }
+.storage-history-option input { width:auto; margin:2px 0 0; padding:0; flex:none; }

@@ -561,6 +561,19 @@ function spaceLabel(sid) {
   return t ? (t.name || sid.slice(0, 14) + '...') : sid.slice(0, 14) + '...';
 }
 
+function knownQuotaName(space, members) {
+  const usable = name => name && name !== space && !String(name).endsWith('...');
+  if (state.me && space === state.me.user_id && usable(state.me.display_name)) return state.me.display_name;
+  const contact = (state.contacts || []).find(c => c.user_id === space);
+  if (usable(contact?.display_name)) return contact.display_name;
+  const team = (state.teams || []).find(t => t.team_id === space);
+  if (usable(team?.name)) return team.name;
+  const member = (members || []).find(m => m.user_id === space);
+  const memberName = member?.display_name?.replace(/ \(you\)$/, '');
+  if (usable(memberName)) return memberName;
+  return '';
+}
+
 function writableSpaces() {
   const out = [{ id: state.me.user_id, label: 'Personal (#/me)' }];
   for (const t of state.teams) {
@@ -7427,7 +7440,7 @@ async function renderStorage(el, focusSpace) {
         <label>Keep at least (days)<input type="number" name="days" required min="1" max="36500" value="30"></label>
         <button>Preview cleanup</button>
       </form>
-      <p><label><input type="checkbox" form="historyForm" name="history"> Also erase deleted issue, channel message, calendar and live document content and remove old snapshots</label></p>
+      <p class="storage-history-option"><label><input type="checkbox" class="u-w-auto" form="historyForm" name="history"> Also erase deleted issue, channel message, calendar and live document content and remove old snapshots</label></p>
       <p class="muted">One-time cleanup for everyone in this space. Upgrade all clients before erasing history. Signed headers, file manifests and deletion markers remain. Backups and offline copies may still contain data.</p>
       <div id="historyResult" role="status"></div></section>`:''}
     ${owner?'<section class="card"><h4>Server storage</h4><div id="serverStorage"><button id="inspectDisk">Load server usage and quotas</button></div></section>':''}
@@ -7537,6 +7550,12 @@ async function serverStorage(root) {
   try {
     const d=await request({op:'report'});
     if (!root.isConnected) return;
+    const members=[];
+    await Promise.all((state.teams||[]).map(async t=>{
+      try { members.push(...await api('/api/spaces/'+encodeURIComponent(t.team_id)+'/members')); }
+      catch {}
+    }));
+    if (!root.isConnected) return;
     root.innerHTML=`
       ${d.low_disk?'<div class="alert-banner">Free space is below the server warning threshold.</div>':''}
       ${storageMetrics([['Data directory',d.directory_bytes],['Free on disk',d.free_bytes],['Blob files',d.blob_files_bytes],['Database',d.database_bytes],['Managed Git packs',d.managed_git_bytes],['Snapshot blobs',d.snapshot_blob_bytes],['Encrypted events',d.encrypted_event_bytes],['Direct messages',d.dm_bytes],['Inbox',d.inbox_bytes]])}
@@ -7566,8 +7585,9 @@ async function serverStorage(root) {
     for (const row of d.spaces) {
       const form=document.createElement('form');
       form.className='storage-item';
-      form.innerHTML=`<div class="mono">${esc(row.space)}<br>${storageBytes(row.logical_bytes)} used · ${row.quota?storageBytes(row.quota):'Unlimited'}</div>
-        <input name="quota" aria-label="Quota in MiB for ${esc(row.space)}" type="number" min="0" max="1073741824" required value="${Math.ceil((row.quota||0)/2**20)}">
+      const name=knownQuotaName(row.space, members);
+      form.innerHTML=`<div>${name?`<b>${esc(name)}</b><br><span class="mono muted">${esc(row.space)}</span>`:`<span class="mono">${esc(row.space)}</span>`}<br>${storageBytes(row.logical_bytes)} used · ${row.quota?storageBytes(row.quota):'Unlimited'}</div>
+        <input name="quota" aria-label="Quota in MiB for ${esc(name||row.space)}" type="number" min="0" max="1073741824" required value="${Math.ceil((row.quota||0)/2**20)}">
         <button class="sm">Set quota</button>`;
       form.onsubmit=e=>{e.preventDefault(); save({op:'quota',space:row.space,bytes:Number(new FormData(form).get('quota'))*2**20});};
       root.querySelector('#quotaRows').append(form);

@@ -101,7 +101,7 @@ const assert = require('node:assert/strict');
         const x=req.postDataJSON();
         adminOps.push(x);
         return r.fulfill({json:{grace_days:7,warn_below_bytes:1024,eligible_packs:2,logical_bytes:1024,
-          spaces:[{space:'t1team',logical_bytes:2000,quota:0}]}});
+          spaces:[{space:'t1team',logical_bytes:2000,quota:0},{space:'u1me',logical_bytes:100,quota:0},{space:'u1bob',logical_bytes:50,quota:0},{space:'u1unknown',logical_bytes:10,quota:0}]}});
       }
       if (p === '/') return r.fulfill({
         path: 'web/' + (mode ? 'onboarding' : 'index') + '.html'
@@ -575,6 +575,11 @@ const assert = require('node:assert/strict');
     await page.fill('[name=cache_mib]','256');
     await page.click('#cacheSettings button');
     await page.waitForFunction(()=>document.querySelector('[name=cache_mib]').defaultValue==='256');
+    const historyBox = await page.locator('input[name=history]').boundingBox();
+    const historyLabel = await page.locator('.storage-history-option label').boundingBox();
+    assert(historyBox && historyLabel);
+    assert(historyBox.width < 40, 'history checkbox should stay compact');
+    assert(Math.abs(historyBox.y - historyLabel.y) < 8, 'history checkbox should sit on the same line as the erase text');
     await page.check('input[name=history]');
     await page.click('#historyForm button');
     await page.waitForSelector('#modalBody:has-text("3 file chunks")');
@@ -585,12 +590,19 @@ const assert = require('node:assert/strict');
     await page.waitForSelector('#historyResult:has-text("Cleanup completed")');
     assert.equal(historyOps[2].confirmation,'confirm-me');
     await page.click('#inspectDisk');
+    await page.waitForSelector('#quotaRows');
+    const quotaText = await page.locator('#quotaRows').innerText();
+    assert.match(quotaText, /Team/);
+    assert.match(quotaText, /\bMe\b/);
+    assert.match(quotaText, /Bob Smith/);
+    assert.match(quotaText, /u1unknown/);
+    assert.equal(await page.locator('#quotaRows b:has-text("u1unknown")').count(), 0);
     await page.click('#previewCleanup');
     await page.waitForSelector('#modalBody:has-text("2 eligible packs")');
     await page.click('#modalBody button:has-text("Cancel")');
     assert.deepEqual(adminOps.map(x=>x.op),['report','preview']);
-    await page.fill('input[name=quota]','10');
-    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/admin/storage')),page.click('button:has-text("Set quota")')]);
+    await page.locator('input[name=quota]').first().fill('10');
+    await Promise.all([page.waitForResponse(r=>r.url().endsWith('/api/admin/storage')),page.locator('button:has-text("Set quota")').first().click()]);
     assert.deepEqual(adminOps[2],{op:'quota',space:'t1team',bytes:10485760});
     console.log('Storage settings, protected Git cache, pins, dry run and quota passed');
     multiple = true;
