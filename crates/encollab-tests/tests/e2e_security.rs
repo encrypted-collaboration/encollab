@@ -4651,6 +4651,53 @@ async fn offline_recovery() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn offline_send_survives_unreconciled_append() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, invite) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+    let dir = tmp.path().join("alice");
+    let (mut alice, _) = ClientEngine::register_with_invite(
+        &dir,
+        &server_url,
+        &ca_pem,
+        &invite,
+        "Alice",
+        "p",
+        String::new(),
+    )
+    .await?;
+    let space = SpaceId::Personal(alice.user_id());
+    alice
+        .send_chat_message(space, "general", "before drop", None, None)
+        .await?;
+    rusqlite::Connection::open(dir.join("local.sqlite"))?.execute(
+        "INSERT OR IGNORE INTO pending_appends(space_id) VALUES (?1)",
+        [space.as_str_id()],
+    )?;
+    alice.transport = std::sync::Arc::new(
+        encollab_client::MtlsClient::new("https://127.0.0.1:0", &ca_pem, None)?.with_tcp_only(),
+    );
+    alice
+        .send_chat_message(space, "general", "after leftover pending", None, None)
+        .await?;
+    assert_eq!(alice.pending_count()?, 1);
+    assert!(alice
+        .db
+        .list_messages(&space, "general", 20)?
+        .iter()
+        .any(|m| m.body_md == "after leftover pending"));
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn offline_direct_restart_and_lost_receipt() -> anyhow::Result<()> {
     use encollab_client::{engine::DirectAction, MtlsClient};
     use encollab_crypto::from_cbor;

@@ -2090,27 +2090,34 @@ impl ClientEngine {
             anyhow::ensure!(space_id == SpaceId::Personal(self.user_id()), "private event requires personal space");
         }
         let _writer = self.event_writer(space_id).await;
-        self.reconcile_pending(space_id).await?;
-        self.publish_locked(space_id, payload).await
+        let reconciled = self.reconcile_pending(space_id).await?;
+        self.publish_locked(space_id, payload, reconciled).await
     }
 
-    async fn reconcile_pending(&self, space_id: SpaceId) -> anyhow::Result<()> {
+    async fn reconcile_pending(&self, space_id: SpaceId) -> anyhow::Result<bool> {
         // A cancelled request, crash or lost response may have committed remotely.
-        // Reconcile before allocating another device counter.
+        // Reconcile before allocating another device counter. If the server is
+        // unreachable, keep the marker and let the caller queue locally.
         if self.db.pending_append(&space_id)? {
             let cursor = self.db.get_sync_cursor(&space_id)?;
-            let (_, rejected) = self.replay_locked(space_id, cursor, None).await?;
-            anyhow::ensure!(rejected == 0, "could not reconcile previous append");
+            match self.replay_locked(space_id, cursor, None).await {
+                Ok((_, rejected)) => {
+                    anyhow::ensure!(rejected == 0, "could not reconcile previous append");
+                }
+                Err(e) if unavailable(&e) => return Ok(false),
+                Err(e) => return Err(e),
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn publish_locked(
         &self,
         space_id: SpaceId,
         payload: EventPayload,
+        reconciled: bool,
     ) -> anyhow::Result<u64> {
-        let mut queue = self.queued_counter(space_id)? > 0;
+        let mut queue = !reconciled || self.queued_counter(space_id)? > 0;
         if let EventPayload::FileUpsert { version_id, .. } = &payload {
             queue |= self.has_chunks(version_id)?;
         }
@@ -2789,12 +2796,12 @@ impl ClientEngine {
         let owner = self.user_id();
         let space = SpaceId::Personal(owner);
         let _writer = self.event_writer(space).await;
-        self.reconcile_pending(space).await?;
+        let reconciled = self.reconcile_pending(space).await?;
         let contacts = self.db.accepted_contacts(owner, true)?;
         for batch in contacts.chunks(128) {
             self.publish_locked(space, EventPayload::ContactsAccepted {
                 contacts: batch.to_vec(),
-            }).await?;
+            }, reconciled).await?;
         }
         Ok(())
     }
@@ -4186,7 +4193,7 @@ impl ClientEngine {
     ) -> anyhow::Result<String> {
         let space = SpaceId::Team(team_id);
         let _writer = self.event_writer(space).await;
-        self.reconcile_pending(space).await?;
+        let reconciled = self.reconcile_pending(space).await?;
         let repo_name = repo_name.trim().trim_end_matches(".git");
         anyhow::ensure!(!repo_name.is_empty(), "empty repository name");
         if let Some(repo) = self.db.list_git_repos(&space)?.into_iter().find(|r| r.repo_name == repo_name) {
@@ -4201,6 +4208,7 @@ impl ClientEngine {
                 description: description.to_string(),
                 default_branch: "refs/heads/main".into(),
             },
+            reconciled,
         )
         .await?;
         Ok(repo_id)
