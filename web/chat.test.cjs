@@ -346,6 +346,8 @@ const assert = require('node:assert/strict');
       priority:'High', assignee_id:n===2?'u1me':null, updated_at_ms:now-(n<2?40:1)*86400000,
       custom_fields:[['Location',n===2?'Berlin':'Paris'],['encollab.due_at_ms',String(now-1000)]]
     }));
+    tasks[1].description_md = 'Fix C++ build';
+    tasks[3].tags = ['follow-up'];
     await page.route('**/workspace', r=>r.fulfill({json:{issue_fields:['Location','Cost center']}}));
     let createdIssue;
     await page.route('**/issues',r=>{
@@ -419,11 +421,27 @@ const assert = require('node:assert/strict');
     assert.equal(await board.locator('[data-status="Backlog"] > .row .pill').textContent(),'2');
     await page.evaluate(async()=>{loadIssuePrefs(); await render();});
     assert.equal(await page.inputValue('#boardView'),'Stale or mine');
+    const quickSearch = async text => {
+      const box = page.getByPlaceholder('Quick search', {exact:true});
+      await box.fill(text);
+      await box.press('Enter');
+      await page.waitForFunction(()=>!loadingView);
+    };
+    await quickSearch('ERLi');
+    assert.deepEqual(await board.locator('.issue-card b').allTextContents(),['Mine']);
+    await quickSearch('');
     await page.selectOption('#boardView','');
     await page.waitForFunction(()=>document.querySelectorAll('.issue-card').length===4);
     await page.click('button:has-text("List view")');
     await page.waitForSelector('#issueTable');
     assert.deepEqual(await titles.allTextContents(),['Mine']);
+    await page.click('#clearRules');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
+    for (const [query,title] of [['pLeTe','Complete'], ['c++ bu','Complete'],
+      ['follow-up','Recent'], ['berl','Mine'], ['ENG-0','Older']]) {
+      await quickSearch(query);
+      assert.deepEqual(await titles.allTextContents(),[title]);
+    }
     await page.unroute('**/issues');
     await page.unroute('**/workspace');
     console.log('Issue creation, nested filters, columns, saved views, sort and deadlines passed');

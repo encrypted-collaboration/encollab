@@ -1802,6 +1802,17 @@ function issueDisplay(i,key) {
   if (ISSUE_DATES.includes(key)) return key==='due' ? new Date(value).toLocaleString() : new Date(value).toLocaleDateString();
   return Array.isArray(value) ? value.join(', ') : value;
 }
+// Match literal fragments independently of visible columns and SQLite token boundaries.
+function issueQuickMatch(issue, needle) {
+  const includes = value => String(value ?? '').toLowerCase().includes(needle);
+  return [issue.issue_key, issue.title, issue.description_md, issue.status, issue.priority,
+    issue.assignee_id, issue.reporter_id].some(includes)
+    || issue.tags?.some(tag => includes('#'+tag))
+    || issue.custom_fields?.some(([,value]) => includes(value))
+    || ISSUE_PEOPLE.some(key => includes(issueDisplay(issue,key)))
+    || ISSUE_DATES.some(key => includes(issueDisplay(issue,key)));
+}
+
 function issueRows(rows) {
   const {sort,direction} = state.issueList;
   const now = Date.now();
@@ -2038,7 +2049,7 @@ async function applySpaceChange(space, d, base = accountBase) {
   }
   if (state.tab === 'issues') {
     if (v.issues && d.type === 'issue') {
-      if (v.issueQuery || v.editingFilters)
+      if (v.editingFilters || document.activeElement?.id === 'iq')
         return showNewVersion(el,'Issues changed · Refresh search');
       replaceRow(v.issues,'issue_id',d.id,r);
       return renderIssues(el,v.issues);
@@ -3262,14 +3273,14 @@ async function renderIssues(el, snapshot) {
   const saved = onBoard && state.issueViews.find(v=>v.name===state.board.view);
   const quick = issueSearchState().q.trim();
   const savedQuery = saved ? saved.filter.q.trim() : '';
-  const q = currentView.issueQuery = savedQuery && quick
-    ? `(${savedQuery}) AND (${quick})` : savedQuery || quick;
+  const queries = [savedQuery, quick].filter(Boolean).map(q=>q.toLowerCase());
   const url = '/api/spaces/'+encodeURIComponent(state.space)+'/issues';
-  const rows = currentView.issues = snapshot ?? await api(url+(q?'?q='+encodeURIComponent(q):''));
+  const allRows = currentView.issues = snapshot ?? await api(url);
+  const rows = queries.length ? allRows.filter(i=>queries.every(q=>issueQuickMatch(i,q))) : allRows;
   const now = Date.now();
   const issues = !onBoard ? issueRows(rows)
     : saved ? rows.filter(i=>issueMatches(i,saved.filter.tree,now)) : rows;
-  const fields = state.issueView === 'search' ? issueFields(q ? await api(url) : rows,wsMeta) : [];
+  const fields = state.issueView === 'search' ? issueFields(allRows,wsMeta) : [];
   const headerBar = `
     <div class="card row-wrap u-row-between">
       <div class="row">
@@ -3281,7 +3292,7 @@ async function renderIssues(el, snapshot) {
         ${state.issueViews.map(v=>`<option ${saved===v?'selected':''}>${esc(v.name)}</option>`).join('')}
       </select>` : ''}
       <div class="row u-flex-1 u-max-480">
-        <input id="iq" placeholder="Quick FTS5 search..." value="${esc(quick)}" />
+        <input id="iq" aria-label="Quick search" placeholder="Quick search" value="${esc(quick)}" />
         <button class="sm" data-ui-click="[&quot;uiIssueSearch&quot;]">Search</button>
         ${quick ? `<button class="sm" data-ui-click="[&quot;uiClearIssueSearch&quot;]">Clear</button>` : ''}
         <button class="sm primary" data-ui-click="[&quot;openNewIssueModal&quot;]">+ New Issue</button>
