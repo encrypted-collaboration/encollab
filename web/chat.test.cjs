@@ -35,6 +35,7 @@ const assert = require('node:assert/strict');
         name: '',
         text: 'Out'
       };
+    let offlineDM = false, releaseHistory;
     let camera = false,
       mode = false;
     const requests = [];
@@ -124,6 +125,15 @@ const assert = require('node:assert/strict');
         role: 'admin'
       }];
       if (p === '/api/direct/peers') json = [['u1bob', 1, 1]];
+      if (p === '/api/direct' && offlineDM && !u.searchParams.has('profile')) {
+        if (req.method()==='POST') {
+          const {text} = req.postDataJSON();
+          return r.fulfill({json:{previous:0,row:{pending:true,id:2**52+1,sender:'u1me',text,timestamp:13000}}});
+        }
+        if (u.searchParams.has('local')) return r.fulfill({json:[rows[0]]});
+        await new Promise(resolve=>{releaseHistory=resolve;});
+        return r.fulfill({status:500,body:'I/O error'});
+      }
       if (p === '/api/direct') {
         if (req.method() === 'POST') {
           const x = req.postDataJSON();
@@ -153,9 +163,18 @@ const assert = require('node:assert/strict');
     await page.waitForSelector('.brand-ver:has-text("Client v")');
     assert.equal(await page.locator('#serverVersion, #wsStatus, .sidebar-footer').count(), 0);
     assert.equal((await page.locator('.brand-ver').textContent()).includes('Server'), false);
-    await page.waitForSelector('.workspace-group small:has-text("Server v1.2.3")');
+    await page.waitForSelector('.workspace-group small:has-text("v1.2.3")');
     await page.waitForSelector('.workspace-group small:has-text("Connected")');
     await page.waitForSelector('#accountLink:has-text("Connected")');
+    const outbox = (payload, attention = false) => page.evaluate(frame =>
+      sock.onmessage({data: JSON.stringify(frame)}), {kind:'outbox', payload, attention});
+    await outbox(2);
+    assert.match(await page.textContent('#outboxStatus'), /2 pending sync/);
+    assert(await page.isVisible('#outboxStatus'));
+    await outbox(1, true);
+    assert.match(await page.textContent('#outboxStatus'), /check client log/);
+    await outbox(0);
+    assert(await page.isHidden('#outboxStatus'));
     await page.waitForSelector('#chatIn');
     await page.fill('#chatIn', 'Hi @bo');
     await page.waitForSelector('#refAcPopup .active');
@@ -247,6 +266,23 @@ const assert = require('node:assert/strict');
     };
     await page.click('button:has-text("# general")');
     await page.waitForSelector('#chatIn');
+    offlineDM = true;
+    await page.evaluate(()=>{directHistory.clear(); directReady=false;});
+    const blocked = page.waitForRequest(req=>req.url().includes('remote=true'));
+    await page.click('.dm-row');
+    await blocked;
+    await page.waitForSelector('#msg-dm-1');
+    await page.fill('#chatIn','saved in flight');
+    await page.press('#chatIn','Enter');
+    await page.waitForSelector('.msg-item:has-text("saved in flight"):has-text("Pending sync")');
+    await page.click('button:has-text("# general")');
+    await page.waitForSelector('#channelNotifications');
+    offlineDM = false;
+    releaseHistory();
+    await page.waitForFunction(()=>!directHistory.get('u1bob').loading);
+    assert(await page.isVisible('#channelNotifications'));
+    assert.equal(await page.locator('.alert-banner:has-text("I/O error")').count(),0);
+    console.log('Cached DMs, queued send and channel switch with stalled server passed');
     await page.fill('#chatIn','keep my draft');
     requests.length = 0;
     const selector = page.locator('#channelNotifications');

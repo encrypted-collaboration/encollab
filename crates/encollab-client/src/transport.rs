@@ -420,7 +420,8 @@ impl MtlsClient {
                 }
             }
         }
-        let sender = self.connect_tcp().await?;
+        let sender = tokio::time::timeout(Duration::from_secs(5), self.connect_tcp()).await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut,"server connection timed out"))??;
         *self.last_transport.lock().unwrap() = Some(sender.transport());
         Ok(sender)
     }
@@ -618,22 +619,29 @@ impl MtlsClient {
         max_response_bytes: Option<usize>,
     ) -> TransportResult<Bytes> {
         debug!("Sending request to server {} {}", method, path);
-        match self
-            .send_raw_once(
-                method.clone(),
-                path,
-                content_type,
-                body.clone(),
-                max_response_bytes,
-            )
-            .await
-        {
+        // Bound stale keep-alive requests after a network change. Large
+        // transfers and long polls retain their original time budget.
+        let request = self.send_raw_once(method.clone(),path,content_type,body.clone(),max_response_bytes);
+        let result = if path.starts_with("/v1/direct/") || path == "/v1/sync/append" || path.ends_with("/sigchain")
+            || path.ends_with("/refs") || path == "/v1/sync/issue_seq"
+            || path == "/v1/sync/fetch" || (method == Method::PUT && body.len() <= 2 * 1024 * 1024) {
+            tokio::time::timeout(Duration::from_secs(15), request).await.unwrap_or_else(|_| {
+                Err(TransportError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut,"server request timed out")))
+            })
+        } else { request.await };
+        match result {
             Ok(bytes) => {
                 trace!("Request to server completed {}", path);
                 Ok(bytes)
             }
             Err(TransportError::ServerStatus(code, msg)) => {
                 Err(TransportError::ServerStatus(code, msg))
+            }
+            // An append may already have committed. Reconcile by event hash
+            // before retrying, otherwise a lost ACK looks like a CAS failure.
+            Err(first) if path == "/v1/sync/append" || matches!(first, TransportError::Io(_)) => {
+                self.drop_connection().await;
+                Err(first)
             }
             Err(first) => {
                 debug!(

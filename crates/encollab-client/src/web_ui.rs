@@ -566,7 +566,22 @@ async fn handle_local_ws(socket: WebSocket, engine: ClientEngine) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let send_task = tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut previous = (0,false);
+        loop {
+            let ev = tokio::select! {
+                event = rx.recv() => match event { Ok(ev) => ev, Err(_) => break },
+                _ = tick.tick() => {
+                    let Ok(count) = engine.pending_count() else { continue };
+                    let attention = engine.outbox_attention.load(std::sync::atomic::Ordering::Relaxed);
+                    if (count,attention) != previous {
+                        previous = (count,attention);
+                        let msg = serde_json::json!({"kind":"outbox","payload":count,"attention":attention});
+                        if ws_tx.send(Message::Text(msg.to_string().into())).await.is_err() { break; }
+                    }
+                    continue;
+                }
+            };
             let locked = ev.kind == "locked";
             // Embed an already encoded JSON payload directly, avoiding a second
             // escaping pass and a second JSON.parse in every open browser.
@@ -767,7 +782,11 @@ async fn api_call_sframe_key(
     let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let room = q.room.unwrap_or_else(|| "general".into());
     if let Some(rt) = st.get_realtime() {
-        let _ = rt.join_ephemeral_room(&st.engine, tid, &room).await;
+        let engine = st.engine.clone();
+        let name = room.clone();
+        tokio::spawn(async move {
+            let _ = rt.join_ephemeral_room(&engine, tid, &name).await;
+        });
     }
     let (epoch, key) = st
         .engine
@@ -3194,6 +3213,10 @@ async fn api_git_download(
 
 #[derive(Deserialize)]
 struct DirectParams {
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    remote: bool,
     peer: String,
     #[serde(default)]
     profile: bool,
@@ -3204,7 +3227,17 @@ struct DirectParams {
 
 async fn direct_peers(State(st): State<WebUiState>)
     -> Result<Json<Vec<(String,u64,u64)>>, (StatusCode,String)> {
-    Ok(Json(st.engine.transport.get_cbor("/v1/direct/peers").await.map_err(internal_err)?))
+    match st.engine.transport.get_cbor("/v1/direct/peers").await.map_err(anyhow::Error::from) {
+        Ok(rows) => Ok(Json(rows)),
+        Err(e) if crate::engine::outbox::unavailable(&e) => {
+            // Discover cached conversations without claiming complete cursors.
+            let db = st.engine.db.conn.lock().unwrap();
+            let mut stmt = db.prepare("SELECT DISTINCT peer FROM dm_local").map_err(internal_err)?;
+            let rows = stmt.query_map([],|r|Ok((r.get(0)?,0,0))).map_err(internal_err)?;
+            Ok(Json(rows.collect::<Result<Vec<_>,_>>().map_err(internal_err)?))
+        }
+        Err(e) => Err(internal_err(e)),
+    }
 }
 
 async fn direct_profiles(State(st): State<WebUiState>, Json(ids): Json<Vec<String>>)
@@ -3216,9 +3249,16 @@ async fn direct_profiles(State(st): State<WebUiState>, Json(ids): Json<Vec<Strin
 async fn direct_history(State(st): State<WebUiState>, Query(q): Query<DirectParams>)
     -> Result<Response, (StatusCode, String)> {
     let peer = UserId::decode(&q.peer).map_err(internal_err)?;
-    let rows = st.engine.read_direct(encollab_proto::DirectQuery {
+    let query = encollab_proto::DirectQuery {
         peer, profile: q.profile, after: q.after, attachment: q.attachment,
-    }).await.map_err(internal_err)?;
+    };
+    let rows = if q.local && !q.profile && q.attachment.is_none() {
+        st.engine.local_direct(peer)
+    } else if q.remote {
+        st.engine.read_direct_online(&query).await
+    } else {
+        st.engine.read_direct(query).await
+    }.map_err(internal_err)?;
     let mut messages = Vec::new();
     for (id, sender, body, file) in rows {
         if let Some(bytes) = file {

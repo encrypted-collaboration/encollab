@@ -203,7 +203,7 @@ pub struct SecurityAlert {
 }
 
 pub struct LocalDb {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl LocalDb {
@@ -539,6 +539,7 @@ impl LocalDb {
         counter: u64,
         local_append: bool,
         advance_live: bool,
+        queued: Option<&[u8]>,
     ) -> anyhow::Result<bool> {
         // A replay marker must never survive a failed projection or counter write.
         let mut db = self.conn.lock().unwrap();
@@ -546,40 +547,62 @@ impl LocalDb {
         let space_key = space_id.as_str_id();
         let ev_hex = event_hash.to_hex();
 
-        let inserted = conn.execute(
-            "INSERT OR IGNORE INTO applied_events (event_hash, space_id, seq) VALUES (?1, ?2, ?3)",
-            params![ev_hex, space_key, seq as i64],
-        )?;
-        if local_append {
-            conn.execute("DELETE FROM pending_appends WHERE space_id = ?1", params![space_key])?;
-        }
-        if inserted == 0 {
-            conn.commit()?;
-            return Ok(false);
-        }
-        if counter > 0 {
-            let last: u64 = conn.query_row(
-                "SELECT last_seq FROM author_seqs WHERE space_id = ?1 AND device_id = ?2",
-                params![space_key, device], |r| r.get(0),
-            ).optional()?.unwrap_or(0);
-            anyhow::ensure!(counter > last,
-                "author counter regression for device {} user {} ({} <= {})",
-                device, author_id, counter, last);
-            if last > 0 && counter > last + 1 {
-                let message = format!("author counter gap for device {}: expected {}, got {}", device, last + 1, counter);
+        // Project offline work atomically with its retry record. Only verified
+        // delivery may advance the log, replay markers and device counters.
+        let project = if let Some(bytes) = queued {
+            let version = match payload {
+                EventPayload::FileUpsert {version_id, ..} => Some(version_id),
+                _ => None,
+            };
+            conn.execute("INSERT INTO outbox(space,hash,counter,event,version) VALUES(?,?,?,?,?)",
+                params![space_key, ev_hex, counter, bytes, version])?;
+            conn.execute("DELETE FROM pending_appends WHERE space_id=?", [&space_key])?;
+            true
+        } else {
+            let inserted = conn.execute(
+                "INSERT OR IGNORE INTO applied_events (event_hash, space_id, seq) VALUES (?1, ?2, ?3)",
+                params![ev_hex, space_key, seq as i64],
+            )?;
+            if local_append {
+                conn.execute("DELETE FROM pending_appends WHERE space_id = ?1", params![space_key])?;
+            }
+            if inserted == 0 {
+                conn.commit()?;
+                return Ok(false);
+            }
+            if counter > 0 {
+                let last: u64 = conn.query_row(
+                    "SELECT last_seq FROM author_seqs WHERE space_id = ?1 AND device_id = ?2",
+                    params![space_key, device], |r| r.get(0),
+                ).optional()?.unwrap_or(0);
+                anyhow::ensure!(counter > last,
+                    "author counter regression for device {} user {} ({} <= {})",
+                    device, author_id, counter, last);
+                if last > 0 && counter > last + 1 {
+                    let message = format!("author counter gap for device {}: expected {}, got {}", device, last + 1, counter);
+                    conn.execute(
+                        "INSERT INTO security_alerts (space_id, message, created_at_ms) VALUES (?1, ?2, ?3)",
+                        params![space_key, message, chrono::Utc::now().timestamp_millis()],
+                    )?;
+                }
                 conn.execute(
-                    "INSERT INTO security_alerts (space_id, message, created_at_ms) VALUES (?1, ?2, ?3)",
-                    params![space_key, message, chrono::Utc::now().timestamp_millis()],
+                    "INSERT INTO author_seqs (space_id, device_id, last_seq) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
+                    params![space_key, device, counter],
                 )?;
             }
-            conn.execute(
-                "INSERT INTO author_seqs (space_id, device_id, last_seq) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(space_id, device_id) DO UPDATE SET last_seq = excluded.last_seq",
-                params![space_key, device, counter],
-            )?;
-        }
+
+            let delivered = conn.execute("DELETE FROM outbox WHERE hash=?", [&ev_hex])? != 0;
+            if delivered {
+                if let EventPayload::FileUpsert {version_id, ..} = payload {
+                    conn.execute("DELETE FROM outbox_chunks WHERE version=?", [version_id])?;
+                }
+            }
+            !delivered
+        };
 
         match payload {
+            _ if !project => {}
             EventPayload::ChannelNotifications { target_space, channel_id, mode } => {
                 anyhow::ensure!(*space_id == SpaceId::Personal(*author_id),
                     "notification preferences require the owner's personal space");
@@ -1438,6 +1461,7 @@ impl LocalDb {
                 stmt.execute(params![team_id, role, *epoch as i64])?;
             }
         }
+        tx.execute("DELETE FROM offline_keys WHERE team NOT IN (SELECT team_id FROM team_memberships)", [])?;
         tx.commit()?;
         Ok(())
     }
@@ -3647,6 +3671,21 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             space_id TEXT NOT NULL, device_id TEXT NOT NULL, last_seq INTEGER NOT NULL,
             PRIMARY KEY (space_id, device_id)
         );
+        CREATE TABLE IF NOT EXISTS outbox (
+            space TEXT NOT NULL, hash TEXT PRIMARY KEY, counter INTEGER NOT NULL,
+            event BLOB NOT NULL, version TEXT, UNIQUE(space,counter));
+        CREATE TABLE IF NOT EXISTS outbox_chunks (
+            hash TEXT PRIMARY KEY, version TEXT NOT NULL, ciphertext BLOB NOT NULL);
+        CREATE INDEX IF NOT EXISTS staged_version ON outbox_chunks(version);
+        CREATE TABLE IF NOT EXISTS dm_local (
+            local_id INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL,
+            server_id INTEGER, body BLOB NOT NULL, file BLOB, request BLOB,
+            UNIQUE(peer,server_id));
+        CREATE INDEX IF NOT EXISTS dm_pending ON dm_local(peer,local_id) WHERE server_id IS NULL;
+        CREATE TABLE IF NOT EXISTS offline_keys (team TEXT PRIMARY KEY, sealed BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS git_outbox (
+            team TEXT NOT NULL, repo TEXT NOT NULL, base BLOB NOT NULL, dirty INTEGER NOT NULL,
+            PRIMARY KEY(team,repo));
         CREATE TABLE IF NOT EXISTS pending_appends (space_id TEXT PRIMARY KEY);
         CREATE INDEX IF NOT EXISTS git_repos_by_name ON git_repos(space_id, repo_name, repo_id);
         CREATE TABLE IF NOT EXISTS author_seqs (
@@ -3854,7 +3893,7 @@ fn issue_templates_snapshots_and_deadlines() -> anyhow::Result<()> {
     let space = SpaceId::Personal(user);
     let apply = |seq: u8, event: EventPayload| db.apply_event(
         &space, seq.into(), 1, HlcTimestamp { wall_ms: seq.into(), logical: 0, node_id: 1 },
-        &user, &Hash32([seq; 32]), &event, "test", 0, false, false,
+        &user, &Hash32([seq; 32]), &event, "test", 0, false, false, None,
     );
     for (seq, fields) in [(1, Some(vec!["Location".into()])), (2, None)] {
         apply(seq, EventPayload::WorkspaceMetaUpdate {

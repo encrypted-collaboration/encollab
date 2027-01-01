@@ -10,6 +10,9 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
 mod projection;
+mod direct;
+pub(crate) mod outbox;
+use outbox::unavailable;
 
 // Scoped to one local HTTP write. Never included in the signed event or replay.
 tokio::task_local! {
@@ -153,6 +156,9 @@ pub struct ClientEngine {
     sync_inflight: Arc<Mutex<HashSet<String>>>,
     // All engine clones share one writer per space. The UI's sync_inflight
     // debounce alone cannot coordinate startup, realtime and local sends.
+    pub(crate) outbox_attention: Arc<AtomicBool>,
+    dm_writer: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) git_writer: Arc<tokio::sync::Mutex<()>>,
     event_writers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live_spaces: Arc<Mutex<HashMap<String, LiveSpace>>>,
     git_readers: Arc<Mutex<HashMap<TeamId, Arc<tokio::sync::Mutex<()>>>>>,
@@ -518,6 +524,9 @@ impl ClientEngine {
             ui_browser_last_launch: Arc::new(Mutex::new(None)),
             live_spaces: Default::default(),
             git_readers: Default::default(),
+            outbox_attention: Default::default(),
+            dm_writer: Default::default(),
+            git_writer: Default::default(),
             event_writers: Arc::new(Mutex::new(HashMap::new())),
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
             last_sync_ms: Arc::new(Mutex::new(HashMap::new())),
@@ -605,7 +614,7 @@ impl ClientEngine {
             false
         };
 
-        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed" | "doc_presence") {
+        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_sent" | "direct_resync" | "contacts_changed" | "doc_presence") {
             // Invalidation hints must never launch the browser or evict queued alerts.
             let _ = self.ui_tx.send(event);
             return;
@@ -806,7 +815,7 @@ impl ClientEngine {
         let last = self
             .db
             .get_author_seq(&space_id, &self.device_id().encode())?;
-        Ok(last + 1)
+        Ok(last.max(self.queued_counter(space_id)?) + 1)
     }
 
     // ========================================================================
@@ -1533,6 +1542,7 @@ impl ClientEngine {
         let active: HashSet<TeamId> = teams.iter().map(|m| m.team_id).collect();
         let previous = self.cached_my_teams()?;
         self.db.replace_team_memberships(&rows)?;
+        self.team_cache.write().unwrap().retain(|id,_| active.contains(id));
         let cache = Arc::clone(&self.file_chunk_cache);
         let _ = tokio::task::spawn_blocking(move || {
             let mut cache = cache.lock().unwrap();
@@ -1771,6 +1781,9 @@ impl ClientEngine {
         let my_uid = self.user_id();
         let my_puks = self.ks.read().unwrap().puks.clone();
         let ring = verified.recover_ptk_ring(&my_uid, &my_puks)?;
+        if self.current_team_link_seq(SpaceId::Team(*team_id)) != verified.head_seq {
+            self.remember_keys(*team_id, &verified, &ring)?;
+        }
         self.team_cache
             .write()
             .unwrap()
@@ -2004,7 +2017,12 @@ impl ClientEngine {
             }
             SpaceId::Team(tid) => {
                 if !self.team_cache.read().unwrap().contains_key(&tid) {
-                    self.refresh_team(&tid).await?;
+                    if let Err(e) = self.refresh_team(&tid).await {
+                        if !unavailable(&e) { return Err(e); }
+                        let keys = self.offline_keys(tid)?;
+                        anyhow::ensure!(keys.ring.contains_key(&keys.epoch), "missing current team key");
+                        return Ok((keys.epoch, SymKey(keys.ring[&keys.epoch])));
+                    }
                 }
                 let guard = self.team_cache.read().unwrap();
                 let (st, ring) = guard
@@ -2037,7 +2055,12 @@ impl ClientEngine {
             }
             SpaceId::Team(tid) => {
                 if !self.team_cache.read().unwrap().contains_key(&tid) {
-                    self.refresh_team(&tid).await?;
+                    if let Err(e) = self.refresh_team(&tid).await {
+                        if !unavailable(&e) { return Err(e); }
+                        let keys = self.offline_keys(tid)?;
+                        anyhow::ensure!(keys.ring.contains_key(&keys.epoch), "missing current team key");
+                        return keys.ring.get(&epoch).copied().map(SymKey).ok_or_else(|| anyhow::anyhow!("missing offline key"));
+                    }
                 }
                 let guard = self.team_cache.read().unwrap();
                 let (_, ring) = guard
@@ -2082,14 +2105,41 @@ impl ClientEngine {
         Ok(())
     }
 
-    async fn publish_locked(&self, space_id: SpaceId, payload: EventPayload) -> anyhow::Result<u64> {
-        if let SpaceId::Team(tid) = space_id {
-            // The server checks both the signed link sequence and epoch at commit.
-            if !self.is_live(space_id) { self.refresh_team(&tid).await?; }
+    async fn publish_locked(
+        &self,
+        space_id: SpaceId,
+        payload: EventPayload,
+    ) -> anyhow::Result<u64> {
+        let mut queue = self.queued_counter(space_id)? > 0;
+        if let EventPayload::FileUpsert { version_id, .. } = &payload {
+            queue |= self.has_chunks(version_id)?;
         }
-        let (epoch, key) = self.get_space_current_key(space_id).await?;
+        if let SpaceId::Team(tid) = space_id {
+            if !queue && !self.is_live(space_id) {
+                if let Err(e) = self.refresh_team(&tid).await {
+                    if !unavailable(&e) {
+                        return Err(e);
+                    }
+                    queue = true;
+                }
+            }
+        }
+        let (epoch, key, team_link_seq) = match space_id {
+            SpaceId::Team(id) if queue => {
+                let keys = self.offline_keys(id)?;
+                anyhow::ensure!(keys.writable, "no team write permission");
+                let key = keys
+                    .ring
+                    .get(&keys.epoch)
+                    .ok_or_else(|| anyhow::anyhow!("missing offline key"))?;
+                (keys.epoch, SymKey(*key), keys.seq)
+            }
+            _ => {
+                let (epoch, key) = self.get_space_current_key(space_id).await?;
+                (epoch, key, self.current_team_link_seq(space_id))
+            }
+        };
         let hlc = self.next_hlc();
-        let team_link_seq = self.current_team_link_seq(space_id);
         let author_seq = self.next_author_seq(space_id)?;
         let ev = SignedEncryptedEvent::create_signed(
             space_id,
@@ -2103,33 +2153,63 @@ impl ClientEngine {
             author_seq,
             &payload,
         )?;
-        self.db.mark_append_pending(&space_id)?;
-        let resp: AppendEventsResponse = self
-            .transport
-            .post_cbor(
-                "/v1/sync/append",
-                &AppendEventsRequest {
-                    space_id,
-                    events: vec![ev.clone()],
-                },
-            )
-            .await?;
-        let [seq] = resp.assigned_seqs.as_slice() else {
-            anyhow::bail!("expected one assigned event sequence");
+        let response = if queue {
+            None
+        } else {
+            self.db.mark_append_pending(&space_id)?;
+            match self
+                .transport
+                .post_cbor::<_, AppendEventsResponse>(
+                    "/v1/sync/append",
+                    &AppendEventsRequest {
+                        space_id,
+                        events: vec![ev.clone()],
+                    },
+                )
+                .await
+                .map_err(anyhow::Error::from)
+            {
+                Ok(resp) => Some(resp),
+                Err(e) if unavailable(&e) => None,
+                Err(e) => return Err(e),
+            }
         };
-        let seq = *seq;
-        anyhow::ensure!(seq > 0, "invalid assigned event sequence");
-        // The ACK can beat the stream. Recover missed peers before applying
-        // our own write and require the same predecessor on either path.
-        let cursor = self.db.get_sync_cursor(&space_id)?;
-        if seq > cursor.saturating_add(1) {
-            let (count, _) = self.replay_locked(space_id, cursor, Some(seq - 1)).await?;
-            if count > 0 { self.notify_ui("event", &space_id.as_str_id()); }
-        }
-        anyhow::ensure!(self.predecessor_matches(space_id, seq - 1, &resp.predecessor)?,
-            "append predecessor mismatch");
-        anyhow::ensure!(seq == self.db.get_sync_cursor(&space_id)?.saturating_add(1)
-            && seq <= resp.head_seq, "invalid append position");
+        let seq = if let Some(resp) = &response {
+            let [seq] = resp.assigned_seqs.as_slice() else {
+                anyhow::bail!("expected one assigned event sequence");
+            };
+            let seq = *seq;
+            anyhow::ensure!(seq > 0, "invalid assigned event sequence");
+            // The ACK can beat the stream. Recover missed peers before applying
+            // our own write and require the same predecessor on either path.
+            let cursor = self.db.get_sync_cursor(&space_id)?;
+            if seq > cursor.saturating_add(1) {
+                let (count, _) = self.replay_locked(space_id, cursor, Some(seq - 1)).await?;
+                if count > 0 {
+                    self.notify_ui("event", &space_id.as_str_id());
+                }
+            }
+            anyhow::ensure!(
+                self.predecessor_matches(space_id, seq - 1, &resp.predecessor)?,
+                "append predecessor mismatch"
+            );
+            anyhow::ensure!(
+                seq == self.db.get_sync_cursor(&space_id)?.saturating_add(1)
+                    && seq <= resp.head_seq,
+                "invalid append position"
+            );
+            seq
+        } else {
+            0
+        }; // Local only. Server sequences start at one.
+        let queued = if seq == 0 {
+            if let SpaceId::Team(id) = space_id {
+                anyhow::ensure!(self.offline_keys(id)?.writable, "no team write permission");
+            }
+            Some(to_cbor(&ev)?)
+        } else {
+            None
+        };
         self.db.apply_event(
             &space_id,
             seq,
@@ -2141,11 +2221,21 @@ impl ClientEngine {
             &self.device_id().encode(),
             author_seq,
             true,
-            true,
+            seq != 0,
+            queued.as_deref(),
         )?;
-        if EDITOR_SAVE.try_with(|save| {
-            self.push_projection_with_origin(space_id, &payload, self.user_id(), hlc.wall_ms, Some(save));
-        }).is_err() {
+        if EDITOR_SAVE
+            .try_with(|save| {
+                self.push_projection_with_origin(
+                    space_id,
+                    &payload,
+                    self.user_id(),
+                    hlc.wall_ms,
+                    Some(save),
+                );
+            })
+            .is_err()
+        {
             self.push_projection(space_id, &payload, self.user_id(), hlc.wall_ms);
         }
         Ok(seq)
@@ -2156,6 +2246,8 @@ impl ClientEngine {
     pub async fn create_and_upload_snapshot(&self, space_id: SpaceId) -> anyhow::Result<u64> {
         // Ensure our local cursor is caught up before exporting
         let _ = self.sync_space(space_id).await?;
+        let _writer = self.event_writer(space_id).await;
+        anyhow::ensure!(self.queued_counter(space_id)? == 0, "cannot snapshot pending changes");
         let (up_to_seq, cbor_pt) = self.db.export_space_snapshot_cbor(&space_id)?;
         if let SpaceId::Team(tid) = space_id {
             self.refresh_team(&tid).await?;
@@ -2291,7 +2383,9 @@ impl ClientEngine {
 
         let cursor = self.db.get_sync_cursor(&space_id)?;
         // Snapshots do not advance the verified cursor. Replay only missing events.
-        self.replay_locked(space_id, cursor, None).await
+        let result = self.replay_locked(space_id, cursor, None).await?;
+        if result.1 == 0 { self.drain_locked(space_id).await?; }
+        Ok(result)
     }
 
     // HTTP recovery is serialized with live commits and local appends.
@@ -2329,7 +2423,7 @@ impl ClientEngine {
                     Ok((false, _)) => {}
                     // Storage failures are retryable. Never skip an event whose
                     // local transaction rolled back, or label it an invalid signature.
-                    Err(e) if e.is::<rusqlite::Error>() => return Err(e),
+                    Err(e) if e.is::<rusqlite::Error>() || e.is::<crate::transport::TransportError>() => return Err(e),
                     Err(e) => {
                         rejected += 1;
                         self.db.record_security_alert(
@@ -2618,6 +2712,7 @@ impl ClientEngine {
             ev.header.author_seq,
             false,
             live,
+            None,
         )?;
         if applied && !live && matches!(&payload, EventPayload::ChannelNotifications { .. }) {
             self.push_projection(space_id, &payload, author_uid, ev.header.hlc.wall_ms);
@@ -3068,17 +3163,22 @@ impl ClientEngine {
     ) -> anyhow::Result<(String, String)> {
         let (prefix, issue_num) = match space {
             SpaceId::Team(team_id) => {
-                let seq_resp: AllocateIssueSeqResponse = self
+                let seq_resp = self
                     .transport
-                    .post_cbor("/v1/sync/issue_seq", &AllocateIssueSeqRequest { team_id })
-                    .await?;
+                    .post_cbor::<_,AllocateIssueSeqResponse>("/v1/sync/issue_seq", &AllocateIssueSeqRequest { team_id })
+                    .await.map_err(anyhow::Error::from);
                 let pfx = self
                     .db
                     .get_workspace(&space)?
                     .map(|w| w.issue_prefix)
                     .filter(|p| !p.is_empty())
                     .unwrap_or_else(|| "TASK".into());
-                (pfx, seq_resp.issue_number)
+                (pfx, match seq_resp {
+                    Ok(resp) => resp.issue_number,
+                    // Keep a stable numeric key for offline cross-references.
+                    Err(e) if unavailable(&e) => (1u64 << 52) | (OsRng.next_u64() >> 12),
+                    Err(e) => return Err(e),
+                })
             }
             SpaceId::Personal(_) => {
                 let next = (self.db.list_issues(&space)?.len() as u64) + 1;
@@ -3483,11 +3583,26 @@ impl ClientEngine {
     {
         let engine = self.clone();
         tokio::spawn(async move {
+            let mut retry: Option<tokio::task::JoinHandle<()>> = None;
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tick.tick().await;
                 if !still_active() {
+                    if let Some(task) = retry { task.abort(); }
                     break;
+                }
+                if retry.as_ref().is_none_or(|task| task.is_finished()) {
+                    let client = engine.clone();
+                    retry = Some(tokio::spawn(async move {
+                        match client.retry_outbox().await {
+                            Ok(()) => client.outbox_attention.store(false, Ordering::Relaxed),
+                            Err(e) if unavailable(&e) => tracing::debug!("outbox pending: {e}"),
+                            Err(e) => {
+                                client.outbox_attention.store(true, Ordering::Relaxed);
+                                tracing::warn!("outbox needs attention: {e}");
+                            }
+                        }
+                    }));
                 }
                 let now = chrono::Utc::now().timestamp_millis();
                 match engine.db.claim_due_issues(&engine.user_id().encode(), now) {
@@ -3610,12 +3725,20 @@ impl ClientEngine {
         let ct = bytes::Bytes::from(env.ciphertext);
         let blob_hash = Hash32(*blake3::hash(&ct).as_bytes());
         let generation = self.file_cache_generation().await;
-        self.transport
-            .put_bytes(
-                &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()),
-                ct.clone(),
-            )
-            .await?;
+        let mut stage = self.has_chunks(version_id)? || self.queued_counter(space_id)? > 0;
+        if !stage {
+            if let Err(err) = self.transport.put_bytes(
+                &format!("/v1/blob/{}/{}", space_id.as_str_id(), blob_hash.to_hex()), ct.clone()
+            ).await {
+                let e = anyhow::Error::from(err);
+                if !unavailable(&e) { return Err(e); }
+                stage = true;
+            }
+        }
+        if stage {
+            self.db.conn.lock().unwrap().execute("INSERT INTO outbox_chunks VALUES(?,?,?)",
+                rusqlite::params![blob_hash.to_hex(),version_id,ct.as_ref()])?;
+        }
         let ciphertext_len = ct.len() as u64;
         self.cache_file_chunk(generation, (space_id, blob_hash), ct)
             .await;
@@ -3710,6 +3833,7 @@ impl ClientEngine {
         is_live_doc: bool,
     ) -> anyhow::Result<String> {
         let (fek, version_id, wrapped_fek) = self.begin_file_upload(space_id, virtual_path).await?;
+        let _staging = outbox::Staging(self.db.clone(), version_id.clone());
 
         let chunks = if bytes.is_empty() {
             vec![
@@ -3762,6 +3886,7 @@ impl ClientEngine {
         E: std::fmt::Display,
     {
         let (fek, version_id, wrapped_fek) = self.begin_file_upload(space_id, virtual_path).await?;
+        let _staging = outbox::Staging(self.db.clone(), version_id.clone());
         // Assemble chunks lazily and poll the upload futures concurrently with the
         // incoming stream. Buffered preserves chunk indices while bounding memory.
         let input = stream::try_unfold(
@@ -3853,6 +3978,12 @@ impl ClientEngine {
 
     /// Drop previously cached ciphertext when the realtime server reports lost access.
     pub(crate) async fn invalidate_file_cache(&self, space_id: SpaceId) {
+        if let SpaceId::Team(id) = space_id {
+            self.team_cache.write().unwrap().remove(&id);
+            if let Err(e) = self.db.conn.lock().unwrap().execute("DELETE FROM offline_keys WHERE team=?", [id.encode()]) {
+                tracing::error!("failed to clear revoked team keys: {e}");
+            }
+        }
         let cache = Arc::clone(&self.file_chunk_cache);
         let _ = tokio::task::spawn_blocking(move || {
             cache.lock().unwrap().invalidate_space(space_id);
@@ -3942,7 +4073,10 @@ impl ClientEngine {
                 async move {
                     let cache_key = (space_id, ch.blob_hash);
                     // The disk cache verifies the ciphertext hash before returning a hit.
-                    let cached = engine.cached_file_chunk(cache_key).await;
+                    let cached = match engine.cached_file_chunk(cache_key).await {
+                        Some(bytes) => Some(bytes),
+                        None => engine.staged_chunk(ch.blob_hash)?,
+                    };
                     let (ct, cache_miss) = match cached {
                         Some(ct) => (ct, false),
                         None => {
@@ -4792,39 +4926,17 @@ impl ClientEngine {
             anyhow::ensure!(!emoji.is_empty() && emoji.len() <= 128, "invalid reaction");
         }
         anyhow::ensure!(action.is_none() || !profile, "invalid profile action");
-        let me = self.user_id();
-        let device = self.device_id();
         let key = file.as_ref().map(|_| SymKey::random());
-        let mut attachment = match (key.as_ref(), file) {
+        let attachment = match (key.as_ref(), file) {
             (Some(k), Some(data)) => Some(aead_encrypt(k, DIRECT_DOMAIN.as_bytes(), &data)?),
             _ => None,
         };
         let body = DirectBody { text, name, action, timestamp: Utc::now().timestamp_millis(), key: key.map(|k| *k.as_bytes()) };
-        let aad = to_cbor(&(DIRECT_DOMAIN, me, device, peer, profile))?;
-        let signature = self.device.sign.sign(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?)?;
-        let raw = to_cbor(&(&body, signature))?;
-        for retry in [false, true] {
-            let mine = self.direct_user(me, None, retry).await?;
-            let other = if peer == me { mine.clone() } else { self.direct_user(peer, None, retry).await? };
-            let record = encollab_proto::DirectRecord {
-                sender: me, device, recipient: peer, profile,
-                outgoing: seal_box(mine.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing sender key"))?, &aad, &raw)?,
-                incoming: seal_box(other.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing recipient key"))?, &aad, &raw)?,
-            };
-            let req = encollab_proto::DirectSend {
-                record, attachment: attachment.take(),
-                sender_head: mine.head_hash, recipient_head: other.head_hash,
-            };
-            match self.transport.post_cbor("/v1/direct/send", &req).await {
-                Ok(receipt) => return Ok((receipt, body)),
-                Err(crate::transport::TransportError::ServerStatus(409, _)) if !retry => {
-                    attachment = req.attachment;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
+        if !profile {
+            return self.submit_dm(peer, body, attachment).await;
         }
-        unreachable!()
+        let receipt = self.deliver_dm(peer, true, &body, None, None).await?;
+        Ok((receipt, body))
     }
 
     // Both live and historical records must authenticate exactly the same fields.
@@ -4846,7 +4958,12 @@ impl ClientEngine {
         anyhow::ensure!(d.recipient == me || (!d.profile && d.sender == me), "wrong direct participants");
         anyhow::ensure!(d.receipt.id > d.receipt.previous, "invalid direct cursor");
         let author = self.direct_user(d.sender, Some(d.sender_head), false).await?;
-        self.open_direct(&author, d.device, d.recipient, d.profile, &d.sealed)
+        let body = self.open_direct(&author, d.device, d.recipient, d.profile, &d.sealed)?;
+        if !d.profile {
+            let peer = if d.sender == me { d.recipient } else { d.sender };
+            self.cache_dm(peer,d.receipt.id,d.sender,&body)?;
+        }
+        Ok(body)
     }
 
     pub(crate) async fn read_profiles(&self, peers: Vec<UserId>) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -4867,6 +4984,18 @@ impl ClientEngine {
     }
 
     pub async fn read_direct(&self, q: encollab_proto::DirectQuery)
+        -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
+        if let Some(id) = q.attachment.filter(|id| !q.profile && *id >= direct::LOCAL) {
+            return self.local_attachment(q.peer,id);
+        }
+        match self.read_direct_online(&q).await {
+            Err(e) if !q.profile && q.attachment.is_none() && unavailable(&e) =>
+                Ok(self.local_direct(q.peer)?.into_iter().filter(|row| row.0 > q.after).take(32).collect()),
+            result => result,
+        }
+    }
+
+    pub(crate) async fn read_direct_online(&self, q: &encollab_proto::DirectQuery)
         -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
         type Page = Vec<(u64, encollab_proto::DirectHistoryRecord, Option<EncryptedEnvelope>)>;
         let me = self.user_id();
@@ -4910,6 +5039,7 @@ impl ClientEngine {
                 (Some(key), Some(data)) => Some(aead_decrypt(&SymKey::from_bytes(key), DIRECT_DOMAIN.as_bytes(), &data)?),
                 _ => None,
             };
+            if !q.profile { self.cache_dm(q.peer,id,m.sender,&body)?; }
             messages.push((id, m.sender, body, bytes));
         }
         if let Some(raw) = fill {
@@ -4923,6 +5053,6 @@ impl ClientEngine {
 impl DirectBody {
     pub(crate) fn ui_row(&self, id: u64, sender: UserId) -> serde_json::Value {
         serde_json::json!({"id":id,"sender":sender.encode(),"text":self.text,"name":self.name,
-            "timestamp":self.timestamp,"action":self.action})
+            "timestamp":self.timestamp,"action":self.action,"pending":id >= direct::LOCAL})
     }
 }

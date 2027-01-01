@@ -90,9 +90,22 @@ async fn ensure_bare_repo(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+mod pending;
+use pending::{baseline, store_base, Baseline};
+pub(crate) use pending::retry_git;
+
 /// Hydrate the local bare git cache for `(team_id, repo_name)` by verifying & decrypting
 /// all signed remote refs and encrypted packfile blobs from the server.
 pub async fn hydrate_local_git_cache(
+    engine: &ClientEngine,
+    team_id: TeamId,
+    repo_name: &str,
+) -> anyhow::Result<(PathBuf, u64)> {
+    let _guard = engine.git_writer.lock().await;
+    hydrate_locked(engine, team_id, repo_name).await
+}
+
+async fn hydrate_locked(
     engine: &ClientEngine,
     team_id: TeamId,
     repo_name: &str,
@@ -101,18 +114,54 @@ pub async fn hydrate_local_git_cache(
     let repo_dir = bare_repo_path(engine, &team_id, clean);
     ensure_bare_repo(&repo_dir).await?;
 
-    let refs = engine.fetch_decrypted_git_refs(team_id).await?;
+    let (base, dirty) = baseline(engine, team_id, clean)?;
+    let cached_version = base
+        .values()
+        .map(|(version, _)| *version)
+        .max()
+        .unwrap_or(0);
+    // The bare repository owns pending objects and refs. Never reset them
+    // to server tips until all local changes have been acknowledged.
+    if dirty {
+        return Ok((repo_dir, cached_version));
+    }
+    let refs = match engine.fetch_decrypted_git_refs(team_id).await {
+        Ok(rows) => rows,
+        Err(e) if crate::engine::outbox::unavailable(&e) => {
+            anyhow::ensure!(
+                engine
+                    .db
+                    .list_git_repos(&SpaceId::Team(team_id))?
+                    .iter()
+                    .any(|r| r.repo_name == clean),
+                "unknown offline repository"
+            );
+            store_base(engine, team_id, clean, &base, false)?;
+            return Ok((repo_dir, cached_version));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut verified = Baseline::new();
     let mut max_version = 0u64;
 
-    let listing = Command::new("git").arg("--git-dir").arg(&repo_dir)
-        .args(["for-each-ref", "--format=%(refname) %(objectname)"]).output().await?;
+    let listing = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo_dir)
+        .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+        .output()
+        .await?;
     anyhow::ensure!(listing.status.success(), "cannot list cached refs");
     let text = String::from_utf8_lossy(&listing.stdout);
-    let local: std::collections::HashMap<_,_> = text.lines().filter_map(|l| l.split_once(' ')).collect();
+    let local: std::collections::HashMap<_, _> =
+        text.lines().filter_map(|l| l.split_once(' ')).collect();
     for (head, state) in refs {
         if state.repo_name != clean {
             continue;
         }
+        verified.insert(
+            state.ref_name.clone(),
+            (head.version, state.target_oid.clone()),
+        );
         max_version = max_version.max(head.version);
         for pack_ref in &state.pack_blobs {
             let marker = repo_dir
@@ -163,12 +212,13 @@ pub async fn hydrate_local_git_cache(
             continue;
         }
         // Update ref pointer in bare cache
-        let _ = Command::new("git")
+        let update = Command::new("git")
             .arg("--git-dir")
             .arg(&repo_dir)
             .args(["update-ref", &state.ref_name, &state.target_oid])
             .output()
-            .await;
+            .await?;
+        anyhow::ensure!(update.status.success(), "cannot hydrate cached ref");
     }
 
     // If HEAD points to an unborn branch (e.g. user pushed `master` instead of `main`),
@@ -203,7 +253,16 @@ pub async fn hydrate_local_git_cache(
         }
     }
 
+    store_base(engine, team_id, clean, &verified, false)?;
     Ok((repo_dir, max_version))
+}
+
+// Set the durable marker before Git changes the bare repository. A crash
+// before the ref update just leaves a no-op for the next retry.
+fn begin_git_write(engine: &ClientEngine, team: TeamId, repo: &str) -> anyhow::Result<()> {
+    let clean = repo.trim_end_matches(".git");
+    let (base, _) = baseline(engine, team, clean)?;
+    store_base(engine, team, clean, &base, true)
 }
 
 /// Push all local refs of `repo_dir` to the E2EE server using encrypted packfiles + signed CAS refs.
@@ -214,27 +273,52 @@ async fn sync_local_git_cache_to_server(
     repo_dir: &Path,
 ) -> anyhow::Result<()> {
     let clean = repo_name.trim_end_matches(".git");
+    let (base, _) = baseline(engine, team_id, clean)?;
+    match flush_git(engine, team_id, clean, repo_dir, base).await {
+        Err(e) if crate::engine::outbox::unavailable(&e) => Ok(()),
+        result => result,
+    }
+}
+
+async fn flush_git(
+    engine: &ClientEngine,
+    team_id: TeamId,
+    clean: &str,
+    repo_dir: &Path,
+    mut base: Baseline,
+) -> anyhow::Result<()> {
     let refs_out = Command::new("git")
         .arg("--git-dir")
         .arg(repo_dir)
         .args(["for-each-ref", "--format=%(refname) %(objectname)"])
         .output()
         .await?;
+    anyhow::ensure!(refs_out.status.success(), "cannot list pending refs");
     let remote_refs = engine.fetch_decrypted_git_refs(team_id).await?;
 
     for line in String::from_utf8_lossy(&refs_out.stdout).lines() {
         let Some((ref_name, oid)) = line.split_once(' ') else {
             continue;
         };
-        let existing = remote_refs
-            .iter()
-            .find(|(_, st)| st.repo_name == clean && st.ref_name == ref_name);
-        if let Some((_, st)) = existing {
-            if st.target_oid == oid {
-                continue; // Unchanged
-            }
+        let existing = base.get(ref_name);
+        if existing.is_some_and(|(_, target)| target == oid) {
+            continue;
         }
-        let expected_ver = existing.map(|(h, _)| h.version).unwrap_or(0);
+        let expected_ver = existing.map(|(v, _)| *v).unwrap_or(0);
+        if let Some((head, state)) = remote_refs
+            .iter()
+            .find(|(_, s)| s.repo_name == clean && s.ref_name == ref_name)
+        {
+            if state.target_oid == oid {
+                base.insert(ref_name.into(), (head.version, oid.into()));
+                store_base(engine, team_id, clean, &base, true)?;
+                continue;
+            }
+            anyhow::ensure!(
+                head.version == expected_ver,
+                "CAS conflict pushing {ref_name}: remote advanced, local tip retained"
+            );
+        }
 
         // Generate a self-contained packfile for this ref
         let rev_list = Command::new("git")
@@ -265,7 +349,7 @@ async fn sync_local_git_cache_to_server(
 
         // Extract (commit_oid, commit_message) for automatic encrypted issue linking & auto-close
         let range_arg = existing
-            .map(|(_, st)| format!("{}..{}", st.target_oid, oid))
+            .map(|(_, target)| format!("{target}..{oid}"))
             .unwrap_or_else(|| oid.to_string());
         let log_out = Command::new("git")
             .arg("--git-dir")
@@ -305,8 +389,10 @@ async fn sync_local_git_cache_to_server(
                 cas.current_version
             );
         }
+        base.insert(ref_name.into(), (expected_ver + 1, oid.into()));
+        store_base(engine, team_id, clean, &base, true)?;
     }
-    Ok(())
+    store_base(engine, team_id, clean, &base, false)
 }
 
 // ============================================================================
@@ -403,9 +489,13 @@ pub async fn git_receive_pack(
     let Ok(team_id) = TeamId::decode(&team_str) else {
         return (StatusCode::BAD_REQUEST, "invalid team_id").into_response();
     };
-    let Ok((repo_dir, _)) = hydrate_local_git_cache(&engine, team_id, &repo_raw).await else {
+    let _guard = engine.git_writer.lock().await;
+    let Ok((repo_dir, _)) = hydrate_locked(&engine, team_id, &repo_raw).await else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "hydrate failed").into_response();
     };
+    if let Err(e) = begin_git_write(&engine,team_id,&repo_raw) {
+        return (StatusCode::INTERNAL_SERVER_ERROR,e.to_string()).into_response();
+    }
     let Ok(mut child) = Command::new("git")
         .args(["receive-pack", "--stateless-rpc"])
         .arg(&repo_dir)
@@ -579,7 +669,8 @@ pub async fn create_git_branch(
     if clean_branch.is_empty() || clean_branch.contains("..") || clean_branch.contains(' ') {
         anyhow::bail!("invalid branch name: {new_branch}");
     }
-    let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
+    let _guard = engine.git_writer.lock().await;
+    let (repo_dir, _) = hydrate_locked(engine, team_id, repo_name).await?;
     let base_resolved = resolve_git_ref(&repo_dir, from_ref).await;
     let oid_out = Command::new("git")
         .arg("--git-dir")
@@ -592,6 +683,7 @@ pub async fn create_git_branch(
     }
     let oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
     let full_ref = format!("refs/heads/{clean_branch}");
+    begin_git_write(engine,team_id,repo_name)?;
     let upd = Command::new("git")
         .arg("--git-dir")
         .arg(&repo_dir)
@@ -681,7 +773,8 @@ pub async fn merge_git_branches(
     pr_key: &str,
     pr_title: &str,
 ) -> anyhow::Result<String> {
-    let (repo_dir, _) = hydrate_local_git_cache(engine, team_id, repo_name).await?;
+    let _guard = engine.git_writer.lock().await;
+    let (repo_dir, _) = hydrate_locked(engine, team_id, repo_name).await?;
     let src_ref = format!(
         "refs/heads/{}",
         source_branch.trim_start_matches("refs/heads/")
@@ -768,6 +861,7 @@ pub async fn merge_git_branches(
     }
     let merge_oid = String::from_utf8_lossy(&ct.stdout).trim().to_string();
 
+    begin_git_write(engine,team_id,repo_name)?;
     let upd = Command::new("git")
         .arg("--git-dir")
         .arg(&repo_dir)
