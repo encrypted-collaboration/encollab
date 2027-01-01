@@ -10,6 +10,7 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
 
 mod projection;
+mod direct;
 pub(crate) mod outbox;
 use outbox::unavailable;
 
@@ -156,6 +157,7 @@ pub struct ClientEngine {
     // All engine clones share one writer per space. The UI's sync_inflight
     // debounce alone cannot coordinate startup, realtime and local sends.
     pub(crate) outbox_attention: Arc<AtomicBool>,
+    dm_writer: Arc<tokio::sync::Mutex<()>>,
     pub(crate) git_writer: Arc<tokio::sync::Mutex<()>>,
     event_writers: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     live_spaces: Arc<Mutex<HashMap<String, LiveSpace>>>,
@@ -523,6 +525,7 @@ impl ClientEngine {
             live_spaces: Default::default(),
             git_readers: Default::default(),
             outbox_attention: Default::default(),
+            dm_writer: Default::default(),
             git_writer: Default::default(),
             event_writers: Arc::new(Mutex::new(HashMap::new())),
             sync_inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -611,7 +614,7 @@ impl ClientEngine {
             false
         };
 
-        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_resync" | "contacts_changed" | "doc_presence") {
+        if matches!(kind, "space_change" | "profile_changed" | "direct_changed" | "direct_sent" | "direct_resync" | "contacts_changed" | "doc_presence") {
             // Invalidation hints must never launch the browser or evict queued alerts.
             let _ = self.ui_tx.send(event);
             return;
@@ -4923,39 +4926,17 @@ impl ClientEngine {
             anyhow::ensure!(!emoji.is_empty() && emoji.len() <= 128, "invalid reaction");
         }
         anyhow::ensure!(action.is_none() || !profile, "invalid profile action");
-        let me = self.user_id();
-        let device = self.device_id();
         let key = file.as_ref().map(|_| SymKey::random());
-        let mut attachment = match (key.as_ref(), file) {
+        let attachment = match (key.as_ref(), file) {
             (Some(k), Some(data)) => Some(aead_encrypt(k, DIRECT_DOMAIN.as_bytes(), &data)?),
             _ => None,
         };
         let body = DirectBody { text, name, action, timestamp: Utc::now().timestamp_millis(), key: key.map(|k| *k.as_bytes()) };
-        let aad = to_cbor(&(DIRECT_DOMAIN, me, device, peer, profile))?;
-        let signature = self.device.sign.sign(DIRECT_DOMAIN, &to_cbor(&(&aad, &body))?)?;
-        let raw = to_cbor(&(&body, signature))?;
-        for retry in [false, true] {
-            let mine = self.direct_user(me, None, retry).await?;
-            let other = if peer == me { mine.clone() } else { self.direct_user(peer, None, retry).await? };
-            let record = encollab_proto::DirectRecord {
-                sender: me, device, recipient: peer, profile,
-                outgoing: seal_box(mine.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing sender key"))?, &aad, &raw)?,
-                incoming: seal_box(other.current_puk_kem_pub().ok_or_else(|| anyhow::anyhow!("missing recipient key"))?, &aad, &raw)?,
-            };
-            let req = encollab_proto::DirectSend {
-                record, attachment: attachment.take(),
-                sender_head: mine.head_hash, recipient_head: other.head_hash,
-            };
-            match self.transport.post_cbor("/v1/direct/send", &req).await {
-                Ok(receipt) => return Ok((receipt, body)),
-                Err(crate::transport::TransportError::ServerStatus(409, _)) if !retry => {
-                    attachment = req.attachment;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
+        if !profile {
+            return self.submit_dm(peer, body, attachment).await;
         }
-        unreachable!()
+        let receipt = self.deliver_dm(peer, true, &body, None, None).await?;
+        Ok((receipt, body))
     }
 
     // Both live and historical records must authenticate exactly the same fields.
@@ -4977,7 +4958,12 @@ impl ClientEngine {
         anyhow::ensure!(d.recipient == me || (!d.profile && d.sender == me), "wrong direct participants");
         anyhow::ensure!(d.receipt.id > d.receipt.previous, "invalid direct cursor");
         let author = self.direct_user(d.sender, Some(d.sender_head), false).await?;
-        self.open_direct(&author, d.device, d.recipient, d.profile, &d.sealed)
+        let body = self.open_direct(&author, d.device, d.recipient, d.profile, &d.sealed)?;
+        if !d.profile {
+            let peer = if d.sender == me { d.recipient } else { d.sender };
+            self.cache_dm(peer,d.receipt.id,d.sender,&body)?;
+        }
+        Ok(body)
     }
 
     pub(crate) async fn read_profiles(&self, peers: Vec<UserId>) -> anyhow::Result<Vec<serde_json::Value>> {
@@ -4998,6 +4984,18 @@ impl ClientEngine {
     }
 
     pub async fn read_direct(&self, q: encollab_proto::DirectQuery)
+        -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
+        if let Some(id) = q.attachment.filter(|id| !q.profile && *id >= direct::LOCAL) {
+            return self.local_attachment(q.peer,id);
+        }
+        match self.read_direct_online(&q).await {
+            Err(e) if !q.profile && q.attachment.is_none() && unavailable(&e) =>
+                Ok(self.local_direct(q.peer)?.into_iter().filter(|row| row.0 > q.after).take(32).collect()),
+            result => result,
+        }
+    }
+
+    pub(crate) async fn read_direct_online(&self, q: &encollab_proto::DirectQuery)
         -> anyhow::Result<Vec<(u64, UserId, DirectBody, Option<Vec<u8>>)>> {
         type Page = Vec<(u64, encollab_proto::DirectHistoryRecord, Option<EncryptedEnvelope>)>;
         let me = self.user_id();
@@ -5041,6 +5039,7 @@ impl ClientEngine {
                 (Some(key), Some(data)) => Some(aead_decrypt(&SymKey::from_bytes(key), DIRECT_DOMAIN.as_bytes(), &data)?),
                 _ => None,
             };
+            if !q.profile { self.cache_dm(q.peer,id,m.sender,&body)?; }
             messages.push((id, m.sender, body, bytes));
         }
         if let Some(raw) = fill {
@@ -5054,6 +5053,6 @@ impl ClientEngine {
 impl DirectBody {
     pub(crate) fn ui_row(&self, id: u64, sender: UserId) -> serde_json::Value {
         serde_json::json!({"id":id,"sender":sender.encode(),"text":self.text,"name":self.name,
-            "timestamp":self.timestamp,"action":self.action})
+            "timestamp":self.timestamp,"action":self.action,"pending":id >= direct::LOCAL})
     }
 }

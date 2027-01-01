@@ -4649,3 +4649,134 @@ async fn offline_recovery() -> anyhow::Result<()> {
     assert_eq!(refs[0].1.ref_name, "refs/heads/main");
     Ok(())
 }
+
+#[tokio::test]
+async fn offline_direct_restart_and_lost_receipt() -> anyhow::Result<()> {
+    use encollab_client::{engine::DirectAction, MtlsClient};
+    use encollab_crypto::from_cbor;
+    use encollab_proto::{DirectQuery, DirectReceipt, DirectSend};
+    let tmp = TempDir::new()?;
+    let server_dir = tmp.path().join("server");
+    let store = ServerStore::open(&server_dir, &["localhost".into(), "127.0.0.1".into()])?;
+    let ca = store.ca_cert_pem().to_string();
+    let (_, invite) = store.admin_create_invite(ServerRole::Owner, 2, None)?;
+    let running = spawn_server("127.0.0.1:0".parse()?, store).await?;
+    let url = format!("https://localhost:{}", running.local_addr.port());
+    let dir = tmp.path().join("alice");
+    let (mut alice, _) =
+        ClientEngine::register_with_invite(&dir, &url, &ca, &invite, "Alice", "p", String::new())
+            .await?;
+    let (bob, _) = ClientEngine::register_with_invite(
+        &tmp.path().join("bob"),
+        &url,
+        &ca,
+        &invite,
+        "Bob",
+        "p",
+        String::new(),
+    )
+    .await?;
+    let a = alice.user_id();
+    let b = bob.user_id();
+    let history = |peer, attachment| DirectQuery {
+        peer,
+        attachment,
+        after: 0,
+        profile: false,
+    };
+    bob.send_direct(a, false, "short page".into(), String::new(), None)
+        .await?;
+    assert_eq!(alice.read_direct(history(b, None)).await?.len(), 1);
+    alice.fetch_and_verify_user(&a).await?;
+    let online = alice.transport.clone();
+    let offline =
+        std::sync::Arc::new(MtlsClient::new("https://127.0.0.1:0", &ca, None)?.with_tcp_only());
+    alice.transport = offline.clone();
+    let data = b"OfflineAttachmentSentinel".to_vec();
+    let local = alice
+        .send_direct(
+            b,
+            false,
+            "OfflineDirectSentinel".into(),
+            "file".into(),
+            Some(data.clone()),
+        )
+        .await?;
+    assert_eq!(alice.pending_count()?, 1);
+    assert!(local >= 1 << 52);
+    drop(alice);
+
+    let mut alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.transport = offline;
+    let rows = alice.read_direct(history(b, None)).await?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].2.text, "short page");
+    assert_eq!(rows[1].0, local);
+    assert_eq!(rows[1].2.text, "OfflineDirectSentinel");
+    assert_eq!(
+        alice.read_direct(history(b, Some(local))).await?[0]
+            .3
+            .as_ref(),
+        Some(&data)
+    );
+    alice
+        .send_direct_action(
+            b,
+            false,
+            "edit".into(),
+            String::new(),
+            None,
+            Some(DirectAction::Edit { target: local }),
+        )
+        .await?;
+    alice
+        .send_direct_action(
+            b,
+            false,
+            "reply".into(),
+            String::new(),
+            None,
+            Some(DirectAction::Reply {
+                target: local,
+                also: false,
+            }),
+        )
+        .await?;
+    assert_eq!(alice.pending_count()?, 3);
+    drop(alice);
+
+    // Deliver the saved request without recording its response on the sender.
+    let (req, file): (Vec<u8>, Vec<u8>) = rusqlite::Connection::open(dir.join("local.sqlite"))?
+        .query_row(
+            "SELECT request,file FROM dm_local WHERE server_id IS NULL ORDER BY local_id LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+    let mut req: DirectSend = from_cbor(&req)?;
+    req.attachment = Some(from_cbor(&file)?);
+    let receipt: DirectReceipt = online.post_cbor("/v1/direct/send", &req).await?;
+    let alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.retry_outbox().await?;
+    alice.retry_outbox().await?;
+    assert_eq!(alice.pending_count()?, 0);
+    let received = bob.read_direct(history(a, None)).await?;
+    assert_eq!(received.len(), 4);
+    assert_eq!(received[1].0, receipt.id);
+    assert_eq!(received[1].2.text, "OfflineDirectSentinel");
+    assert!(matches!(received[2].2.action,Some(DirectAction::Edit{target}) if target==receipt.id));
+    assert!(
+        matches!(received[3].2.action,Some(DirectAction::Reply{target,..}) if target==receipt.id)
+    );
+    assert_eq!(
+        bob.read_direct(history(a, Some(receipt.id))).await?[0]
+            .3
+            .as_ref(),
+        Some(&data)
+    );
+    assert_no_plaintext_on_server(
+        &server_dir,
+        &["OfflineDirectSentinel", "OfflineAttachmentSentinel"],
+    );
+    running.shutdown();
+    Ok(())
+}

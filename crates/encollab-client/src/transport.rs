@@ -622,7 +622,7 @@ impl MtlsClient {
         // Bound stale keep-alive requests after a network change. Large
         // transfers and long polls retain their original time budget.
         let request = self.send_raw_once(method.clone(),path,content_type,body.clone(),max_response_bytes);
-        let result = if path == "/v1/sync/append" || path.ends_with("/sigchain")
+        let result = if path.starts_with("/v1/direct/") || path == "/v1/sync/append" || path.ends_with("/sigchain")
             || path.ends_with("/refs") || path == "/v1/sync/issue_seq"
             || path == "/v1/sync/fetch" || (method == Method::PUT && body.len() <= 2 * 1024 * 1024) {
             tokio::time::timeout(Duration::from_secs(15), request).await.unwrap_or_else(|_| {

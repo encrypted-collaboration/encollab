@@ -177,7 +177,7 @@ impl ClientEngine {
             let rows = st.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
-        let mut failure = None;
+        let mut failure = self.retry_direct().await.err();
         for id in spaces {
             let space = if id.starts_with("t1") {
                 SpaceId::Team(TeamId::decode(&id)?)
@@ -200,7 +200,7 @@ impl ClientEngine {
 impl ClientEngine {
     pub fn pending_count(&self) -> rusqlite::Result<u64> {
         self.db.conn.lock().unwrap().query_row(
-            "SELECT (SELECT count(*) FROM outbox) + (SELECT count(*) FROM git_outbox WHERE dirty)",
+            "SELECT (SELECT count(*) FROM dm_local WHERE server_id IS NULL) + (SELECT count(*) FROM outbox) + (SELECT count(*) FROM git_outbox WHERE dirty)",
             [],
             |r| r.get(0),
         )

@@ -241,7 +241,7 @@ Download original bytes by commit ID (`ref`) and `path`.
 
 #### `GET` `/api/direct/peers`
 
-Current account conversations as [peer ID, last record ID, last incoming ID], newest first.
+Current account conversations as [peer ID, last record ID, last incoming ID], newest first. Offline results list locally cached peers with zero cursors.
 
 #### `POST` `/api/direct/profiles`
 
@@ -249,7 +249,7 @@ Submit a JSON array of up to 64 user IDs. Returns verified profile rows addresse
 
 #### `GET`, `POST` `/api/direct`
 
-GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Binary uploads use `application/octet-stream` with a four-byte big-endian JSON metadata length, the UTF-8 metadata and raw attachment bytes. Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo.
+GET by `peer` with optional `after` cursor (32 rows), `attachment` ID or `profile=true`. Use `local=true` for the entire saved conversation including pending rows or `remote=true` for an online page without offline fallback. Pending rows have `pending:true` and a temporary ID at or above 2^52. Never advance a server cursor using temporary IDs. On delivery the `direct_sent` WebSocket payload maps `local` to the confirmed `row` and its `previous` cursor. POST `{peer, profile, text, name, file?, action?, receipt?}` with optional base64 file (8 MiB). Binary uploads use `application/octet-stream` with a four-byte big-endian JSON metadata length, the UTF-8 metadata and raw attachment bytes. Profiles use text for status and name for JPEG data URL. Optional signed actions use `{kind, target}` with kind edit, delete, reply (also), pin (pinned) or react (emoji, added). Storage charged to sender. POST returns the ID or, with `receipt:true`, `{previous,row}` so clients can update immediately and deduplicate the WebSocket echo.
 
 #### `POST` `/api/devices/pair/qr`
 

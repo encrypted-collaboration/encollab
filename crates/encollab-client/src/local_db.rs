@@ -3677,6 +3677,11 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE TABLE IF NOT EXISTS outbox_chunks (
             hash TEXT PRIMARY KEY, version TEXT NOT NULL, ciphertext BLOB NOT NULL);
         CREATE INDEX IF NOT EXISTS staged_version ON outbox_chunks(version);
+        CREATE TABLE IF NOT EXISTS dm_local (
+            local_id INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL,
+            server_id INTEGER, body BLOB NOT NULL, file BLOB, request BLOB,
+            UNIQUE(peer,server_id));
+        CREATE INDEX IF NOT EXISTS dm_pending ON dm_local(peer,local_id) WHERE server_id IS NULL;
         CREATE TABLE IF NOT EXISTS offline_keys (team TEXT PRIMARY KEY, sealed BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS git_outbox (
             team TEXT NOT NULL, repo TEXT NOT NULL, base BLOB NOT NULL, dirty INTEGER NOT NULL,

@@ -1437,7 +1437,10 @@ impl ServerStore {
         add_space_bytes_locked(&tx, &SpaceId::Personal(uid), delta)?;
         tx.execute("INSERT INTO direct_receipts(id, previous, digest) VALUES(?,?,?)",
             params![id, previous, digest.as_bytes().as_slice()])?;
-        tx.execute("DELETE FROM direct_receipts WHERE id <= ?1", [id - 4096])?;
+        // Keep receipts for persistent messages through arbitrarily long
+        // outages. Profile updates still get the rolling 4096-record window.
+        tx.execute("DELETE FROM direct_receipts WHERE id=?1 AND NOT EXISTS
+            (SELECT 1 FROM direct WHERE id=?1 AND profile=0)", [id - 4096])?;
         tx.commit()?;
         Ok((encollab_proto::DirectReceipt { id: id as u64, previous }, true))
     }

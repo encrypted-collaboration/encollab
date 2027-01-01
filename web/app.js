@@ -1183,6 +1183,23 @@ function connectLocalWs() {
         if (state.tab === 'contacts') await render();
         return;
       }
+      if (msg.kind === 'direct_sent') {
+        const peer = msg.space_id;
+        const h = directHistory.get(peer);
+        const {local, row} = msg.payload;
+        if (h) {
+          ++h.revision;
+          h.cached.delete(local);
+          h.cached.set(row.id, row);
+          for (const item of h.cached.values()) {
+            if (item.action?.target === local) item.action.target = row.id;
+          }
+          if (state.dm === peer && state.activeThreadId === 'dm-'+local) state.activeThreadId = 'dm-'+row.id;
+        }
+        await acceptDirect(peer,msg.payload);
+        if (h) await refreshChatView(peer);
+        return;
+      }
       if (msg.kind === 'direct_offline') { directReady=false; ++directGeneration; return; }
       if (msg.kind === 'direct_resync') {
         profileCache.clear();
@@ -2144,7 +2161,7 @@ async function render() {
     else if (state.tab === 'security') await renderSecurity(el);
     else if (state.tab === 'admin') await renderAdmin(el);
   } catch (e) {
-    el.innerHTML = `<div class="alert-banner">${esc(e.message)}</div>`;
+    if (version === viewVersion) el.innerHTML = `<div class="alert-banner">${esc(e.message)}</div>`;
   } finally {
     if (viewVersion === version) {
       loadingView = null;
@@ -2208,6 +2225,7 @@ function renderChatMsgCard(m, opts) {
           ${m.edited ? '<span class="muted u-fs-11">(edited)</span>' : ''}
           ${m.pinned ? '<span class="pill warn">📌 Pinned</span>' : ''}
         </div>`}
+      ${m.pending ? '<span class="pill warn">Pending sync</span>' : ''}
       <div class="msg-actions">
         ${QUICK_EMOJIS.map(em => `<button type="button" class="sm u-0e0653f0 no-thread" data-chat-action="react" data-msg="${esc(m.message_id)}" data-emoji="${esc(em)}" data-added="true">${em}</button>`).join('')}
         <button type="button" class="sm u-pad-sm" title="Any emoji reaction" data-chat-action="emoji-picker" data-msg="${esc(m.message_id)}">😊<span class="no-thread">+</span></button>
@@ -2300,7 +2318,7 @@ async function renderChat(el, fromMemory = false) {
   if (!peer) markChannelNotifsRead(state.space, state.channel, state.activeThreadId);
   const q = state.chatQuery.trim();
   visibleDirectChannels = channels;
-  const msgs = peer ? (fromMemory ? [...directHistory.get(peer).messages.values()] : await loadDirect(peer)).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : fromMemory ? currentView.messages : q
+  const msgs = peer ? directView(peer).filter(m => !q || (m.body_md+' '+(m.attachment?.name||'')).toLowerCase().includes(q.toLowerCase())) : fromMemory ? currentView.messages : q
     ? await api(`/api/spaces/${encodeURIComponent(state.space)}/messages/search?q=${encodeURIComponent(q)}`)
     : await api(`/api/spaces/${encodeURIComponent(state.space)}/messages?channel=${encodeURIComponent(state.channel)}`);
   const isTeam = !peer && state.space.startsWith('t1');
@@ -2515,6 +2533,7 @@ async function renderChat(el, fromMemory = false) {
   const tList = document.getElementById('threadMsgList');
   if (tList && !state.editingMsgId) tList.scrollTop = tList.scrollHeight;
   if (state.call.active) renderCallStreams();
+  if (peer && !fromMemory) refreshDirectHistory(peer);
 }
 
 // Delegated handler for all chat message actions (avoids JSON-in-HTML-attribute quoting issues)
@@ -6670,7 +6689,7 @@ function applyDirectRow(history, peer, row) {
   history.after = row.id;
   const a = row.action;
   if (!a || a.kind === 'reply') {
-    messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,
+    messages.set(row.id,{message_id:'dm-'+row.id,author_id:row.sender,body_md:row.text,pending:row.pending,
       channel_id:directChannel(peer),timestamp_ms:row.timestamp,reactions:[],
       reply_to:a ? 'dm-'+a.target : null,also_in_channel:!!a?.also,
       attachment:row.name ? {name:row.name,url:accountBase+directUrl(peer)+'&attachment='+row.id} : null});
@@ -6678,6 +6697,7 @@ function applyDirectRow(history, peer, row) {
   }
   const m = messages.get(a.target);
   if (!m) return;
+  if (row.pending) m.pending = true;
   if (a.kind === 'react') {
     const users = new Set(m.reactions.find(([emoji])=>emoji===a.emoji)?.[1] || []);
     if (a.added) users.add(row.sender); else users.delete(row.sender);
@@ -6692,12 +6712,51 @@ function applyDirectRow(history, peer, row) {
 
 // A page and a live delivery can overlap. Only a page or a matching
 // per-conversation predecessor may advance the local cursor.
-async function loadDirect(peer) {
-  let h = directHistory.get(peer);
-  if (!h) {
-    h = {messages:new Map(), after:0, wanted:0};
-    directHistory.set(peer,h);
+function historyFor(peer) {
+  if (!directHistory.has(peer)) directHistory.set(peer,{
+    messages:new Map(), after:0, wanted:0, cached:new Map(), revision:0
+  });
+  return directHistory.get(peer);
+}
+
+// Cached pages can have gaps and temporary IDs. Fold them onto a copy without
+// moving the verified cursor or applying pending actions twice to live state.
+function directView(peer) {
+  const h = historyFor(peer);
+  const extra = [...h.cached.values()].filter(row => row.id > h.after);
+  if (!extra.length) return [...h.messages.values()];
+  const view = {messages:structuredClone(h.messages)};
+  for (const row of extra.sort((a,b)=>a.id-b.id)) applyDirectRow(view,peer,row);
+  return [...view.messages.values()];
+}
+
+async function refreshDirectHistory(peer) {
+  const h = historyFor(peer);
+  const revision = ++h.revision;
+  // The channel list and composer are already usable. Nothing here holds up
+  // navigation, even if the server never finishes a history request.
+  try {
+    const rows = await api(directUrl(peer)+'&local=true');
+    if (revision !== h.revision) return;
+    h.cached = new Map(rows.filter(r=>r.id>h.after).map(r=>[r.id,r]));
+    if (h.cached.size) await refreshChatView(peer);
+  } catch (e) {
+    if (state.dm===peer) toast('Could not load saved messages: '+e.message,true);
   }
+  if (state.dm !== peer || state.tab !== 'chat') return;
+  const before = h.after;
+  try {
+    await loadDirect(peer);
+    if (h.after !== before) await refreshChatView(peer);
+  } catch {
+    directReady = false;
+    const label = document.getElementById('dmStatus');
+    if (label && state.dm===peer) label.textContent = 'Showing locally saved messages';
+  }
+}
+
+async function loadDirect(peer) {
+  const h = historyFor(peer);
   const last = directHeads.get(peer)?.last;
   if (!h.loading && directReady && last !== undefined && h.after >= Math.max(last,h.wanted))
     return [...h.messages.values()];
@@ -6705,7 +6764,7 @@ async function loadDirect(peer) {
     h.loading = (async()=>{
       for (;;) {
         const before = h.after;
-        const rows = await api(directUrl(peer)+'&after='+before);
+        const rows = await api(directUrl(peer)+'&remote=true&after='+before);
         for (const row of rows) {
           if (row.id <= h.after) throw Error('Invalid direct message order');
           applyDirectRow(h,peer,row);
@@ -6743,6 +6802,12 @@ async function refreshChatView(peer) {
 }
 
 async function acceptDirect(peer, {previous,row}) {
+  if (row.pending) {
+    const h = historyFor(peer);
+    ++h.revision;
+    h.cached.set(row.id,row);
+    return refreshChatView(peer);
+  }
   const head = directHeads.get(peer);
   const incoming = row.sender !== state.me.user_id;
   directHeads.set(peer, {
@@ -6809,7 +6874,10 @@ async function sendDirectChat(thread) {
       result = await api('/api/direct',{method:'POST',headers:{'Content-Type':'application/octet-stream'},
         body:new Blob([size,header,file])});
     } else result = await directPost(metadata);
-    if (state.dm !== peer) return acceptDirect(peer,result);
+    if (state.dm !== peer) {
+      if (!thread) directDrafts.delete(peer);
+      return acceptDirect(peer,result);
+    }
     if (thread) { state.threadAttachments=[]; state.threadDraft=''; state.threadAlsoChannel=false; }
     else { state.chatAttachments=[]; state.chatDraft=''; }
     const box = document.getElementById(thread?'threadIn':'chatIn');

@@ -35,6 +35,7 @@ const assert = require('node:assert/strict');
         name: '',
         text: 'Out'
       };
+    let offlineDM = false, releaseHistory;
     let camera = false,
       mode = false;
     const requests = [];
@@ -116,6 +117,15 @@ const assert = require('node:assert/strict');
         role: 'admin'
       }];
       if (p === '/api/direct/peers') json = [['u1bob', 1, 1]];
+      if (p === '/api/direct' && offlineDM && !u.searchParams.has('profile')) {
+        if (req.method()==='POST') {
+          const {text} = req.postDataJSON();
+          return r.fulfill({json:{previous:0,row:{pending:true,id:2**52+1,sender:'u1me',text,timestamp:13000}}});
+        }
+        if (u.searchParams.has('local')) return r.fulfill({json:[rows[0]]});
+        await new Promise(resolve=>{releaseHistory=resolve;});
+        return r.fulfill({status:500,body:'I/O error'});
+      }
       if (p === '/api/direct') {
         if (req.method() === 'POST') {
           const x = req.postDataJSON();
@@ -243,6 +253,23 @@ const assert = require('node:assert/strict');
     };
     await page.click('button:has-text("# general")');
     await page.waitForSelector('#chatIn');
+    offlineDM = true;
+    await page.evaluate(()=>{directHistory.clear(); directReady=false;});
+    const blocked = page.waitForRequest(req=>req.url().includes('remote=true'));
+    await page.click('.dm-row');
+    await blocked;
+    await page.waitForSelector('#msg-dm-1');
+    await page.fill('#chatIn','saved in flight');
+    await page.press('#chatIn','Enter');
+    await page.waitForSelector('.msg-item:has-text("saved in flight"):has-text("Pending sync")');
+    await page.click('button:has-text("# general")');
+    await page.waitForSelector('#channelNotifications');
+    offlineDM = false;
+    releaseHistory();
+    await page.waitForFunction(()=>!directHistory.get('u1bob').loading);
+    assert(await page.isVisible('#channelNotifications'));
+    assert.equal(await page.locator('.alert-banner:has-text("I/O error")').count(),0);
+    console.log('Cached DMs, queued send and channel switch with stalled server passed');
     await page.fill('#chatIn','keep my draft');
     requests.length = 0;
     const selector = page.locator('#channelNotifications');

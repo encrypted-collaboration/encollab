@@ -341,14 +341,16 @@ Existing passphrase-protected clients can also enable/disable **Endpoint Auto-Un
 
 Open the account and sync your teams before disconnecting. Fetch files and Git history you need ahead of time. The client can only read content already available on the device, and the normal file cache can evict older downloads.
 
-While the account is unlocked, you can edit documents and issues, post to persistent channels, upload files and push branches through the local Git bridge. The sidebar shows the number of pending events and Git repositories. A successful local save or push can still be waiting for server delivery. Offline team issues keep a long random numeric issue number so references stay valid when the server is unreachable.
+While the account is unlocked, you can edit documents and issues, post to persistent channels, send direct messages and attachments, upload files and push branches through the local Git bridge. The sidebar shows the number of pending events, DMs and Git repositories. A successful local save or push can still be waiting for server delivery. Offline team issues keep a long random numeric issue number so references stay valid when the server is unreachable.
 
 The client stores signed events and staged encrypted chunks in the account's SQLite database. It seals the last verified team keys with a key derived from the local keystore. Local projections and bare Git repositories contain
 plaintext, so protect the device and keep the whole account directory, including `git_cache`, intact. Pending work survives restart. Unlock the same account to resume automatic retries. Leaving the client closed pauses sync.
 
 The client checks the remote log before resending and uploads chunks before publishing their file manifest. A changed team signing context, permission loss or a competing push can leave work pending. Check the client log for the affected operation. Preserve local changes before resolving conflicts. A Git push uses the previously observed remote version and never silently replaces a branch that advanced elsewhere.
 
-Direct messages, temporary chat, administration, membership changes, device pairing and new pull request numbers require a connection. Temporary chat is never written to the queue.
+Each account keeps an encrypted local copy of DMs received or opened with this client. Open older conversations online once to cache them. The conversation stays usable while the client checks for newer messages. Pending sends, replies, edits, reactions and attachments survive restart. Downloading an attachment from a delivered DM still requires the server. Upgrade the server too so it remembers delivery receipts for long outages even if thousands of other messages arrive.
+
+Profile updates, temporary chat, administration, membership changes, device pairing and new pull request numbers require a connection. Temporary chat is never written to the queue.
 
 ## Multiple accounts and servers
 
