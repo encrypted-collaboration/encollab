@@ -1727,9 +1727,9 @@ function issuePrefsKey(space) {
 }
 function saveIssuePrefs() {
   if (!state.space) return;
-  const {issueView, issueFilter, issueList, issueViews, board} = state;
+  const {issueView, issueFilter, issueList, issueViews, board, savedIssueView} = state;
   try {
-    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({issueView, issueFilter, issueList, issueViews, board}));
+    localStorage.setItem(issuePrefsKey(state.space), JSON.stringify({issueView, issueFilter, issueList, issueViews, board, savedIssueView}));
   } catch (_) { toast('Could not save issue preferences on this device', true); }
 }
 function loadIssuePrefs() {
@@ -1743,6 +1743,8 @@ function loadIssuePrefs() {
   state.selectedIssues.clear();
   state.issueView = p.issueView === 'search' ? 'search' : 'kanban';
   state.issueViews = p.issueViews || [];
+  state.teamIssueViews = [];
+  state.savedIssueView = p.savedIssueView || '';
   state.board = p.board || {view:'', q:''};
   state.issueList = p.issueList || defaultIssueList();
   const f = p.issueFilter || {};
@@ -1756,6 +1758,60 @@ function loadIssuePrefs() {
     if (f.from) rules.push(issueRule(f.date_field || 'updated','>=',f.from));
     if (f.to) rules.push(issueRule(f.date_field || 'updated','<=',f.to));
   }
+}
+
+function teamIssueSpace(space = state.space) {
+  return (state.teams || []).some(t => t.team_id === space);
+}
+function canWriteTeamIssueViews() {
+  const team = (state.teams || []).find(t => t.team_id === state.space);
+  return !!(team && (team.role === 'write' || team.role === 'admin'));
+}
+function stableStringify(value) {
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  if (value && typeof value === 'object') {
+    return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';
+  }
+  return JSON.stringify(value);
+}
+function sameIssueViewSettings(view, filter, list) {
+  return stableStringify(view.filter) === stableStringify(filter)
+    && stableStringify(view.list) === stableStringify(list);
+}
+function combinedIssueViews() {
+  const local = (state.issueViews || []).map(v => ({
+    name: v.name, filter: v.filter, list: v.list, scope: 'local', key: 'local:' + v.name
+  }));
+  const team = (state.teamIssueViews || []).map(v => ({
+    name: v.name, filter: v.filter, list: v.list, view_id: v.view_id,
+    scope: 'team', key: 'team:' + v.view_id
+  }));
+  return [...local, ...team];
+}
+function findIssueView(key) {
+  if (!key) return null;
+  const views = combinedIssueViews();
+  return views.find(v => v.key === key) || views.find(v => v.name === key) || null;
+}
+function issueViewOptions(selected) {
+  const views = combinedIssueViews();
+  const local = views.filter(v => v.scope === 'local');
+  const team = views.filter(v => v.scope === 'team');
+  const option = v => `<option value="${esc(v.key)}" ${v.key === selected || (!selected && false) ? 'selected' : ''}>${esc(v.name)}</option>`;
+  if (!team.length) return local.map(option).join('');
+  return `${local.length ? `<optgroup label="My views">${local.map(option).join('')}</optgroup>` : ''}
+    <optgroup label="Team views">${team.map(option).join('')}</optgroup>`;
+}
+async function loadTeamIssueViews() {
+  if (!teamIssueSpace()) {
+    state.teamIssueViews = [];
+    currentView.teamIssueViews = [];
+    return [];
+  }
+  const rows = await api(`/api/spaces/${encodeURIComponent(state.space)}/issue-views`).catch(() => []);
+  state.teamIssueViews = Array.isArray(rows) ? rows : [];
+  currentView.teamIssueViews = state.teamIssueViews;
+  return state.teamIssueViews;
 }
 
 function issueDue(i) {
@@ -2080,6 +2136,13 @@ async function applySpaceChange(space, d, base = accountBase) {
     return;
   }
   if (state.tab === 'issues') {
+    if (d.type === 'issue_views') {
+      v.teamIssueViews = d.rows || [];
+      state.teamIssueViews = v.teamIssueViews;
+      if (v.editingFilters) return showNewVersion(el,'Team views changed · Refresh search');
+      if (v.issues) return renderIssues(el,v.issues);
+      return;
+    }
     if (v.issues && d.type === 'issue') {
       if (v.editingFilters || document.activeElement?.id === 'iq')
         return showNewVersion(el,'Issues changed · Refresh search');
@@ -3046,7 +3109,7 @@ function issueFields(rows,ws) {
 function mountIssueTools(el, fields, statuses, rows) {
   const tools = el.querySelector('#issueTools');
   const list = state.issueList;
-  const views = state.issueViews;
+  const views = combinedIssueViews();
   const draft = structuredClone(state.issueFilter.tree);
   const suggestions = new Map();
   function suggest(field,input) {
@@ -3071,9 +3134,10 @@ function mountIssueTools(el, fields, statuses, rows) {
     <div class="row-wrap">
       <strong>Advanced filters</strong>
       <select aria-label="Saved views" id="issueViews"><option value="">Saved views</option>
-        ${opts(views.map((v,n)=>[String(n),v.name]),'')}</select>
+        ${issueViewOptions('')}</select>
       <input id="viewName" aria-label="View name" placeholder="Name this view" maxlength="80">
       <button class="sm" id="saveView">Save view</button>
+      ${canWriteTeamIssueViews() ? '<button class="sm" id="saveTeamView">Save to team</button>' : ''}
       <button class="sm danger" id="removeView" hidden>Delete view</button>
       <details id="issueColumns"><summary>Columns (${list.columns.length})</summary>
         <div class="issue-checks">${fields.map((key,n)=>`<label><input type="checkbox" value="${n}"
@@ -3190,12 +3254,12 @@ function mountIssueTools(el, fields, statuses, rows) {
   redraw();
   const picker = find('issueViews');
   const name = find('viewName');
-  const selected = views.findIndex(v=>JSON.stringify(v.filter)===JSON.stringify(state.issueFilter)
-    && JSON.stringify(v.list)===JSON.stringify(list));
-  if (selected>=0) {
-    picker.value=String(selected);
-    name.value=views[selected].name;
-    find('removeView').hidden=false;
+  const matches = views.filter(v=>sameIssueViewSettings(v, state.issueFilter, list));
+  const selected = matches.find(v=>v.key===state.savedIssueView) || matches[0];
+  if (selected) {
+    picker.value=selected.key;
+    name.value=selected.name;
+    find('removeView').hidden = selected.scope === 'team' && !canWriteTeamIssueViews();
   }
   const commit = () => { state.selectedIssues.clear(); saveIssuePrefs(); render(); };
   const apply = () => {
@@ -3210,10 +3274,12 @@ function mountIssueTools(el, fields, statuses, rows) {
     const filter=apply();
     if (filter) {state.issueFilter=filter; commit();}
   };
-  find('clearRules').onclick=()=>{state.issueFilter=DEFAULT_ISSUE_FILTER(); commit();};
+  find('clearRules').onclick=()=>{state.issueFilter=DEFAULT_ISSUE_FILTER(); state.savedIssueView=''; commit();};
   picker.onchange=()=>{
-    if (!picker.value) {name.value=''; find('removeView').hidden=true; return;}
-    const view=structuredClone(views[Number(picker.value)]);
+    if (!picker.value) {name.value=''; find('removeView').hidden=true; state.savedIssueView=''; return;}
+    const view=structuredClone(findIssueView(picker.value));
+    if (!view) return;
+    state.savedIssueView=view.key;
     state.issueFilter=view.filter; state.issueList=view.list; commit();
   };
   find('saveView').onclick=()=>{
@@ -3222,20 +3288,58 @@ function mountIssueTools(el, fields, statuses, rows) {
     const filter=apply();
     if (!filter) return;
     const view=structuredClone({name:title,filter,list});
-    const index=views.findIndex(v=>v.name===title);
+    const local=state.issueViews;
+    const index=local.findIndex(v=>v.name===title);
     const save=()=>{
       state.issueFilter=filter;
-      if (index<0) views.push(view); else views[index]=view;
+      if (index<0) local.push(view); else local[index]=view;
+      state.savedIssueView='local:'+title;
       commit(); toast('View saved');
     };
     if (index<0) save();
     else openConfirmModal('Replace saved view',`Replace the settings for “${title}”?`,'Replace',save);
   };
-  find('removeView').onclick=()=>openConfirmModal('Delete saved view',
-    `Delete “${views[selected].name}”? The issues will be kept.`,'Delete view',()=>{
-      if (state.board.view===views[selected].name) state.board.view='';
-      views.splice(selected,1); commit();
-    });
+  const saveTeam=find('saveTeamView');
+  if (saveTeam) saveTeam.onclick=async()=>{
+    const title=name.value.trim();
+    if (!title) {name.focus(); toast('Enter a view name',true); return;}
+    const filter=apply();
+    if (!filter) return;
+    const existing=(state.teamIssueViews||[]).find(v=>v.name===title);
+    const save=async()=>{
+      try {
+        state.issueFilter=filter;
+        const saved=await api(`/api/spaces/${encodeURIComponent(state.space)}/issue-views`,{
+          method:'POST',
+          body:JSON.stringify({view_id:existing?.view_id, name:title, filter, list})
+        });
+        await loadTeamIssueViews();
+        state.savedIssueView='team:'+saved.view_id;
+        commit(); toast('Team view saved');
+      } catch (e) { toast(e.message || 'Could not save team view', true); }
+    };
+    if (!existing) await save();
+    else openConfirmModal('Replace team view',`Replace the team settings for “${title}”?`,'Replace',save);
+  };
+  find('removeView').onclick=()=>{
+    if (!selected) return;
+    openConfirmModal('Delete saved view',
+      `Delete “${selected.name}”? The issues will be kept.`,'Delete view',async()=>{
+        if (state.board.view===selected.key || state.board.view===selected.name) state.board.view='';
+        if (state.savedIssueView===selected.key) state.savedIssueView='';
+        if (selected.scope==='team') {
+          try {
+            await api(`/api/spaces/${encodeURIComponent(state.space)}/issue-views/${encodeURIComponent(selected.view_id)}`,
+              {method:'DELETE'});
+            await loadTeamIssueViews();
+          } catch (e) { toast(e.message || 'Could not delete team view', true); return; }
+        } else {
+          const index=state.issueViews.findIndex(v=>v.name===selected.name);
+          if (index>=0) state.issueViews.splice(index,1);
+        }
+        commit();
+      });
+  };
   const columns=find('issueColumns');
   columns.onchange=e=>{
     const keys=Array.from(columns.querySelectorAll('input:checked'),c=>fields[+c.value]);
@@ -3297,11 +3401,18 @@ function mountIssueTools(el, fields, statuses, rows) {
 
 async function renderIssues(el, snapshot) {
   if (state.issueSpace !== state.space) loadIssuePrefs();
-  const [members, wsMeta] = snapshot ? [state.spaceMembers, currentView.workspace] : await Promise.all([
-    api(`/api/spaces/${encodeURIComponent(state.space)}/members`).catch(() => []),
-    api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`).catch(() => null),
-  ]);
+  const [members, wsMeta, teamViews] = snapshot
+    ? [state.spaceMembers, currentView.workspace, currentView.teamIssueViews || state.teamIssueViews || []]
+    : await Promise.all([
+      api(`/api/spaces/${encodeURIComponent(state.space)}/members`).catch(() => []),
+      api(`/api/spaces/${encodeURIComponent(state.space)}/workspace`).catch(() => null),
+      teamIssueSpace()
+        ? api(`/api/spaces/${encodeURIComponent(state.space)}/issue-views`).catch(() => [])
+        : Promise.resolve([]),
+    ]);
   currentView.workspace = wsMeta;
+  currentView.teamIssueViews = Array.isArray(teamViews) ? teamViews : [];
+  state.teamIssueViews = currentView.teamIssueViews;
   state.spaceMembers = members;
   const cols = (wsMeta?.kanban_columns?.length ? wsMeta.kanban_columns : ['Backlog', 'In Progress', 'Review', 'Done']);
   window._activeKanbanCols = cols;
@@ -3312,7 +3423,7 @@ async function renderIssues(el, snapshot) {
   }
 
   const onBoard = state.issueView === 'kanban';
-  const saved = onBoard && state.issueViews.find(v=>v.name===state.board.view);
+  const saved = onBoard && findIssueView(state.board.view);
   const quick = issueSearchState().q.trim();
   const savedQuery = saved ? saved.filter.q.trim() : '';
   const queries = [savedQuery, quick].filter(Boolean).map(q=>q.toLowerCase());
@@ -3331,7 +3442,7 @@ async function renderIssues(el, snapshot) {
       </div>
       ${onBoard ? `<select id="boardView" aria-label="Saved view" title="Filter cards using a saved list view">
         <option value="">All issues</option>
-        ${state.issueViews.map(v=>`<option ${saved===v?'selected':''}>${esc(v.name)}</option>`).join('')}
+        ${issueViewOptions(saved?.key || '')}
       </select>` : ''}
       <div class="row u-flex-1 u-max-480">
         <input id="iq" aria-label="Quick search" placeholder="Quick search" value="${esc(quick)}" />
@@ -3376,7 +3487,7 @@ async function renderIssues(el, snapshot) {
           </div>`).join('')}
       </div>`;
     el.querySelector('#boardView').onchange = e=>{
-      state.board.view = state.issueViews[e.target.selectedIndex-1]?.name || '';
+      state.board.view = e.target.value || '';
       saveIssuePrefs();
       render();
     };

@@ -411,6 +411,20 @@ Body `{ issue_ids, action, ... }` with `action` one of `set_status` (`status`), 
         "group": "Issues",
         "doc": "Body `{ relation, target_kind, target_id, repo_name?, ref_name? }`. `relation`: `parent_of`, `child_of`, `blocks`, `blocked_by`, `references`. `target_kind`: `issue`, `git_commit`, `file`, `calendar_event`. Returns `{ link_id }`.",
     },
+    "/api/spaces/{space_id}/issue-views": {
+        "methods": ["GET", "POST"],
+        "group": "Issues",
+        "doc": """
+Team spaces only. `GET` lists shared issue filter views as `[{ view_id, name, filter, list, author_id }]`. Personal spaces return `[]`.
+
+`POST` body `{ view_id?, name, filter, list }` saves or replaces a team view. Omit `view_id` to create a view, or to replace the existing team view with the same name. Returns `{ view_id }`. Individual saved views stay in the browser and are not stored here.
+""",
+    },
+    "/api/spaces/{space_id}/issue-views/{view_id}": {
+        "methods": ["DELETE"],
+        "group": "Issues",
+        "doc": "Deletes a team issue filter view. `204`.",
+    },
     "/api/spaces/{space_id}/issues/{issue_id}/links/{link_id}": {
         "methods": ["DELETE"],
         "group": "Issues",

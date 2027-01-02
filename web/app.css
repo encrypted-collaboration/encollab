@@ -1176,6 +1176,7 @@ aside > * { flex-shrink: 0; }
 #issueTools { display:grid; gap:12px; min-width:0 }
 #issueTools :is(input,select) { width:auto; min-width:0; max-width:100% }
 #issueTools #viewName { width:155px }
+#issueTools #saveTeamView { white-space:nowrap }
 #issueTools summary { cursor:pointer; color:var(--accent) }
 #issueColumns[open] { flex-basis:100% }
 .issue-checks { display:grid; gap:8px; margin-top:12px; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)) }

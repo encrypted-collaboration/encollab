@@ -23,6 +23,15 @@ pub struct WorkspaceView {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedIssueView {
+    pub view_id: String,
+    pub name: String,
+    pub filter: serde_json::Value,
+    pub list: serde_json::Value,
+    pub author_id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContactView {
     pub user_id: String,
     pub display_name: String,
@@ -1044,6 +1053,60 @@ impl LocalDb {
                     hlc.wall_ms,
                 )?;
             }
+            EventPayload::IssueViewUpsert {
+                view_id,
+                name,
+                filter_json,
+                list_json,
+            } => {
+                anyhow::ensure!(
+                    matches!(space_id, SpaceId::Team(_)),
+                    "team issue views require a team space"
+                );
+                anyhow::ensure!(!view_id.is_empty() && view_id.len() <= 80, "invalid view id");
+                anyhow::ensure!(!name.trim().is_empty() && name.len() <= 80, "invalid view name");
+                anyhow::ensure!(
+                    filter_json.len() <= 65536 && list_json.len() <= 65536,
+                    "issue view is too large"
+                );
+                serde_json::from_str::<serde_json::Value>(filter_json)?;
+                serde_json::from_str::<serde_json::Value>(list_json)?;
+                let ent = format!("issue-view:{space_key}:{view_id}");
+                if lww_accept(&conn, &ent, "view", hlc, &ev_hex)? {
+                    conn.execute(
+                        "INSERT INTO issue_views
+                         (space_id, view_id, name, filter_json, list_json, author_id, deleted)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                         ON CONFLICT(space_id, view_id) DO UPDATE SET
+                            name = excluded.name,
+                            filter_json = excluded.filter_json,
+                            list_json = excluded.list_json,
+                            author_id = excluded.author_id,
+                            deleted = 0",
+                        params![
+                            space_key,
+                            view_id,
+                            name.trim(),
+                            filter_json,
+                            list_json,
+                            author_id.encode()
+                        ],
+                    )?;
+                }
+            }
+            EventPayload::IssueViewDelete { view_id } => {
+                anyhow::ensure!(
+                    matches!(space_id, SpaceId::Team(_)),
+                    "team issue views require a team space"
+                );
+                let ent = format!("issue-view:{space_key}:{view_id}");
+                if lww_accept(&conn, &ent, "view", hlc, &ev_hex)? {
+                    conn.execute(
+                        "UPDATE issue_views SET deleted = 1 WHERE space_id = ?1 AND view_id = ?2",
+                        params![space_key, view_id],
+                    )?;
+                }
+            }
             EventPayload::CalendarEventUpsert {
                 event_id,
                 invite_uid,
@@ -1421,6 +1484,52 @@ impl LocalDb {
     // ========================================================================
     // Query APIs (for Web UI & Tests)
     // ========================================================================
+
+    pub fn list_issue_views(&self, space_id: &SpaceId) -> anyhow::Result<Vec<SavedIssueView>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT view_id, name, filter_json, list_json, author_id
+             FROM issue_views WHERE space_id = ?1 AND deleted = 0
+             ORDER BY name COLLATE NOCASE, view_id",
+        )?;
+        let rows = stmt.query_map(params![space_id.as_str_id()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (view_id, name, filter_json, list_json, author_id) = row?;
+            out.push(SavedIssueView {
+                view_id,
+                name,
+                filter: serde_json::from_str(&filter_json).unwrap_or(serde_json::json!({})),
+                list: serde_json::from_str(&list_json).unwrap_or(serde_json::json!({})),
+                author_id,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn issue_view_id_by_name(
+        &self,
+        space_id: &SpaceId,
+        name: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT view_id FROM issue_views
+             WHERE space_id = ?1 AND deleted = 0 AND name = ?2
+             ORDER BY view_id LIMIT 1",
+            params![space_id.as_str_id(), name],
+            |r| r.get(0),
+        )
+        .optional()
+    }
 
     pub fn get_workspace(&self, space_id: &SpaceId) -> rusqlite::Result<Option<WorkspaceView>> {
         let conn = self.conn.lock().unwrap();
@@ -2984,6 +3093,25 @@ impl LocalDb {
             chat_reactions,
             also_in_channel_ids,
             issue_links,
+            issue_views: {
+                let mut stmt = conn.prepare(
+                    "SELECT view_id, name, filter_json, list_json, author_id, deleted
+                     FROM issue_views WHERE space_id = ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![space_key], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            },
         };
         Ok((up_to_seq, encollab_crypto::to_cbor(&snap)?))
     }
@@ -3144,6 +3272,14 @@ impl LocalDb {
                 params![space_key, lid, src, rel, tk, tid, tmeta, auth, ts],
             )?;
         }
+        for (view_id, name, filter_json, list_json, author_id, deleted) in snap.issue_views {
+            conn.execute(
+                "INSERT OR REPLACE INTO issue_views
+                 (space_id, view_id, name, filter_json, list_json, author_id, deleted)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![space_key, view_id, name, filter_json, list_json, author_id, deleted],
+            )?;
+        }
         conn.execute(
             "INSERT INTO sync_cursors (space_id, last_seq) VALUES (?1, ?2)
              ON CONFLICT(space_id) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)",
@@ -3244,6 +3380,8 @@ struct SpaceSnapshotPayload {
     also_in_channel_ids: Vec<String>,
     #[serde(default)]
     issue_links: Vec<(String, String, String, String, String, String, String, i64)>,
+    #[serde(default)]
+    issue_views: Vec<(String, String, String, String, String, i64)>,
 }
 
 pub fn decode_chunks_json(json: &str) -> anyhow::Result<Vec<FileChunkRef>> {
@@ -3516,6 +3654,16 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             field_name TEXT NOT NULL,
             field_value TEXT NOT NULL,
             PRIMARY KEY (space_id, issue_id, field_name)
+        );
+        CREATE TABLE IF NOT EXISTS issue_views (
+            space_id TEXT NOT NULL,
+            view_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            filter_json TEXT NOT NULL,
+            list_json TEXT NOT NULL,
+            author_id TEXT NOT NULL,
+            deleted INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (space_id, view_id)
         );
         CREATE TABLE IF NOT EXISTS issue_comments (
             space_id TEXT NOT NULL,
@@ -3936,6 +4084,29 @@ fn issue_templates_snapshots_and_deadlines() -> anyhow::Result<()> {
     assert!(restored.claim_due_issues(&user.encode(), 101)?.is_empty());
     assert_eq!(restored.claim_due_issues(&other.encode(), 101)?[0].2, "T-5");
     assert_eq!(db.claim_due_issues(&user.encode(), 101)?.len(), 1);
+    let team = SpaceId::Team(encollab_crypto::TeamId::from_bytes([3; 32]));
+    let apply_team = |seq: u8, event: EventPayload| db.apply_event(
+        &team, seq.into(), 1, HlcTimestamp { wall_ms: seq.into(), logical: 0, node_id: 1 },
+        &user, &Hash32([seq + 20; 32]), &event, "test", 0, false, false, None,
+    );
+    apply_team(1, EventPayload::IssueViewUpsert {
+        view_id: "view-1".into(), name: "Mine".into(),
+        filter_json: r#"{"q":"","tree":{"join":"AND","children":[]}}"#.into(),
+        list_json: r#"{"columns":["title"],"sort":"updated","direction":-1}"#.into(),
+    })?;
+    apply_team(2, EventPayload::IssueViewUpsert {
+        view_id: "view-1".into(), name: "Mine updated".into(),
+        filter_json: r#"{"q":"open","tree":{"join":"AND","children":[]}}"#.into(),
+        list_json: r#"{"columns":["title"],"sort":"updated","direction":-1}"#.into(),
+    })?;
+    let (_, team_snapshot) = db.export_space_snapshot_cbor(&team)?;
+    let restored_team = LocalDb::open(&dir.path().join("restored-team"))?;
+    restored_team.import_space_snapshot_cbor(&team, &team_snapshot)?;
+    let views = restored_team.list_issue_views(&team)?;
+    assert_eq!(views.len(), 1);
+    assert_eq!(views[0].name, "Mine updated");
+    apply_team(3, EventPayload::IssueViewDelete { view_id: "view-1".into() })?;
+    assert!(db.list_issue_views(&team)?.is_empty());
     for (seq, value) in [(6, Some("200".into())), (7, None)] {
         apply(seq, EventPayload::IssueCustomFieldSet {
             issue_id: "3".into(), key: "encollab.due_at_ms".into(), value,

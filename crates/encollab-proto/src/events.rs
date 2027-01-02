@@ -513,6 +513,16 @@ pub enum EventPayload {
     IssueDelete {
         issue_id: String,
     },
+    /// Named issue filter view shared with every member of a team space.
+    IssueViewUpsert {
+        view_id: String,
+        name: String,
+        filter_json: String,
+        list_json: String,
+    },
+    IssueViewDelete {
+        view_id: String,
+    },
 
     // --- Calendar ---
     CalendarEventUpsert {
