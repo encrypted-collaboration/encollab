@@ -4087,7 +4087,7 @@ fn issue_templates_snapshots_and_deadlines() -> anyhow::Result<()> {
     let team = SpaceId::Team(encollab_crypto::TeamId::from_bytes([3; 32]));
     let apply_team = |seq: u8, event: EventPayload| db.apply_event(
         &team, seq.into(), 1, HlcTimestamp { wall_ms: seq.into(), logical: 0, node_id: 1 },
-        &user, &Hash32([seq + 20; 32]), &event, "test", 0, false, false, None,
+        &user, &Hash32([seq + 20; 32]), &event, "test", 0, false, None,
     );
     apply_team(1, EventPayload::IssueViewUpsert {
         view_id: "view-1".into(), name: "Mine".into(),
