@@ -256,6 +256,14 @@ pub fn build_web_ui_router_with_state(state: WebUiState) -> Router {
             "/api/spaces/{space_id}/issues/{issue_id}/links/{link_id}",
             delete(api_remove_issue_link),
         )
+        .route(
+            "/api/spaces/{space_id}/issue-views",
+            get(api_list_issue_views).post(api_upsert_issue_view),
+        )
+        .route(
+            "/api/spaces/{space_id}/issue-views/{view_id}",
+            delete(api_delete_issue_view),
+        )
         // Calendar
         .route("/api/calendar/merged", get(api_merged_calendar))
         .route("/api/spaces/{space_id}/calendar", post(api_upsert_calendar))
@@ -1575,6 +1583,54 @@ async fn api_wipe_ephemeral(
     let tid = TeamId::decode(&space_str).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let room = q.room.unwrap_or_else(|| "general".into());
     st.engine.wipe_ephemeral_room(tid, &room);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn api_list_issue_views(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+) -> Result<Json<Vec<crate::local_db::SavedIssueView>>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let views = st
+        .engine
+        .db
+        .list_issue_views(&space)
+        .map_err(internal_err)?;
+    st.engine.spawn_sync_notify(space);
+    Ok(Json(views))
+}
+
+#[derive(Deserialize)]
+struct UpsertIssueViewBody {
+    view_id: Option<String>,
+    name: String,
+    filter: serde_json::Value,
+    list: serde_json::Value,
+}
+
+async fn api_upsert_issue_view(
+    State(st): State<WebUiState>,
+    Path(space_str): Path<String>,
+    Json(body): Json<UpsertIssueViewBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    let view_id = st
+        .engine
+        .upsert_issue_view(space, body.view_id, &body.name, &body.filter, &body.list)
+        .await
+        .map_err(internal_err)?;
+    Ok(Json(serde_json::json!({ "view_id": view_id })))
+}
+
+async fn api_delete_issue_view(
+    State(st): State<WebUiState>,
+    Path((space_str, view_id)): Path<(String, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let space = parse_space(&space_str)?;
+    st.engine
+        .delete_issue_view(space, &view_id)
+        .await
+        .map_err(internal_err)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -163,6 +163,9 @@ impl ClientEngine {
                 "activity":db.get_issue_activity(&space, issue_id)?}),
             IssueDelete { issue_id } => json!({"type":"issue","id":issue_id,
                 "key":db.issue_key(space,issue_id)?,"row":db.get_issue(&space,issue_id)?}),
+            IssueViewUpsert { .. } | IssueViewDelete { .. } => json!({
+                "type":"issue_views","rows":db.list_issue_views(&space)?
+            }),
             IssueLinkUpsert { source_issue_id, target, .. } => {
                 let mut changes = vec![(source_issue_id, db.list_issue_links(&space,source_issue_id)?)];
                 if let encollab_proto::IssueLinkTarget::Issue { issue_id } = target {

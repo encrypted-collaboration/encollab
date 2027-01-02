@@ -131,7 +131,8 @@ const assert = require('node:assert/strict');
       };
       if (p === '/api/teams') json = [{
         team_id: 't1team',
-        name: 'Team'
+        name: 'Team',
+        role: 'admin'
       }];
       if (p === '/api/contacts') json = [{
         user_id: 'u1bob',
@@ -421,6 +422,22 @@ const assert = require('node:assert/strict');
     tasks[1].description_md = 'Fix C++ build';
     tasks[3].tags = ['follow-up'];
     await page.route('**/workspace', r=>r.fulfill({json:{issue_fields:['Location','Cost center']}}));
+    let teamViews = [];
+    await page.route('**/issue-views', r=>{
+      if (r.request().method()==='POST') {
+        const body = r.request().postDataJSON();
+        const view_id = body.view_id || 'team-view-1';
+        teamViews = teamViews.filter(v=>v.view_id!==view_id && v.name!==body.name)
+          .concat([{view_id, name:body.name, filter:body.filter, list:body.list, author_id:'u1me'}]);
+        return r.fulfill({json:{view_id}});
+      }
+      return r.fulfill({json:teamViews});
+    });
+    await page.route('**/issue-views/*', r=>{
+      const id = decodeURIComponent(r.request().url().split('/').pop());
+      teamViews = teamViews.filter(v=>v.view_id!==id);
+      return r.fulfill({status:204, body:''});
+    });
     let createdIssue;
     await page.route('**/issues',r=>{
       if (r.request().method()==='POST') createdIssue=r.request().postDataJSON();
@@ -461,11 +478,19 @@ const assert = require('node:assert/strict');
     assert.deepEqual(await titles.allTextContents(),['Older','Mine']);
     await page.click('#clearRules');
     await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
-    await page.selectOption('#issueViews','0');
+    await page.selectOption('#issueViews','local:Stale or mine');
     await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===2);
     await page.evaluate(async()=>{loadIssuePrefs(); await render();});
     assert.deepEqual(await titles.allTextContents(),['Mine','Older']);
     assert.equal(await page.locator('th[data-sort="cf:Location"]').count(),1);
+    await page.fill('#viewName','Team stale');
+    await page.click('#saveTeamView');
+    await page.waitForSelector('#issueViews option[value="team:team-view-1"]', {state:'attached'});
+    await page.click('#clearRules');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
+    await page.selectOption('#issueViews','team:team-view-1');
+    await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===2);
+    assert.deepEqual(await titles.allTextContents(),['Mine','Older']);
     await page.click('#clearRules');
     await page.waitForFunction(()=>document.querySelectorAll('#issueTable tbody tr').length===4);
     await page.locator('#rootGroup button').first().click();
@@ -492,7 +517,7 @@ const assert = require('node:assert/strict');
     assert.deepEqual(await board.locator('.issue-card b').allTextContents(),['Older','Mine']);
     assert.equal(await board.locator('[data-status="Backlog"] > .row .pill').textContent(),'2');
     await page.evaluate(async()=>{loadIssuePrefs(); await render();});
-    assert.equal(await page.inputValue('#boardView'),'Stale or mine');
+    assert.equal(await page.inputValue('#boardView'),'local:Stale or mine');
     const quickSearch = async text => {
       const box = page.getByPlaceholder('Quick search', {exact:true});
       await box.fill(text);
@@ -526,6 +551,8 @@ const assert = require('node:assert/strict');
     }
     await page.unroute('**/issues');
     await page.unroute('**/workspace');
+    await page.unroute('**/issue-views');
+    await page.unroute('**/issue-views/*');
     console.log('Issue creation, nested filters, columns, saved views, sort and deadlines passed');
     assert.equal(await page.evaluate(()=>typeof renderSheetEditorHtml),'undefined');
     await page.evaluate(()=>loadSheetEditor());

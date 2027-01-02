@@ -2094,6 +2094,9 @@ impl ClientEngine {
         if matches!(&payload, EventPayload::ContactsAccepted { .. } | EventPayload::ChannelNotifications { .. }) {
             anyhow::ensure!(space_id == SpaceId::Personal(self.user_id()), "private event requires personal space");
         }
+        if matches!(&payload, EventPayload::IssueViewUpsert { .. } | EventPayload::IssueViewDelete { .. }) {
+            anyhow::ensure!(matches!(space_id, SpaceId::Team(_)), "team issue views require a team space");
+        }
         let _writer = self.event_writer(space_id).await;
         self.reconcile_pending(space_id).await?;
         self.publish_locked(space_id, payload).await
@@ -3259,6 +3262,50 @@ impl ClientEngine {
             space,
             EventPayload::IssueDelete {
                 issue_id: issue_id.to_string(),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_issue_view(
+        &self,
+        space: SpaceId,
+        view_id: Option<String>,
+        name: &str,
+        filter: &serde_json::Value,
+        list: &serde_json::Value,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(matches!(space, SpaceId::Team(_)), "team issue views require a team space");
+        let name = name.trim();
+        anyhow::ensure!(!name.is_empty() && name.len() <= 80, "enter a view name");
+        anyhow::ensure!(filter.is_object() && list.is_object(), "invalid issue view");
+        let view_id = match view_id.filter(|id| !id.is_empty()) {
+            Some(id) => id,
+            None => self
+                .db
+                .issue_view_id_by_name(&space, name)?
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        };
+        self.publish_event(
+            space,
+            EventPayload::IssueViewUpsert {
+                view_id: view_id.clone(),
+                name: name.to_string(),
+                filter_json: serde_json::to_string(filter)?,
+                list_json: serde_json::to_string(list)?,
+            },
+        )
+        .await?;
+        Ok(view_id)
+    }
+
+    pub async fn delete_issue_view(&self, space: SpaceId, view_id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(matches!(space, SpaceId::Team(_)), "team issue views require a team space");
+        self.publish_event(
+            space,
+            EventPayload::IssueViewDelete {
+                view_id: view_id.to_string(),
             },
         )
         .await?;

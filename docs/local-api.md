@@ -133,6 +133,9 @@ Parsed from `crates/encollab-client/src/web_ui.rs`. All of these routes require 
 | `POST` | `/api/spaces/{space_id}/issues/{issue_id}/description` |
 | `POST` | `/api/spaces/{space_id}/issues/{issue_id}/links` |
 | `DELETE` | `/api/spaces/{space_id}/issues/{issue_id}/links/{link_id}` |
+| `GET` | `/api/spaces/{space_id}/issue-views` |
+| `POST` | `/api/spaces/{space_id}/issue-views` |
+| `DELETE` | `/api/spaces/{space_id}/issue-views/{view_id}` |
 | `GET` | `/api/calendar/merged` |
 | `POST` | `/api/spaces/{space_id}/calendar` |
 | `DELETE` | `/api/spaces/{space_id}/calendar/{event_id}` |
@@ -474,6 +477,16 @@ Body `{ relation, target_kind, target_id, repo_name?, ref_name? }`. `relation`: 
 #### `DELETE` `/api/spaces/{space_id}/issues/{issue_id}/links/{link_id}`
 
 Removes a link. `204`.
+
+#### `GET`, `POST` `/api/spaces/{space_id}/issue-views`
+
+Team spaces only. `GET` lists shared issue filter views as `[{ view_id, name, filter, list, author_id }]`. Personal spaces return `[]`.
+
+`POST` body `{ view_id?, name, filter, list }` saves or replaces a team view. Omit `view_id` to create a view, or to replace the existing team view with the same name. Returns `{ view_id }`. Individual saved views stay in the browser and are not stored here.
+
+#### `DELETE` `/api/spaces/{space_id}/issue-views/{view_id}`
+
+Deletes a team issue filter view. `204`.
 
 ### Calendar
 
