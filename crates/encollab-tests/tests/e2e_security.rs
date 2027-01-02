@@ -5053,3 +5053,258 @@ async fn storage_action(client: &ClientEngine, body: &str) -> anyhow::Result<boo
         .await?;
     Ok(response.status().is_success())
 }
+
+async fn append_fixture(
+    root: &Path,
+) -> anyhow::Result<(
+    ClientEngine,
+    encollab_server::RunningServer,
+    std::sync::Arc<ServerStore>,
+)> {
+    let server_dir = root.join("server");
+    let store = ServerStore::open(
+        &server_dir,
+        &["localhost".to_string(), "127.0.0.1".to_string()],
+    )?;
+    let ca_pem = store.ca_cert_pem().to_string();
+    let (_, invite) = store.admin_create_invite(ServerRole::Owner, 1, None)?;
+    let running = spawn_server("127.0.0.1:0".parse::<SocketAddr>()?, store.clone()).await?;
+    let server_url = format!("https://localhost:{}", running.local_addr.port());
+    let dir = root.join("alice");
+    let (alice, _) = ClientEngine::register_with_invite(
+        &dir,
+        &server_url,
+        &ca_pem,
+        &invite,
+        "Alice",
+        "p",
+        String::new(),
+    )
+    .await?;
+    let space = SpaceId::Personal(alice.user_id());
+    alice
+        .send_chat_message(space, "general", "before drop", None, None)
+        .await?;
+    Ok((alice, running, store))
+}
+
+#[tokio::test]
+async fn legacy_append_committed_before_crash() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (mut alice, running, store) = append_fixture(tmp.path()).await?;
+    let dir = tmp.path().join("alice");
+    let space = SpaceId::Personal(alice.user_id());
+    let ca_pem = store.ca_cert_pem().to_string();
+    rusqlite::Connection::open(dir.join("local.sqlite"))?.execute(
+        "INSERT OR IGNORE INTO pending_appends(space_id) VALUES (?1)",
+        [space.as_str_id()],
+    )?;
+    let (epoch, key) = alice.get_space_current_key(space).await?;
+    let counter = alice
+        .db
+        .get_author_seq(&space, &alice.device_id().encode())?
+        + 1;
+    let committed = SignedEncryptedEvent::create_signed(
+        space,
+        epoch,
+        &key,
+        HlcTimestamp::now(&alice.device_id(), None),
+        alice.user_id(),
+        &alice.device,
+        vec![],
+        0,
+        counter,
+        &EventPayload::ChatMessage {
+            channel_id: "general".into(),
+            message_id: "before-crash".into(),
+            body_md: "server committed, client crashed".into(),
+            reply_to: None,
+            calendar_invite: None,
+        },
+    )?;
+    store.append_events(
+        &alice.user_id(),
+        &alice.device_id(),
+        &space,
+        vec![committed],
+    )?;
+    alice.transport = std::sync::Arc::new(
+        encollab_client::MtlsClient::new("https://127.0.0.1:0", &ca_pem, None)?.with_tcp_only(),
+    );
+    alice
+        .send_chat_message(space, "general", "after leftover pending", None, None)
+        .await?;
+    assert_eq!(alice.pending_count()?, 1);
+    assert!(alice
+        .db
+        .list_messages(&space, "general", 20)?
+        .iter()
+        .any(|m| m.body_md == "after leftover pending"));
+    drop(alice);
+    let alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    assert_eq!(alice.sync_space(space).await?.1, 0);
+    assert_eq!(alice.sync_space(space).await?, (0, 0));
+    assert_eq!(alice.pending_count()?, 0);
+    let (tail, _, _) = store.fetch_events(&alice.user_id(), &space, 0, 10)?;
+    assert_eq!(tail.last().unwrap().header.author_seq, counter + 1);
+    assert_eq!(alice.db.list_messages(&space, "general", 20)?.len(), 3);
+
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_append_marker_cleared_after_sync() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (alice, running, _store) = append_fixture(tmp.path()).await?;
+    let dir = tmp.path().join("alice");
+    let space = SpaceId::Personal(alice.user_id());
+    rusqlite::Connection::open(dir.join("local.sqlite"))?.execute(
+        "INSERT OR IGNORE INTO pending_appends(space_id) VALUES (?1)",
+        [space.as_str_id()],
+    )?;
+    alice.sync_space(space).await?;
+    let n: i64 = rusqlite::Connection::open(dir.join("local.sqlite"))?.query_row(
+        "SELECT count(*) FROM pending_appends WHERE space_id=?",
+        [space.as_str_id()],
+        |r| r.get(0),
+    )?;
+    assert_eq!(n, 0);
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_append_survives_offline_restart() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (alice, running, store) = append_fixture(tmp.path()).await?;
+    let dir = tmp.path().join("alice");
+    let space = SpaceId::Personal(alice.user_id());
+    let ca_pem = store.ca_cert_pem().to_string();
+    let db = rusqlite::Connection::open(dir.join("local.sqlite"))?;
+    let before = alice.db.get_sync_cursor(&space)?;
+    // Exercise both sides of the network boundary. A failed reservation
+    // must prevent transmission. A failed projection must retain the bytes.
+    db.execute_batch(
+        "CREATE TRIGGER fail_stage BEFORE INSERT ON outbox
+        BEGIN SELECT RAISE(ABORT,'stage interrupted'); END;",
+    )?;
+    assert!(alice
+        .send_chat_message(space, "general", "not staged", None, None)
+        .await
+        .is_err());
+    assert_eq!(
+        store.fetch_events(&alice.user_id(), &space, 0, 1)?.1,
+        before
+    );
+    db.execute_batch(
+        "DROP TRIGGER fail_stage;
+        CREATE TRIGGER fail_local BEFORE INSERT ON chat_messages
+        BEGIN SELECT RAISE(ABORT,'projection interrupted'); END;",
+    )?;
+    assert!(alice
+        .send_chat_message(space, "general", "committed", None, None)
+        .await
+        .is_err());
+    db.execute_batch("DROP TRIGGER fail_local;")?;
+    let (events, head, _) = store.fetch_events(&alice.user_id(), &space, before, 10)?;
+    assert_eq!(head, before + 1);
+    let bytes: Vec<u8> = db.query_row("SELECT event FROM outbox WHERE projected=0", [], |r| {
+        r.get(0)
+    })?;
+    let staged: SignedEncryptedEvent = encollab_crypto::from_cbor(&bytes)?;
+    assert_eq!(events[0].event_hash, staged.event_hash);
+    assert_eq!(alice.db.get_sync_cursor(&space)?, before);
+    drop(alice);
+    let mut alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.transport = std::sync::Arc::new(
+        encollab_client::MtlsClient::new("https://127.0.0.1:0", &ca_pem, None)?.with_tcp_only(),
+    );
+    alice
+        .send_chat_message(space, "general", "next offline", None, None)
+        .await?;
+    alice
+        .send_chat_message(space, "general", "last offline", None, None)
+        .await?;
+    assert_eq!(alice.pending_count()?, 3);
+    assert_eq!(alice.db.list_messages(&space, "general", 20)?.len(), 4);
+    drop(alice);
+
+    let alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.retry_outbox().await?;
+    assert_eq!(alice.pending_count()?, 0);
+    assert_eq!(alice.sync_space(space).await?, (0, 0));
+    let (events, head, _) = store.fetch_events(&alice.user_id(), &space, before, 10)?;
+    assert_eq!(head, before + 3);
+    assert_eq!(events[0].event_hash, staged.event_hash);
+    for (offset, ev) in events.iter().enumerate() {
+        assert_eq!(
+            ev.header.author_seq,
+            staged.header.author_seq + offset as u64
+        );
+    }
+    assert_eq!(alice.db.list_messages(&space, "general", 20)?.len(), 4);
+    assert!(alice.db.list_security_alerts()?.is_empty());
+
+    // A normal server rejection cannot trap later edits behind it.
+    store.set_storage_quota(&alice.user_id().encode(), 1)?;
+    assert!(alice
+        .send_chat_message(space, "general", "quota denied", None, None)
+        .await
+        .is_err());
+    assert_eq!(alice.pending_count()?, 0);
+    store.set_storage_quota(&alice.user_id().encode(), 0)?;
+    alice
+        .send_chat_message(space, "general", "after quota", None, None)
+        .await?;
+    assert_eq!(
+        store.fetch_events(&alice.user_id(), &space, 0, 1)?.1,
+        head + 1
+    );
+    running.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_append_retries_original_bytes_when_server_never_received_them(
+) -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let (mut alice, running, store) = append_fixture(tmp.path()).await?;
+    let space = SpaceId::Personal(alice.user_id());
+    let before = alice.db.get_sync_cursor(&space)?;
+    let dir = tmp.path().join("alice");
+    let db = rusqlite::Connection::open(dir.join("local.sqlite"))?;
+    // The network fails, then the process loses the local projection transaction.
+    alice.transport = std::sync::Arc::new(
+        encollab_client::MtlsClient::new("https://127.0.0.1:0", store.ca_cert_pem(), None)?
+            .with_tcp_only(),
+    );
+    db.execute_batch(
+        "CREATE TRIGGER interrupt BEFORE INSERT ON chat_messages
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )?;
+    assert!(alice
+        .send_chat_message(space, "general", "unsent", None, None)
+        .await
+        .is_err());
+    db.execute_batch("DROP TRIGGER interrupt;")?;
+    assert_eq!(
+        store.fetch_events(&alice.user_id(), &space, 0, 1)?.1,
+        before
+    );
+    let bytes: Vec<u8> = db.query_row("SELECT event FROM outbox WHERE projected=0", [], |r| {
+        r.get(0)
+    })?;
+    drop(alice);
+    let alice = ClientEngine::open_existing(&dir, "p", String::new())?;
+    alice.retry_outbox().await?;
+    alice.retry_outbox().await?;
+    assert_eq!(alice.pending_count()?, 0);
+    let (mut events, head, _) = store.fetch_events(&alice.user_id(), &space, before, 10)?;
+    assert_eq!(head, before + 1);
+    events[0].seq = 0;
+    assert_eq!(encollab_crypto::to_cbor(&events[0])?, bytes);
+    assert_eq!(alice.db.list_messages(&space, "general", 20)?.len(), 2);
+    running.shutdown();
+    Ok(())
+}

@@ -355,14 +355,6 @@ impl LocalDb {
         )
     }
 
-    pub(crate) fn mark_append_pending(&self, space: &SpaceId) -> rusqlite::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO pending_appends(space_id) VALUES (?1)",
-            params![space.as_str_id()],
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn applied_at(&self, space: SpaceId, seq: u64, hash: &Hash32) -> rusqlite::Result<bool> {
         self.conn.lock().unwrap().query_row(
             "SELECT EXISTS(SELECT 1 FROM applied_events WHERE space_id=?1 AND seq=?2 AND event_hash=?3)",
@@ -537,7 +529,6 @@ impl LocalDb {
         payload: &EventPayload,
         device: &str,
         counter: u64,
-        local_append: bool,
         advance_live: bool,
         queued: Option<&[u8]>,
     ) -> anyhow::Result<bool> {
@@ -554,18 +545,18 @@ impl LocalDb {
                 EventPayload::FileUpsert {version_id, ..} => Some(version_id),
                 _ => None,
             };
-            conn.execute("INSERT INTO outbox(space,hash,counter,event,version) VALUES(?,?,?,?,?)",
-                params![space_key, ev_hex, counter, bytes, version])?;
-            conn.execute("DELETE FROM pending_appends WHERE space_id=?", [&space_key])?;
-            true
+            // On transport failure the exact signed event is already durable.
+            // Transition to projected in the same transaction as the UI rows.
+            conn.execute(
+                "INSERT INTO outbox(space,hash,counter,event,version,projected) VALUES(?,?,?,?,?,1)
+                 ON CONFLICT(hash) DO UPDATE SET projected=1 WHERE projected=0",
+                params![space_key, ev_hex, counter, bytes, version],
+            )? != 0
         } else {
             let inserted = conn.execute(
                 "INSERT OR IGNORE INTO applied_events (event_hash, space_id, seq) VALUES (?1, ?2, ?3)",
                 params![ev_hex, space_key, seq as i64],
             )?;
-            if local_append {
-                conn.execute("DELETE FROM pending_appends WHERE space_id = ?1", params![space_key])?;
-            }
             if inserted == 0 {
                 conn.commit()?;
                 return Ok(false);
@@ -592,13 +583,14 @@ impl LocalDb {
                 )?;
             }
 
-            let delivered = conn.execute("DELETE FROM outbox WHERE hash=?", [&ev_hex])? != 0;
-            if delivered {
-                if let EventPayload::FileUpsert {version_id, ..} = payload {
-                    conn.execute("DELETE FROM outbox_chunks WHERE version=?", [version_id])?;
-                }
+            let receipt: Option<(bool, Option<String>)> = conn.query_row(
+                "DELETE FROM outbox WHERE hash=? RETURNING projected,version",
+                [&ev_hex], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            if let Some((_, Some(version))) = &receipt {
+                conn.execute("DELETE FROM outbox_chunks WHERE version=?", [version])?;
             }
-            !delivered
+            !matches!(receipt, Some((true, _)))
         };
 
         match payload {
@@ -3741,6 +3733,10 @@ fn init_local_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (team_id, user_id)
         );",
     );
+    // Existing outbox entries were always projected when queued.
+    if conn.prepare("SELECT projected FROM outbox LIMIT 0").is_err() {
+        conn.execute("ALTER TABLE outbox ADD COLUMN projected INTEGER NOT NULL DEFAULT 1", [])?;
+    }
     // Safe forward migrations for existing local.sqlite databases
     if conn.prepare("SELECT issue_fields_json FROM workspaces LIMIT 0").is_err() {
         conn.execute("ALTER TABLE workspaces ADD COLUMN issue_fields_json TEXT NOT NULL DEFAULT '[]'", [])?;
@@ -3913,7 +3909,7 @@ fn issue_templates_snapshots_and_deadlines() -> anyhow::Result<()> {
     let space = SpaceId::Personal(user);
     let apply = |seq: u8, event: EventPayload| db.apply_event(
         &space, seq.into(), 1, HlcTimestamp { wall_ms: seq.into(), logical: 0, node_id: 1 },
-        &user, &Hash32([seq; 32]), &event, "test", 0, false, false, None,
+        &user, &Hash32([seq; 32]), &event, "test", 0, false, None,
     );
     for (seq, fields) in [(1, Some(vec!["Location".into()])), (2, None)] {
         apply(seq, EventPayload::WorkspaceMetaUpdate {

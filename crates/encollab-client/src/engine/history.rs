@@ -245,7 +245,6 @@ impl ClientEngine {
                             &h.author_device_id.encode(),
                             0,
                             false,
-                            false,
                             None,
                         )?;
                     }

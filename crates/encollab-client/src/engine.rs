@@ -816,11 +816,14 @@ impl ClientEngine {
         }
     }
 
-    fn next_author_seq(&self, space_id: SpaceId) -> anyhow::Result<u64> {
+    fn next_author_seq(&self, space_id: SpaceId, queued: u64, legacy: bool) -> anyhow::Result<u64> {
         let last = self
             .db
             .get_author_seq(&space_id, &self.device_id().encode())?;
-        Ok(last.max(self.queued_counter(space_id)?) + 1)
+        // An older client may have submitted one write without recording
+        // its signed bytes. Until replay resolves it, reserve that slot too.
+        let step = if legacy && queued == 0 { 2 } else { 1 };
+        last.max(queued).checked_add(step).ok_or_else(|| anyhow::anyhow!("author counter overflow"))
     }
 
     // ========================================================================
@@ -2099,23 +2102,14 @@ impl ClientEngine {
         self.publish_locked(space_id, payload).await
     }
 
-    async fn reconcile_pending(&self, space_id: SpaceId) -> anyhow::Result<()> {
-        // A cancelled request, crash or lost response may have committed remotely.
-        // Reconcile before allocating another device counter.
-        if self.db.pending_append(&space_id)? {
-            let cursor = self.db.get_sync_cursor(&space_id)?;
-            let (_, rejected) = self.replay_locked(space_id, cursor, None).await?;
-            anyhow::ensure!(rejected == 0, "could not reconcile previous append");
-        }
-        Ok(())
-    }
-
     async fn publish_locked(
         &self,
         space_id: SpaceId,
         payload: EventPayload,
     ) -> anyhow::Result<u64> {
-        let mut queue = self.queued_counter(space_id)? > 0;
+        let legacy = self.db.pending_append(&space_id)?;
+        let queued_counter = self.queued_counter(space_id)?;
+        let mut queue = legacy || queued_counter > 0;
         if let EventPayload::FileUpsert { version_id, .. } = &payload {
             queue |= self.has_chunks(version_id)?;
         }
@@ -2145,7 +2139,7 @@ impl ClientEngine {
             }
         };
         let hlc = self.next_hlc();
-        let author_seq = self.next_author_seq(space_id)?;
+        let author_seq = self.next_author_seq(space_id, queued_counter, legacy)?;
         let ev = SignedEncryptedEvent::create_signed(
             space_id,
             epoch,
@@ -2161,7 +2155,7 @@ impl ClientEngine {
         let response = if queue {
             None
         } else {
-            self.db.mark_append_pending(&space_id)?;
+            self.stage_append(&ev, &payload)?;
             match self
                 .transport
                 .post_cbor::<_, AppendEventsResponse>(
@@ -2176,7 +2170,15 @@ impl ClientEngine {
             {
                 Ok(resp) => Some(resp),
                 Err(e) if unavailable(&e) => None,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // A definitive rejection of this first attempt must not
+                    // poison the queue. Keep ambiguous results for replay.
+                    if matches!(e.downcast_ref::<crate::transport::TransportError>(),
+                        Some(crate::transport::TransportError::ServerStatus(400..=499, _))) {
+                        self.discard_rejected_append(&ev)?;
+                    }
+                    return Err(e);
+                }
             }
         };
         let seq = if let Some(resp) = &response {
@@ -2225,7 +2227,6 @@ impl ClientEngine {
             &payload,
             &self.device_id().encode(),
             author_seq,
-            true,
             seq != 0,
             queued.as_deref(),
         )?;
@@ -2452,6 +2453,11 @@ impl ClientEngine {
             if cursor == resp.head_seq {
                 // Pin only a head we actually reached, never a later racing append.
                 self.check_event_log_head(&space_id, cursor, &resp.head_event_hash, true)?;
+                if rejected == 0 {
+                    self.db.conn.lock().unwrap().execute(
+                        "DELETE FROM pending_appends WHERE space_id=?", [space_id.as_str_id()],
+                    )?;
+                }
                 break;
             }
         }
@@ -2726,7 +2732,6 @@ impl ClientEngine {
             &payload,
             &author_did.encode(),
             ev.header.author_seq,
-            false,
             live,
             None,
         )?;
