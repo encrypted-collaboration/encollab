@@ -67,6 +67,97 @@ impl ClientEngine {
         )?)?)
     }
 
+    // The space writer serializes allocation. The unique (space,counter)
+    // outbox row reserves the sequence and saves the retry bytes in one write.
+    pub(super) fn stage_append(
+        &self,
+        ev: &SignedEncryptedEvent,
+        payload: &EventPayload,
+    ) -> anyhow::Result<()> {
+        let version = match payload {
+            EventPayload::FileUpsert { version_id, .. } => Some(version_id),
+            _ => None,
+        };
+        self.db.conn.lock().unwrap().execute(
+            "INSERT INTO outbox(space,hash,counter,event,version,projected) VALUES(?,?,?,?,?,0)",
+            rusqlite::params![
+                ev.header.space_id.as_str_id(),
+                ev.event_hash.to_hex(),
+                ev.header.author_seq,
+                to_cbor(ev)?,
+                version
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn discard_rejected_append(&self, ev: &SignedEncryptedEvent) -> anyhow::Result<()> {
+        self.db.conn.lock().unwrap().execute(
+            "DELETE FROM outbox WHERE hash=? AND projected=0",
+            [ev.event_hash.to_hex()],
+        )?;
+        Ok(())
+    }
+
+    pub(super) async fn reconcile_pending(&self, space: SpaceId) -> anyhow::Result<()> {
+        let staged: Option<Vec<u8>> = self
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT event FROM outbox WHERE space=? AND projected=0 ORDER BY counter LIMIT 1",
+                [space.as_str_id()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if staged.is_none() && (!self.db.pending_append(&space)? || self.queued_counter(space)? > 0)
+        {
+            return Ok(());
+        }
+        let cursor = self.db.get_sync_cursor(&space)?;
+        match self.replay_locked(space, cursor, None).await {
+            Ok((_, rejected)) => {
+                anyhow::ensure!(rejected == 0, "could not reconcile previous append")
+            }
+            Err(e) if unavailable(&e) => {}
+            Err(e) => return Err(e),
+        }
+
+        // A crash may have interrupted the first attempt before local projection.
+        // Make that edit visible before applying any dependent offline edits.
+        if let Some(bytes) = staged {
+            let ev: SignedEncryptedEvent = from_cbor(&bytes)?;
+            if self.db.has_applied_event(&ev.event_hash)? {
+                return Ok(());
+            }
+            let h = &ev.header;
+            anyhow::ensure!(
+                h.space_id == space
+                    && h.author_device_id == self.device_id()
+                    && h.author_user_id == self.user_id(),
+                "invalid staged append identity"
+            );
+            let key = self.get_space_key_for_epoch(space, h.epoch).await?;
+            let payload = ev.verify_and_decrypt(&self.device.sign.public, &key)?;
+            self.db.apply_event(
+                &space,
+                0,
+                h.epoch,
+                h.hlc,
+                &h.author_user_id,
+                &ev.event_hash,
+                &payload,
+                &h.author_device_id.encode(),
+                h.author_seq,
+                false,
+                Some(&bytes),
+            )?;
+            self.notify_ui("event", &space.as_str_id());
+        }
+        Ok(())
+    }
+
     pub(super) fn queued_counter(&self, space: SpaceId) -> anyhow::Result<u64> {
         Ok(self.db.conn.lock().unwrap().query_row(
             "SELECT COALESCE(MAX(counter),0) FROM outbox WHERE space=?",
@@ -146,7 +237,10 @@ impl ClientEngine {
                         "staged chunk corrupted"
                     );
                     self.transport
-                        .put_bytes(&format!("/v1/blob/{}/{hash}?file=true", space.as_str_id()), bytes)
+                        .put_bytes(
+                            &format!("/v1/blob/{}/{hash}?file=true", space.as_str_id()),
+                            bytes,
+                        )
                         .await?;
                 }
             }
@@ -173,7 +267,8 @@ impl ClientEngine {
     pub async fn retry_outbox(&self) -> anyhow::Result<()> {
         let spaces = {
             let db = self.db.conn.lock().unwrap();
-            let mut st = db.prepare("SELECT DISTINCT space FROM outbox")?;
+            let mut st =
+                db.prepare("SELECT space FROM outbox UNION SELECT space_id FROM pending_appends")?;
             let rows = st.query_map([], |r| r.get::<_, String>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
