@@ -865,7 +865,7 @@ dependencies = [
 
 [[package]]
 name = "encollab-client"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -913,7 +913,7 @@ dependencies = [
 
 [[package]]
 name = "encollab-crypto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "bech32",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "encollab-proto"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "ciborium",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "encollab-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "encollab-tests"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "axum",
